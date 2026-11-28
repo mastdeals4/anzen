@@ -29,42 +29,48 @@ async function main() {
   await client.query('SET default_transaction_read_only = on');
 
   try {
-    const [siRes, siiRes, piRes, piiRes, pvRes, vaRes, jeRes, batchRes, movRes, fxRes] = await Promise.all([
-      client.query(`
-        SELECT id, invoice_number, subtotal::numeric, tax_amount::numeric,
-               COALESCE(discount_amount, 0)::numeric AS discount_amount,
-               COALESCE(stamp_duty_amount, 0)::numeric AS stamp_duty_amount,
-               total_amount::numeric, COALESCE(is_draft, false) AS is_draft, document_status
-        FROM sales_invoices
-      `),
-      client.query(`
-        SELECT sii.id, sii.invoice_id, si.invoice_number, sii.quantity::numeric, sii.unit_price::numeric,
-               sii.cogs_total_cost::numeric, sii.cogs_layer_allocations
-        FROM sales_invoice_items sii
-        JOIN sales_invoices si ON si.id = sii.invoice_id
-        WHERE COALESCE(si.is_draft, false) = false AND COALESCE(si.document_status, '') <> 'cancelled'
-      `),
-      client.query(`SELECT id, invoice_number, total_amount::numeric, COALESCE(is_draft, false) AS is_draft FROM purchase_invoices`),
-      client.query(`SELECT purchase_invoice_id, line_total::numeric FROM purchase_invoice_items`),
-      client.query(`SELECT id, voucher_number, amount::numeric, COALESCE(is_posted, true) AS is_posted FROM payment_vouchers`),
-      client.query(`SELECT payment_voucher_id, allocated_amount::numeric FROM voucher_allocations`),
-      client.query(`
-        SELECT jel.journal_entry_id, je.entry_number, jel.debit::numeric, jel.credit::numeric
-        FROM journal_entry_lines jel
-        JOIN journal_entries je ON je.id = jel.journal_entry_id
-        WHERE je.is_posted = true AND COALESCE(je.is_reversed, false) = false AND COALESCE(je.is_cancelled, false) = false
-      `),
-      client.query(`SELECT id, batch_number, current_stock::numeric FROM batches`),
-      client.query(`SELECT batch_id, quantity_change::numeric AS quantity_delta FROM inventory_transactions`),
-      client.query(`
-        SELECT coa.code AS account_code, jel.debit::numeric, jel.credit::numeric
-        FROM journal_entry_lines jel
-        JOIN journal_entries je ON je.id = jel.journal_entry_id
-        JOIN chart_of_accounts coa ON coa.id = jel.account_id
-        WHERE coa.code IN ('4930', '7300')
-          AND je.is_posted = true AND COALESCE(je.is_reversed, false) = false AND COALESCE(je.is_cancelled, false) = false
-      `),
-    ]);
+    const siRes = await client.query(`
+      SELECT id, invoice_number, subtotal::numeric, tax_amount::numeric,
+             COALESCE(discount_amount, 0)::numeric AS discount_amount,
+             COALESCE(stamp_duty_amount, 0)::numeric AS stamp_duty_amount,
+             total_amount::numeric, COALESCE(is_draft, false) AS is_draft, document_status
+      FROM sales_invoices
+    `);
+    const siiRes = await client.query(`
+      SELECT sii.id, sii.invoice_id, si.invoice_number, sii.quantity::numeric, sii.unit_price::numeric,
+             sii.cogs_total_cost::numeric, sii.cogs_layer_allocations
+      FROM sales_invoice_items sii
+      JOIN sales_invoices si ON si.id = sii.invoice_id
+      WHERE COALESCE(si.is_draft, false) = false AND COALESCE(si.document_status, '') <> 'cancelled'
+    `);
+    const piRes = await client.query(`SELECT id, invoice_number, total_amount::numeric FROM purchase_invoices`);
+    const piiRes = await client.query(`SELECT purchase_invoice_id, line_total::numeric FROM purchase_invoice_items`);
+    const pvRes = await client.query(`SELECT id, voucher_number, amount::numeric, COALESCE(is_posted, true) AS is_posted FROM payment_vouchers`);
+    const vaRes = await client.query(`SELECT payment_voucher_id, allocated_amount::numeric FROM voucher_allocations`);
+    const jeRes = await client.query(`
+      SELECT jel.journal_entry_id, je.entry_number, jel.debit::numeric, jel.credit::numeric
+      FROM journal_entry_lines jel
+      JOIN journal_entries je ON je.id = jel.journal_entry_id
+      WHERE je.is_posted = true AND COALESCE(je.is_reversed, false) = false AND COALESCE(je.is_cancelled, false) = false
+    `);
+    const batchRes = await client.query(`SELECT id, batch_number, current_stock::numeric FROM batches`);
+    const movRes = await client.query(`
+      SELECT batch_id,
+             CASE
+               WHEN LOWER(transaction_type) IN ('sale', 'delivery', 'out', 'return_out', 'transfer_out', 'issue', 'deduction')
+                 THEN -ABS(quantity::numeric)
+               ELSE quantity::numeric
+             END AS quantity_delta
+      FROM inventory_transactions
+    `);
+    const fxRes = await client.query(`
+      SELECT coa.code AS account_code, jel.debit::numeric, jel.credit::numeric
+      FROM journal_entry_lines jel
+      JOIN journal_entries je ON je.id = jel.journal_entry_id
+      JOIN chart_of_accounts coa ON coa.id = jel.account_id
+      WHERE coa.code IN ('4930', '7300')
+        AND je.is_posted = true AND COALESCE(je.is_reversed, false) = false AND COALESCE(je.is_cancelled, false) = false
+    `);
 
     const exceptions = [
       ...integrity.reconcileSalesInvoiceSubtotals(siRes.rows, siiRes.rows),
