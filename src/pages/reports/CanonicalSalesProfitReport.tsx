@@ -18,6 +18,7 @@ import {
   X,
 } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
+import { useFinance } from '../../contexts/FinanceContext';
 import { formatCurrency, formatNumber } from '../../utils/currency';
 import { ExportSalesProfitModal } from '../../components/ExportSalesProfitModal';
 import { useErpSyncListener } from '../../utils/erpSyncBus';
@@ -275,9 +276,17 @@ function getDatePreset(preset: string): { start: string; end: string } {
 // ─── Main Component ──────────────────────────────────────────────────────────
 
 export function CanonicalSalesProfitReport() {
-  const [datePreset, setDatePreset] = useState<string>('this_year');
-  const [startDate, setStartDate] = useState<string>('2026-01-01');
-  const [endDate, setEndDate] = useState<string>('2026-12-31');
+  const { dateRange: financeDateRange, setDateRange: setFinanceDateRange } = useFinance();
+  const [datePreset, setDatePreset] = useState<string>('custom');
+  const [startDate, setStartDate] = useState<string>(financeDateRange?.startDate || '2026-01-01');
+  const [endDate, setEndDate] = useState<string>(financeDateRange?.endDate || '2026-12-31');
+
+  useEffect(() => {
+    if (financeDateRange?.startDate && financeDateRange?.endDate) {
+      setStartDate(financeDateRange.startDate);
+      setEndDate(financeDateRange.endDate);
+    }
+  }, [financeDateRange?.startDate, financeDateRange?.endDate]);
 
   const [data, setData] = useState<ProfitabilitySummaryResponse | null>(null);
   const [loading, setLoading] = useState(false);
@@ -375,6 +384,7 @@ export function CanonicalSalesProfitReport() {
       const { start, end } = getDatePreset(preset);
       setStartDate(start);
       setEndDate(end);
+      setFinanceDateRange({ startDate: start, endDate: end });
     }
   };
 
@@ -551,9 +561,14 @@ export function CanonicalSalesProfitReport() {
       {/* ─── Compact Header & Date Filter Bar ─── */}
       <div className="bg-white border border-gray-200 rounded-xl px-4 py-2.5 shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-2.5">
         <div className="flex flex-wrap items-center gap-2.5">
-          <h1 className="text-base font-bold text-gray-900 tracking-tight leading-none whitespace-nowrap">
-            Sales Profitability
-          </h1>
+          <div>
+            <h1 className="text-base font-bold text-gray-900 tracking-tight leading-none whitespace-nowrap">
+              Sales Profitability
+            </h1>
+            <p className="text-[11px] text-gray-500 mt-0.5">
+              Product-level sales margin (ex-PPN, net of credit notes) &bull; Separate from Full-Company GL P&amp;L
+            </p>
+          </div>
 
           {/* Date Presets */}
           <div className="inline-flex rounded-lg bg-gray-100 p-0.5 text-xs font-medium text-gray-600">
@@ -585,8 +600,10 @@ export function CanonicalSalesProfitReport() {
               type="date"
               value={startDate}
               onChange={e => {
-                setStartDate(e.target.value);
+                const nextStart = e.target.value;
+                setStartDate(nextStart);
                 setDatePreset('custom');
+                if (nextStart && endDate) setFinanceDateRange({ startDate: nextStart, endDate });
               }}
               className="bg-transparent border-0 p-0 text-xs text-gray-700 w-24 focus:ring-0"
             />
@@ -595,8 +612,10 @@ export function CanonicalSalesProfitReport() {
               type="date"
               value={endDate}
               onChange={e => {
-                setEndDate(e.target.value);
+                const nextEnd = e.target.value;
+                setEndDate(nextEnd);
                 setDatePreset('custom');
+                if (startDate && nextEnd) setFinanceDateRange({ startDate, endDate: nextEnd });
               }}
               className="bg-transparent border-0 p-0 text-xs text-gray-700 w-24 focus:ring-0"
             />

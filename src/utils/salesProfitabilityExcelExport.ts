@@ -211,7 +211,7 @@ export function buildSalesProfitabilityWorkbook(
   const wsSummary = wb.addWorksheet('SUMMARY', {
     views: [{ state: 'frozen', ySplit: 4, showGridLines: true }],
   });
-  addBanner(wsSummary, 'SALES PROFITABILITY — EXECUTIVE SUMMARY', label, startDate, endDate);
+  addBanner(wsSummary, 'SALES PROFITABILITY — EXECUTIVE SUMMARY (PRODUCT MARGIN, SEPARATE FROM FULL-COMPANY GL P&L)', label, startDate, endDate);
 
   const summaryHeader = wsSummary.addRow(['Metric', 'Value', 'Notes']);
   summaryHeader.height = 22;

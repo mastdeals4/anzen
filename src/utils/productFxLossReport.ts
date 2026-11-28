@@ -89,9 +89,18 @@ export interface ResolvedCostLayerDetail {
   functional_cogs_idr: number;
   weighted_payment_rate: number | null;
   usd_cost_settled: number;
+  awaiting_payment_usd: number;
   unresolved_usd_settled: number;
   payment_vouchers: ResolvedPaymentInfo[];
 }
+
+export type FxSettlementStatus =
+  | 'FX Not Applicable'
+  | 'Resolved'
+  | 'Awaiting Payment'
+  | 'Partial / Awaiting Payment'
+  | 'Missing Settlement Evidence'
+  | 'Missing Cost Layer';
 
 export interface ProductFxDetailRow {
   id: string;
@@ -117,11 +126,13 @@ export interface ProductFxDetailRow {
   supplier_payment_rate_weighted: number | null; // USD-weighted payment rate across layers/payments
   usd_cost_total: number;
   usd_cost_settled: number;
+  awaiting_payment_usd_amount: number;
   unresolved_usd_amount: number;
   commercial_fx_gain_loss_idr: number | null; // Commercial FX Rate Effect (IDR): + = favorable, - = unfavorable
   actual_cogs_idr: number | null;
   product_gross_profit_idr: number | null; // invoiced_revenue_idr - actual_cogs_idr
   cost_resolution_status: 'layer_resolved' | 'single_batch_fallback' | 'unresolved';
+  fx_settlement_status: FxSettlementStatus;
   layers: ResolvedCostLayerDetail[];
 }
 
@@ -383,7 +394,11 @@ export function buildProductFxDetailRow(params: {
       ? Math.min(1, paySummary.unresolved_usd_settled / piTotalUsd)
       : 0;
 
+    const paidShare = Math.min(1, resolvedShare + unresolvedShare);
+    const awaitingShare = purchaseCurrency === 'IDR' ? 0 : Math.max(0, 1 - paidShare);
+
     const usdSettled = round4(usdCost * resolvedShare);
+    const awaitingPaymentUsd = round4(usdCost * awaitingShare);
     const unresolvedUsd = round4(usdCost * unresolvedShare);
     const funcCogs = fallbackCostIdr > 0
       ? fallbackCostIdr
@@ -402,6 +417,7 @@ export function buildProductFxDetailRow(params: {
       functional_cogs_idr: funcCogs,
       weighted_payment_rate: paySummary?.weighted_payment_rate ?? null,
       usd_cost_settled: usdSettled,
+      awaiting_payment_usd: awaitingPaymentUsd,
       unresolved_usd_settled: unresolvedUsd,
       payment_vouchers: paySummary?.payments || [],
     });
@@ -455,7 +471,23 @@ export function buildProductFxDetailRow(params: {
   const totalLayerQty = resolvedLayers.reduce((s, l) => s + l.consumed_qty, 0);
   const totalUsdCost = round4(resolvedLayers.reduce((s, l) => s + l.usd_cost, 0));
   const totalUsdSettled = round4(resolvedLayers.reduce((s, l) => s + l.usd_cost_settled, 0));
+  const totalAwaitingPaymentUsd = round4(resolvedLayers.reduce((s, l) => s + l.awaiting_payment_usd, 0));
   const totalUnresolvedUsd = round4(resolvedLayers.reduce((s, l) => s + l.unresolved_usd_settled, 0));
+
+  let fxSettlementStatus: FxSettlementStatus = 'Missing Cost Layer';
+  if (resolvedLayers.length > 0) {
+    if (resolvedLayers.every((l) => l.purchase_currency === 'IDR')) {
+      fxSettlementStatus = 'FX Not Applicable';
+    } else if (totalUnresolvedUsd > 0.005) {
+      fxSettlementStatus = 'Missing Settlement Evidence';
+    } else if (totalUsdSettled > 0 && totalAwaitingPaymentUsd > 0.005) {
+      fxSettlementStatus = 'Partial / Awaiting Payment';
+    } else if (totalUsdSettled > 0) {
+      fxSettlementStatus = 'Resolved';
+    } else {
+      fxSettlementStatus = 'Awaiting Payment';
+    }
+  }
 
   const actualPurchasePriceUsd = totalLayerQty > 0 && totalUsdCost > 0
     ? round4(totalUsdCost / totalLayerQty)
@@ -532,11 +564,13 @@ export function buildProductFxDetailRow(params: {
     supplier_payment_rate_weighted: supplierPaymentRateWeighted,
     usd_cost_total: round2(totalUsdCost),
     usd_cost_settled: round2(totalUsdSettled),
+    awaiting_payment_usd_amount: round2(totalAwaitingPaymentUsd),
     unresolved_usd_amount: round2(totalUnresolvedUsd),
     commercial_fx_gain_loss_idr: commercialFxGainLossIdr,
     actual_cogs_idr: actualCogsIdr,
     product_gross_profit_idr: productGrossProfitIdr,
     cost_resolution_status: costResolutionStatus,
+    fx_settlement_status: fxSettlementStatus,
     layers: resolvedLayers,
   };
 }

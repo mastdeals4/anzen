@@ -345,22 +345,41 @@ export function FXBusinessDashboard({
       const usdBankOutflowByVoucherId = new Map<string, number>();
       if (usdBankVouchers.length > 0) {
         const pvNumbers = Array.from(new Set(usdBankVouchers.map((v) => v.voucherNumber.trim()).filter(Boolean)));
+        const pvIds = Array.from(new Set(usdBankVouchers.map((v) => v.pvId).filter(Boolean)));
+        const pvRefCandidates = Array.from(new Set(pvNumbers.flatMap((n) => [n, `${n}-CORR`])));
         const refJeMap = new Map<string, { id: string; account_code: string; amount: number }>();
-        if (pvNumbers.length > 0 && fxCoaIds.length > 0) {
-          const { data: fxRefLines } = await supabase
-            .from('journal_entry_lines')
-            .select('journal_entry_id, account_id, debit, credit, journal_entries!inner(id, reference_number, is_posted, is_reversed, is_cancelled)')
-            .in('account_id', fxCoaIds)
-            .in('journal_entries.reference_number', pvNumbers)
-            .eq('journal_entries.is_posted', true)
-            .eq('journal_entries.is_reversed', false)
-            .eq('journal_entries.is_cancelled', false);
-          for (const l of fxRefLines || []) {
+        if ((pvRefCandidates.length > 0 || pvIds.length > 0) && fxCoaIds.length > 0) {
+          const [{ data: fxRefLinesByNum }, { data: fxRefLinesById }] = await Promise.all([
+            pvRefCandidates.length > 0
+              ? supabase
+                  .from('journal_entry_lines')
+                  .select('journal_entry_id, account_id, debit, credit, journal_entries!inner(id, reference_number, reference_id, is_posted, is_reversed, is_cancelled)')
+                  .in('account_id', fxCoaIds)
+                  .in('journal_entries.reference_number', pvRefCandidates)
+                  .eq('journal_entries.is_posted', true)
+                  .eq('journal_entries.is_reversed', false)
+                  .eq('journal_entries.is_cancelled', false)
+              : Promise.resolve({ data: [] as any[] }),
+            pvIds.length > 0
+              ? supabase
+                  .from('journal_entry_lines')
+                  .select('journal_entry_id, account_id, debit, credit, journal_entries!inner(id, reference_number, reference_id, is_posted, is_reversed, is_cancelled)')
+                  .in('account_id', fxCoaIds)
+                  .in('journal_entries.reference_id', pvIds)
+                  .eq('journal_entries.is_posted', true)
+                  .eq('journal_entries.is_reversed', false)
+                  .eq('journal_entries.is_cancelled', false)
+              : Promise.resolve({ data: [] as any[] }),
+          ]);
+          const pvNumById = new Map(usdBankVouchers.map((v) => [v.pvId, v.voucherNumber.trim()]));
+          for (const l of [...(fxRefLinesByNum || []), ...(fxRefLinesById || [])]) {
             const je: any = Array.isArray(l.journal_entries) ? l.journal_entries[0] : l.journal_entries;
             const code = coaIdToCode.get(l.account_id) || '';
             const amt = code === '7300' ? Number(l.debit || 0) - Number(l.credit || 0) : Number(l.credit || 0) - Number(l.debit || 0);
-            if (je?.reference_number) {
-              refJeMap.set(je.reference_number.trim(), { id: je.id, account_code: code, amount: amt });
+            const rawRef = je?.reference_number ? String(je.reference_number).trim() : '';
+            const baseRef = rawRef ? rawRef.replace(/-CORR$/i, '') : (je?.reference_id ? (pvNumById.get(je.reference_id) || '') : '');
+            if (baseRef) {
+              refJeMap.set(baseRef, { id: je.id, account_code: code, amount: amt });
               usdJeIds.add(je.id);
             }
           }
@@ -688,6 +707,7 @@ export function FXBusinessDashboard({
   const summary = useMemo(() => {
     let netCommercialFxIdr = 0;
     let totalUsdSettled = 0;
+    let totalAwaitingPaymentUsd = 0;
     let totalUnresolvedUsd = 0;
     let weightedPaySum = 0;
     let totalGrossProfitIdr = 0;
@@ -699,6 +719,7 @@ export function FXBusinessDashboard({
       if (r.actual_cogs_idr != null) totalCogsIdr += r.actual_cogs_idr;
       if (r.product_gross_profit_idr != null) totalGrossProfitIdr += r.product_gross_profit_idr;
       totalUsdSettled += r.usd_cost_settled;
+      totalAwaitingPaymentUsd += r.awaiting_payment_usd_amount;
       totalUnresolvedUsd += r.unresolved_usd_amount;
       if (r.supplier_payment_rate_weighted != null && r.usd_cost_settled > 0) {
         weightedPaySum += r.usd_cost_settled * r.supplier_payment_rate_weighted;
@@ -716,6 +737,7 @@ export function FXBusinessDashboard({
       approxCommercialFxUsd,
       totalUsdSettled: Math.round(totalUsdSettled * 100) / 100,
       avgWeightedPayRate: Math.round(avgWeightedPayRate * 100) / 100,
+      totalAwaitingPaymentUsd: Math.round(totalAwaitingPaymentUsd * 100) / 100,
       totalUnresolvedUsd: Math.round(totalUnresolvedUsd * 100) / 100,
       totalGrossProfitIdr: Math.round(totalGrossProfitIdr * 100) / 100,
       totalRevenueIdr: Math.round(totalRevenueIdr * 100) / 100,
@@ -733,11 +755,12 @@ export function FXBusinessDashboard({
       { Metric: 'Actual Invoice Revenue (IDR excl. PPN)', Value: summary.totalRevenueIdr },
       { Metric: 'Actual Landed COGS (IDR)', Value: summary.totalCogsIdr },
       { Metric: 'Gross Profit after COGS (IDR)', Value: summary.totalGrossProfitIdr },
-      { Metric: 'Commercial FX Rate Effect (IDR)', Value: summary.netCommercialFxIdr },
-      { Metric: 'Commercial FX Rate Effect (Approx USD)', Value: summary.approxCommercialFxUsd ?? 'Unresolved' },
+      { Metric: 'Commercial FX Rate Effect (IDR, Resolved Settlements Only)', Value: summary.netCommercialFxIdr },
+      { Metric: 'Commercial FX Rate Effect (Approx USD, Resolved Only)', Value: summary.approxCommercialFxUsd ?? '—' },
       { Metric: 'Commercial USD Cost Settled', Value: summary.totalUsdSettled },
       { Metric: 'Weighted Supplier Payment Rate (IDR/USD)', Value: summary.avgWeightedPayRate || '—' },
-      { Metric: 'Unrated / Unresolved USD Settlement Amount', Value: summary.totalUnresolvedUsd },
+      { Metric: 'Awaiting Payment USD (Unpaid USD Purchases)', Value: summary.totalAwaitingPaymentUsd },
+      { Metric: 'Missing Settlement Evidence (Paid USD without Bank JE)', Value: summary.totalUnresolvedUsd },
       { Metric: 'Pending Purchase / Batch Allocation Count', Value: summary.pendingCount },
       { Metric: 'Excluded Cancelled Sales Orders', Value: excludedCancelledCount },
       { Metric: '---', Value: '---' },
@@ -757,12 +780,13 @@ export function FXBusinessDashboard({
       'SO USD Quote Equivalent (reference only)': r.so_usd_quote_equivalent ?? '—',
       'SO Conversion Rate': r.so_rate ?? '—',
       'Purchase Invoice Number': r.purchase_invoice_number,
-      'Actual Purchase Price (USD/unit)': r.actual_purchase_price_usd ?? 'Unresolved',
-      'Purchase Recognition Rate': r.purchase_recognition_rate ?? 'Unresolved',
-      'Supplier Payment Rate': r.supplier_payment_rate_weighted ?? 'Unresolved',
-      'Actual COGS (IDR)': r.actual_cogs_idr ?? 'Unresolved',
-      'Commercial FX Rate Effect (IDR)': r.commercial_fx_gain_loss_idr ?? 'Unresolved',
-      'Gross Profit after COGS (IDR)': r.product_gross_profit_idr ?? 'Unresolved',
+      'FX Settlement Status': r.fx_settlement_status,
+      'Actual Purchase Price (USD/unit)': r.fx_settlement_status === 'FX Not Applicable' ? 'FX Not Applicable' : (r.actual_purchase_price_usd ?? r.fx_settlement_status),
+      'Purchase Recognition Rate': r.fx_settlement_status === 'FX Not Applicable' ? 'FX Not Applicable' : (r.purchase_recognition_rate ?? '—'),
+      'Supplier Payment Rate': r.fx_settlement_status === 'FX Not Applicable' ? 'FX Not Applicable' : (r.supplier_payment_rate_weighted ?? r.fx_settlement_status),
+      'Actual COGS (IDR)': r.actual_cogs_idr ?? r.fx_settlement_status,
+      'Commercial FX Rate Effect (IDR, Resolved Only)': r.fx_settlement_status === 'FX Not Applicable' ? 'FX Not Applicable' : (r.commercial_fx_gain_loss_idr ?? r.fx_settlement_status),
+      'Gross Profit after COGS (IDR)': r.product_gross_profit_idr ?? r.fx_settlement_status,
     }));
     XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(sanitizeExportRows(detailSheetRows)), 'Product FX Detail');
 
@@ -854,13 +878,13 @@ export function FXBusinessDashboard({
         <div className={`px-3.5 py-2 rounded-xl border shadow-xs flex flex-col justify-between min-h-[76px] ${
           summary.netCommercialFxIdr >= 0 ? 'bg-emerald-50/60 border-emerald-200' : 'bg-amber-50/60 border-amber-200'
         }`}>
-          <span className="text-[11px] font-semibold text-slate-600 uppercase tracking-wide">Commercial FX Rate Effect</span>
+          <span className="text-[11px] font-semibold text-slate-600 uppercase tracking-wide">Commercial FX (Resolved Only)</span>
           <div className="mt-1">
             <div className={`text-base font-bold leading-tight ${summary.netCommercialFxIdr >= 0 ? 'text-emerald-700' : 'text-amber-800'}`}>
               {summary.netCommercialFxIdr < 0 ? `-Rp ${fmt(Math.abs(summary.netCommercialFxIdr))}` : `Rp ${fmt(summary.netCommercialFxIdr)}`}
             </div>
             <div className="text-[10px] text-slate-500 mt-0.5">
-              Approx: {summary.approxCommercialFxUsd != null ? fmtUsd(summary.approxCommercialFxUsd) : '—'}
+              Resolved settlements only &bull; Approx: {summary.approxCommercialFxUsd != null ? fmtUsd(summary.approxCommercialFxUsd) : '—'}
             </div>
           </div>
         </div>
@@ -888,12 +912,15 @@ export function FXBusinessDashboard({
         </div>
 
         <div className="bg-white px-3.5 py-2 rounded-xl border border-slate-200 shadow-xs flex flex-col justify-between min-h-[76px]">
-          <span className="text-[11px] font-semibold text-amber-700 uppercase tracking-wide">Unresolved USD Settlement</span>
+          <span className="text-[11px] font-semibold text-amber-700 uppercase tracking-wide">Open / Unresolved USD</span>
           <div className="mt-1">
-            <div className={`text-base font-bold leading-tight ${summary.totalUnresolvedUsd > 0 ? 'text-amber-700' : 'text-slate-700'}`}>
-              {fmtUsd(summary.totalUnresolvedUsd)}
+            <div className={`text-base font-bold leading-tight ${summary.totalUnresolvedUsd > 0 ? 'text-amber-700' : summary.totalAwaitingPaymentUsd > 0 ? 'text-sky-700' : 'text-slate-700'}`}>
+              {fmtUsd(summary.totalAwaitingPaymentUsd)}
+              <span className="text-[10px] font-normal text-slate-500 ml-1">awaiting</span>
             </div>
-            <div className="text-[10px] text-slate-500 mt-0.5">Unrated / missing bank evidence</div>
+            <div className="text-[10px] text-slate-500 mt-0.5">
+              Missing evidence: {fmtUsd(summary.totalUnresolvedUsd)}
+            </div>
           </div>
         </div>
 
@@ -1054,38 +1081,58 @@ export function FXBusinessDashboard({
                       </td>
                       <td className="py-2.5 px-2.5 font-mono text-slate-700">{row.purchase_invoice_number}</td>
                       <td className="py-2.5 px-2.5 text-right font-mono">
-                        {row.actual_purchase_price_usd != null ? fmtUsd(row.actual_purchase_price_usd) : <span className="text-amber-700">Unresolved</span>}
+                        {row.fx_settlement_status === 'FX Not Applicable'
+                          ? <span className="text-slate-500 font-sans">FX Not Applicable</span>
+                          : row.actual_purchase_price_usd != null
+                            ? fmtUsd(row.actual_purchase_price_usd)
+                            : <span className="text-amber-700 font-sans">{row.fx_settlement_status}</span>}
                       </td>
                       <td className="py-2.5 px-2.5 text-right font-mono">
-                        {row.purchase_recognition_rate != null ? `Rp ${fmt(row.purchase_recognition_rate)}` : '—'}
+                        {row.fx_settlement_status === 'FX Not Applicable'
+                          ? <span className="text-slate-500 font-sans">FX Not Applicable</span>
+                          : row.purchase_recognition_rate != null
+                            ? `Rp ${fmt(row.purchase_recognition_rate)}`
+                            : '—'}
                       </td>
                       <td className="py-2.5 px-2.5 text-right font-mono">
-                        {row.supplier_payment_rate_weighted != null ? `Rp ${fmt(row.supplier_payment_rate_weighted)}` : <span className="text-amber-700">Unresolved</span>}
+                        {row.fx_settlement_status === 'FX Not Applicable'
+                          ? <span className="text-slate-500 font-sans">FX Not Applicable</span>
+                          : row.supplier_payment_rate_weighted != null
+                            ? `Rp ${fmt(row.supplier_payment_rate_weighted)}`
+                            : (
+                              <span className={row.fx_settlement_status === 'Awaiting Payment' ? 'text-sky-700 font-sans' : 'text-amber-700 font-sans'}>
+                                {row.fx_settlement_status}
+                              </span>
+                            )}
                       </td>
                       <td className="py-2.5 px-2.5 text-right font-mono text-slate-800">
-                        {row.actual_cogs_idr != null ? `Rp ${fmt(row.actual_cogs_idr)}` : <span className="text-amber-700">Unresolved</span>}
+                        {row.actual_cogs_idr != null ? `Rp ${fmt(row.actual_cogs_idr)}` : <span className="text-amber-700 font-sans">{row.fx_settlement_status}</span>}
                       </td>
                       <td className={`py-2.5 px-3 text-right font-mono font-bold ${
-                        row.commercial_fx_gain_loss_idr == null
-                          ? 'text-amber-700'
-                          : row.commercial_fx_gain_loss_idr >= 0
-                            ? 'text-emerald-700'
-                            : 'text-amber-800'
+                        row.fx_settlement_status === 'FX Not Applicable'
+                          ? 'text-slate-500 font-sans font-normal'
+                          : row.commercial_fx_gain_loss_idr == null
+                            ? (row.fx_settlement_status === 'Awaiting Payment' ? 'text-sky-700 font-sans font-medium' : 'text-amber-700 font-sans font-medium')
+                            : row.commercial_fx_gain_loss_idr >= 0
+                              ? 'text-emerald-700'
+                              : 'text-amber-800'
                       }`}>
-                        {row.commercial_fx_gain_loss_idr == null
-                          ? 'Unresolved'
-                          : row.commercial_fx_gain_loss_idr < 0
-                            ? `-Rp ${fmt(Math.abs(row.commercial_fx_gain_loss_idr))}`
-                            : `+Rp ${fmt(row.commercial_fx_gain_loss_idr)}`}
+                        {row.fx_settlement_status === 'FX Not Applicable'
+                          ? 'FX Not Applicable'
+                          : row.commercial_fx_gain_loss_idr == null
+                            ? row.fx_settlement_status
+                            : row.commercial_fx_gain_loss_idr < 0
+                              ? `-Rp ${fmt(Math.abs(row.commercial_fx_gain_loss_idr))}`
+                              : `+Rp ${fmt(row.commercial_fx_gain_loss_idr)}`}
                       </td>
                       <td className={`py-2.5 px-3 text-right font-mono font-bold ${
                         row.product_gross_profit_idr == null
-                          ? 'text-amber-700'
+                          ? 'text-amber-700 font-sans font-medium'
                           : row.product_gross_profit_idr >= 0
                             ? 'text-slate-900'
                             : 'text-rose-700'
                       }`}>
-                        {row.product_gross_profit_idr != null ? `Rp ${fmt(row.product_gross_profit_idr)}` : 'Unresolved'}
+                        {row.product_gross_profit_idr != null ? `Rp ${fmt(row.product_gross_profit_idr)}` : row.fx_settlement_status}
                       </td>
                     </tr>
                   ))

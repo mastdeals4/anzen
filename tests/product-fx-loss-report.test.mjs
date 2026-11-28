@@ -349,7 +349,8 @@ test('5. UI & Excel export contract: 3 sheets, exact column names, separate Acco
   assert.match(src, /'Pending - Unmatched Items'/);
   assert.match(src, /'Actual Invoice Currency'/);
   assert.match(src, /'SO USD Quote Equivalent \(reference only\)'/);
-  assert.match(src, /'Commercial FX Rate Effect \(IDR\)'/);
+  assert.match(src, /'Commercial FX Rate Effect \(IDR, Resolved Only\)'/);
+  assert.match(src, /'FX Settlement Status'/);
   assert.match(src, /Net Accounting FX \(Separate\)/);
   assert.match(src, /filteredRows\.map/);
 });
@@ -377,4 +378,167 @@ test('6. Automatic Update & P&L GL Consistency: all core finance and profitabili
   assert.doesNotMatch(finRep, /detailedPnL\?\.net_commercial_sales \?\?/);
   assert.doesNotMatch(finRep, /detailedPnL\?\.net_income \?\?/);
   assert.match(finRep, /GL Reconciliation Notice/);
+});
+
+test('7. Domestic IDR purchases classify as FX Not Applicable; unpaid USD as Awaiting Payment; paid USD missing JE as Missing Settlement Evidence', async () => {
+  const { resolvePiPaymentSummaries, buildProductFxDetailRow } = await loadProductFxModule();
+
+  // 7a. Domestic IDR purchase -> FX Not Applicable
+  const piIdr = {
+    id: 'pi-idr',
+    invoice_number: 'DOM-2026-001',
+    invoice_date: '2026-10-01',
+    currency: 'IDR',
+    exchange_rate: 1,
+    total_amount: 50000000,
+    paid_amount: 50000000,
+    balance_amount: 0,
+    supplier_name: 'Local Supplier',
+  };
+  const layerIdr = {
+    id: 'layer-idr',
+    purchase_invoice_id: 'pi-idr',
+    purchase_invoice_item_id: 'pii-idr',
+    batch_id: 'batch-idr',
+    quantity: 100,
+    currency: 'IDR',
+    exchange_rate: 1,
+    transaction_unit_cost: 500000,
+    functional_unit_cost: 500000,
+    final_functional_unit_cost: 500000,
+  };
+  const idrRow = buildProductFxDetailRow({
+    si: { id: 'si-idr', invoice_number: 'SAPJ-26-DOM', invoice_date: '2026-10-15', sales_order_id: null, customer_name: 'Cust IDR' },
+    sii: {
+      id: 'sii-idr',
+      product_id: 'p-idr',
+      product_name: 'Local Product',
+      product_unit: 'kg',
+      batch_id: 'batch-idr',
+      quantity: 10,
+      unit_price: 700000,
+      cogs_total_cost: 5000000,
+      cogs_layer_allocations: [{ layer_id: 'layer-idr', consumed_qty: 10, cost: 5000000 }],
+    },
+    so: null,
+    layersById: new Map([['layer-idr', layerIdr]]),
+    layersByBatchId: new Map([['batch-idr', [layerIdr]]]),
+    batchMap: new Map([['batch-idr', { id: 'batch-idr', purchase_invoice_id: 'pi-idr', import_price_usd: null }]]),
+    piMap: new Map([['pi-idr', piIdr]]),
+    piItemsByPiAndProduct: new Map(),
+    piPaymentsMap: new Map(),
+  });
+  assert.equal(idrRow.fx_settlement_status, 'FX Not Applicable');
+  assert.equal(idrRow.awaiting_payment_usd_amount, 0);
+  assert.equal(idrRow.unresolved_usd_amount, 0);
+  assert.equal(idrRow.commercial_fx_gain_loss_idr, null);
+
+  // 7b. Unpaid USD purchase -> Awaiting Payment (not Missing Settlement Evidence)
+  const piUnpaidUsd = {
+    id: 'pi-unpaid',
+    invoice_number: 'E0000999/2627',
+    invoice_date: '2026-11-01',
+    currency: 'USD',
+    exchange_rate: 16800,
+    total_amount: 10000,
+    paid_amount: 0,
+    balance_amount: 10000,
+    supplier_name: 'Overseas Supplier',
+  };
+  const layerUnpaid = {
+    id: 'layer-unpaid',
+    purchase_invoice_id: 'pi-unpaid',
+    purchase_invoice_item_id: 'pii-unpaid',
+    batch_id: 'batch-unpaid',
+    quantity: 100,
+    currency: 'USD',
+    exchange_rate: 16800,
+    transaction_unit_cost: 100,
+    functional_unit_cost: 1680000,
+    final_functional_unit_cost: 1680000,
+  };
+  const unpaidRow = buildProductFxDetailRow({
+    si: { id: 'si-unpaid', invoice_number: 'SAPJ-26-UNP', invoice_date: '2026-11-10', sales_order_id: null, customer_name: 'Cust' },
+    sii: {
+      id: 'sii-unpaid',
+      product_id: 'p-usd',
+      product_name: 'USD Product',
+      product_unit: 'kg',
+      batch_id: 'batch-unpaid',
+      quantity: 20,
+      unit_price: 2000000,
+      cogs_total_cost: 33600000,
+      cogs_layer_allocations: [{ layer_id: 'layer-unpaid', consumed_qty: 20, cost: 33600000 }],
+    },
+    so: null,
+    layersById: new Map([['layer-unpaid', layerUnpaid]]),
+    layersByBatchId: new Map([['batch-unpaid', [layerUnpaid]]]),
+    batchMap: new Map([['batch-unpaid', { id: 'batch-unpaid', purchase_invoice_id: 'pi-unpaid', import_price_usd: 100 }]]),
+    piMap: new Map([['pi-unpaid', piUnpaidUsd]]),
+    piItemsByPiAndProduct: new Map(),
+    piPaymentsMap: new Map(),
+  });
+  assert.equal(unpaidRow.fx_settlement_status, 'Awaiting Payment');
+  assert.equal(unpaidRow.awaiting_payment_usd_amount, 2000);
+  assert.equal(unpaidRow.unresolved_usd_amount, 0);
+
+  // 7c. Paid USD purchase missing bank JE evidence -> Missing Settlement Evidence
+  const missingEvPayments = resolvePiPaymentSummaries({
+    allocations: [
+      {
+        id: 'va-miss',
+        purchase_invoice_id: 'pi-unpaid',
+        payment_voucher_id: 'pv-miss',
+        allocated_amount: 2000,
+        voucher_number: 'PV/26-26/999',
+        voucher_date: '2026-11-12',
+        payment_currency: 'USD',
+        exchange_rate: 1,
+        amount: 2000,
+        bank_currency: 'USD',
+        is_posted: true,
+      },
+    ],
+    piMap: new Map([['pi-unpaid', piUnpaidUsd]]),
+    usdBankOutflowByVoucherId: new Map(),
+  });
+  const missingEvRow = buildProductFxDetailRow({
+    si: { id: 'si-miss', invoice_number: 'SAPJ-26-MISS', invoice_date: '2026-11-15', sales_order_id: null, customer_name: 'Cust' },
+    sii: {
+      id: 'sii-miss',
+      product_id: 'p-usd',
+      product_name: 'USD Product',
+      product_unit: 'kg',
+      batch_id: 'batch-unpaid',
+      quantity: 20,
+      unit_price: 2000000,
+      cogs_total_cost: 33600000,
+      cogs_layer_allocations: [{ layer_id: 'layer-unpaid', consumed_qty: 20, cost: 33600000 }],
+    },
+    so: null,
+    layersById: new Map([['layer-unpaid', layerUnpaid]]),
+    layersByBatchId: new Map([['batch-unpaid', [layerUnpaid]]]),
+    batchMap: new Map([['batch-unpaid', { id: 'batch-unpaid', purchase_invoice_id: 'pi-unpaid', import_price_usd: 100 }]]),
+    piMap: new Map([['pi-unpaid', piUnpaidUsd]]),
+    piItemsByPiAndProduct: new Map(),
+    piPaymentsMap: missingEvPayments,
+  });
+  assert.equal(missingEvRow.fx_settlement_status, 'Missing Settlement Evidence');
+  assert.equal(missingEvRow.unresolved_usd_amount, 400);
+  assert.equal(missingEvRow.awaiting_payment_usd_amount, 1600);
+});
+
+test('8. FX Dashboard -CORR/reference_id matching & Sales Profitability global dateRange + P&L separation', () => {
+  const fxDash = readFileSync(resolve(root, 'src/components/finance/FXBusinessDashboard.tsx'), 'utf8');
+  assert.match(fxDash, /-CORR/);
+  assert.match(fxDash, /reference_id/);
+  assert.match(fxDash, /Commercial FX Rate Effect \(IDR, Resolved Settlements Only\)/);
+  assert.match(fxDash, /Awaiting Payment USD \(Unpaid USD Purchases\)/);
+
+  const salesRep = readFileSync(resolve(root, 'src/pages/reports/CanonicalSalesProfitReport.tsx'), 'utf8');
+  assert.match(salesRep, /useFinance\(\)/);
+  assert.match(salesRep, /Separate from Full-Company GL P&amp;L/);
+
+  const salesExcel = readFileSync(resolve(root, 'src/utils/salesProfitabilityExcelExport.ts'), 'utf8');
+  assert.match(salesExcel, /SEPARATE FROM FULL-COMPANY GL P&L/);
 });
