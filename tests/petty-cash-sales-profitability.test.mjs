@@ -78,8 +78,12 @@ test('2. Live DB Rollback Acceptance: DO-26-0068, DO-26-0024, DO-26-0030, DO-26-
     // Benchmark 3: DO-26-0030: include PC-202607-026 Rp100,000
     assert.equal(await getDoLineExpenseTotal('DO-26-0030'), 100000);
 
-    // Benchmark 4: DO-26-0049: include PC-202608-038 Rp100,000 + PC-202609-002 Rp101,500 = Rp201,500
-    assert.equal(await getDoLineExpenseTotal('DO-26-0049'), 201500);
+    // Benchmark 4: DO-26-0049: PC-202608-038 Rp100,000 + PC-202609-002 Rp101,500 + PC-202609-004 share Rp20,000 = Rp221,500
+    assert.equal(await getDoLineExpenseTotal('DO-26-0049'), 221500);
+
+    // Multi-DO Sanbe (EXP/25/263 + PCMIG-2512-0001 across DO-25-0001 & DO-25-0002, excluding DO-25-0003)
+    assert.equal(await getDoLineExpenseTotal('DO-25-0001'), 23360.65);
+    assert.equal(await getDoLineExpenseTotal('DO-25-0002'), 1401639.35);
 
     // Benchmark 5: PC-202610-018: retain Rp575,000 allocated to DO-26-0072 and Rp320,000 unallocated
     assert.equal(await getDoLineExpenseTotal('DO-26-0072'), 575000);
