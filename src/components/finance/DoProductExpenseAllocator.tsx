@@ -274,7 +274,8 @@ export function DoProductExpenseAllocator({
 
   function deriveHeaderDcId(lines: DoProductAllocationLine[], fallback: string): string {
     const uniqueDcIds = Array.from(new Set(lines.map((l) => l.delivery_challan_id)));
-    return uniqueDcIds.length === 1 ? uniqueDcIds[0] : (uniqueDcIds[0] || fallback || '');
+    if (fallback && uniqueDcIds.includes(fallback)) return fallback;
+    return uniqueDcIds[0] || fallback || '';
   }
 
   const toggleExpandDo = (doId: string) => {
@@ -309,7 +310,7 @@ export function DoProductExpenseAllocator({
 
     const { lines } = allocateExpenseByNormalizedWeight(expenseAmount, nextBase);
     onChange({
-      deliveryChallanId: lines.length > 0 ? deriveHeaderDcId(lines, '') : '',
+      deliveryChallanId: lines.length > 0 ? deriveHeaderDcId(lines, deliveryChallanId) : '',
       allocations: lines,
       validation: validateExpenseAllocations(expenseAmount, lines),
     });
@@ -344,19 +345,19 @@ export function DoProductExpenseAllocator({
   const currentLinkedDo = pinnedDos.find((d) => d.id === deliveryChallanId);
 
   return (
-    <div className="my-2 p-3 bg-blue-50/50 border border-blue-200 rounded-lg space-y-2.5">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 flex-wrap">
-          <Scale className="w-4 h-4 text-blue-700" />
-          <span className="text-xs font-bold text-blue-900 uppercase tracking-wide">
-            Multi-DO / Multi-Product Delivery Allocation
+    <div className="my-1.5 p-2 bg-blue-50/50 border border-blue-200 rounded-lg space-y-1.5">
+      <div className="flex flex-wrap items-center justify-between gap-1.5">
+        <div className="flex items-center gap-1.5 flex-wrap">
+          <Scale className="w-3.5 h-3.5 text-blue-700" />
+          <span className="text-[11px] font-bold text-blue-900 uppercase tracking-wide">
+            Multi-DO / Multi-Product Allocation
           </span>
           <span className="text-[11px] text-blue-700">
-            ({allocations.length} product line{allocations.length === 1 ? '' : 's'} selected)
+            ({allocations.length} line{allocations.length === 1 ? '' : 's'})
           </span>
           {currentLinkedDo && (
             <span className="text-[10px] font-mono px-1.5 py-0.5 bg-white border border-blue-200 text-blue-800 rounded">
-              Linked DO: {currentLinkedDo.challan_number}
+              Primary DO: {currentLinkedDo.challan_number}
             </span>
           )}
         </div>
@@ -365,7 +366,7 @@ export function DoProductExpenseAllocator({
           <button
             type="button"
             onClick={handleAutoSplitByWeight}
-            className="px-2.5 py-1 text-xs bg-white border border-blue-300 text-blue-700 hover:bg-blue-100 rounded shadow-xs font-medium transition"
+            className="h-7 px-2 text-[11px] bg-white border border-blue-300 text-blue-700 hover:bg-blue-100 rounded shadow-xs font-medium transition"
           >
             Auto-Split by Weight (kg)
           </button>
@@ -379,14 +380,14 @@ export function DoProductExpenseAllocator({
           type="text"
           value={searchTerm}
           onChange={(e) => setSearchTerm(e.target.value)}
-          placeholder="Search all historical DOs by DO number (e.g. DO-26-0019), customer, product, or SO..."
-          className="w-full pl-8 pr-8 py-1.5 text-xs bg-white border border-blue-200 rounded-md focus:ring-1 focus:ring-blue-500 focus:border-blue-500"
+          placeholder="Search DO number (e.g. DO-26-0019), customer, product, or SO..."
+          className="w-full h-8 pl-8 pr-8 py-1 text-xs bg-white border border-blue-200 rounded-md focus:ring-1 focus:ring-blue-500 focus:border-blue-500"
         />
         {loading && <Loader2 className="w-3.5 h-3.5 text-blue-500 animate-spin absolute right-2.5 top-2" />}
       </div>
 
       {/* Expandable DO List with Product Checkboxes */}
-      <div className="max-h-52 overflow-y-auto bg-white border border-blue-100 rounded-md divide-y divide-gray-100">
+      <div className="max-h-36 overflow-y-auto bg-white border border-blue-100 rounded-md divide-y divide-gray-100">
         {loading && displayedDos.length === 0 ? (
           <div className="p-3 text-xs text-gray-400 text-center">Searching delivery orders...</div>
         ) : displayedDos.length === 0 ? (
@@ -502,43 +503,43 @@ export function DoProductExpenseAllocator({
               </thead>
               <tbody className="divide-y divide-slate-100">
                 {allocations.map((line) => (
-                  <tr key={line.delivery_challan_item_id} className="hover:bg-slate-50">
-                    <td className="px-2.5 py-1.5 font-medium text-slate-900">
+                  <tr key={line.delivery_challan_item_id} className="hover:bg-slate-50 h-9">
+                    <td className="px-2 py-1 font-medium text-slate-900">
                       {line.product_name}
                       {line.customer_name && (
-                        <div className="text-[10px] text-slate-400">{line.customer_name}</div>
+                        <span className="ml-1.5 text-[10px] font-normal text-slate-400">({line.customer_name})</span>
                       )}
                     </td>
-                    <td className="px-2 py-1.5 font-mono text-blue-700 whitespace-nowrap">
+                    <td className="px-2 py-1 font-mono text-blue-700 whitespace-nowrap">
                       {line.challan_number}
                     </td>
-                    <td className="px-2 py-1.5 text-right font-mono text-slate-700">
+                    <td className="px-2 py-1 text-right font-mono text-slate-700 whitespace-nowrap">
                       {line.normalized_qty_kg != null
                         ? `${line.normalized_qty_kg.toLocaleString('id-ID')} kg`
                         : <span className="text-amber-700 font-sans">{line.delivered_qty} {line.unit} (Manual)</span>}
                     </td>
-                    <td className="px-2 py-1.5 text-right">
+                    <td className="px-1.5 py-1 text-right">
                       <input
                         type="number"
                         min="0"
                         max="100"
-                        step="0.01"
+                        step="any"
                         value={line.allocation_pct === 0 ? '' : line.allocation_pct}
                         onChange={(e) => handleManualChange(line.delivery_challan_item_id, 'allocation_pct', parseFloat(e.target.value) || 0)}
-                        className="w-20 text-right font-mono border border-gray-300 rounded px-1.5 py-0.5 text-xs"
+                        className="w-24 h-8 text-right font-mono border border-gray-300 rounded px-1.5 py-0.5 text-xs"
                       />
                     </td>
-                    <td className="px-2 py-1.5 text-right">
+                    <td className="px-1.5 py-1 text-right">
                       <input
                         type="number"
                         min="0"
                         step="any"
                         value={line.allocated_amount === 0 ? '' : line.allocated_amount}
                         onChange={(e) => handleManualChange(line.delivery_challan_item_id, 'allocated_amount', parseFloat(e.target.value) || 0)}
-                        className="w-28 text-right font-mono font-semibold border border-gray-300 rounded px-1.5 py-0.5 text-xs"
+                        className="w-28 h-8 text-right font-mono font-semibold border border-gray-300 rounded px-1.5 py-0.5 text-xs"
                       />
                     </td>
-                    <td className="px-2.5 py-1.5 text-right font-mono text-slate-800 whitespace-nowrap">
+                    <td className="px-2 py-1 text-right font-mono text-slate-800 whitespace-nowrap">
                       {line.cost_per_kg != null ? `Rp ${fmtIdr(line.cost_per_kg)}/kg` : '—'}
                     </td>
                   </tr>
@@ -547,7 +548,7 @@ export function DoProductExpenseAllocator({
             </table>
           </div>
 
-          <div className="px-3 py-2 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="px-2.5 py-1.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
             <div className="flex items-center gap-4">
               <span>
                 Allocated: <strong className="font-mono">Rp {fmtIdr(validation.allocatedTotal)}</strong>

@@ -390,3 +390,139 @@ test('11. Server-side DO search & pagination contract + EXP/26-26/015 -> DO-26-0
     await pool.end();
   }
 });
+
+test('12. EXP/26-26/015 exact 3-line allocation across DO-26-0019 (6450+550 kg Corn Starch) & DO-26-0020 (250 kg Sulfamethoxazole) = 7250 kg, step="any", and JE2605-0006 unchanged', {
+  skip: !process.env.READONLY_AUDIT_DB_URL && !process.env.SUPABASE_DB_URL ? 'DB URL not set' : false,
+}, async () => {
+  const allocUi = readFileSync(resolve(root, 'src/components/finance/DoProductExpenseAllocator.tsx'), 'utf8');
+  // Must NOT restrict percentage input to step="0.01" (causes HTML5 "Enter a valid value" on 88.965517)
+  assert.doesNotMatch(allocUi, /step="0\.01"/);
+
+  // Unit math verification for exact 3-line split of Rp 350,000 across 7,250 kg
+  const split = allocMod.allocateExpenseByNormalizedWeight(350000, [
+    {
+      delivery_challan_id: '2659554c-25d0-4bd8-8b15-90512e96a4df',
+      challan_number: 'DO-26-0019',
+      delivery_challan_item_id: '304b96eb-7204-4f10-af13-4cec70266696',
+      product_id: '76a03a5b-c02d-49b0-8ed3-6f53d61a62c9',
+      product_name: 'Corn Starch BP',
+      delivered_qty: 6450,
+      unit: 'kg',
+    },
+    {
+      delivery_challan_id: '2659554c-25d0-4bd8-8b15-90512e96a4df',
+      challan_number: 'DO-26-0019',
+      delivery_challan_item_id: '23ff20cb-355b-45ea-ab39-b465a84eac49',
+      product_id: '76a03a5b-c02d-49b0-8ed3-6f53d61a62c9',
+      product_name: 'Corn Starch BP',
+      delivered_qty: 550,
+      unit: 'kg',
+    },
+    {
+      delivery_challan_id: '73ba7cd3-6dcf-4cfc-a1cd-0b416ee55732',
+      challan_number: 'DO-26-0020',
+      delivery_challan_item_id: 'dci-sulfa',
+      product_id: 'p-sulfa',
+      product_name: 'Sulfamethoxazole USP',
+      delivered_qty: 250,
+      unit: 'kg',
+    },
+  ]);
+
+  assert.equal(split.lines[0].allocation_pct, 88.965517);
+  assert.equal(split.lines[0].allocated_amount, 311379.31);
+  assert.equal(split.lines[0].cost_per_kg, 48.28);
+
+  assert.equal(split.lines[1].allocation_pct, 7.586207);
+  assert.equal(split.lines[1].allocated_amount, 26551.72);
+  assert.equal(split.lines[1].cost_per_kg, 48.28);
+
+  assert.equal(split.lines[2].allocation_pct, 3.448276);
+  assert.equal(split.lines[2].allocated_amount, 12068.97);
+  assert.equal(split.lines[2].cost_per_kg, 48.28);
+
+  const validation = allocMod.validateExpenseAllocations(350000, split.lines);
+  assert.equal(validation.isBalanced, true);
+  assert.equal(validation.allocatedTotal, 350000);
+
+  // Live DB rollback proof: save all 3 items on EXP/26-26/015, verify invoice line allocation & JE2605-0006 unchanged
+  const connStr = process.env.SUPABASE_DB_URL || process.env.READONLY_AUDIT_DB_URL;
+  const pool = new pg.Pool({ connectionString: connStr, ssl: { rejectUnauthorized: false } });
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+
+    const exp015 = await client.query(`SELECT id, delivery_challan_id FROM finance_expenses WHERE voucher_number = 'EXP/26-26/015'`);
+    const e015Id = exp015.rows[0].id;
+    const jeBefore = await client.query(
+      `SELECT id, entry_number, total_debit, total_credit FROM journal_entries WHERE entry_number = 'JE2605-0006'`
+    );
+
+    const do20Items = await client.query(
+      `SELECT dci.id, dci.product_id, dci.quantity, p.product_name, p.unit FROM delivery_challan_items dci JOIN products p ON p.id = dci.product_id WHERE dci.challan_id = '73ba7cd3-6dcf-4cfc-a1cd-0b416ee55732'`
+    );
+    const sulfaItem = do20Items.rows[0];
+
+    const payload3Lines = allocMod.allocateExpenseByNormalizedWeight(350000, [
+      {
+        delivery_challan_id: '2659554c-25d0-4bd8-8b15-90512e96a4df',
+        challan_number: 'DO-26-0019',
+        delivery_challan_item_id: '304b96eb-7204-4f10-af13-4cec70266696',
+        product_id: '76a03a5b-c02d-49b0-8ed3-6f53d61a62c9',
+        product_name: 'Corn Starch BP',
+        delivered_qty: 6450,
+        unit: 'kg',
+      },
+      {
+        delivery_challan_id: '2659554c-25d0-4bd8-8b15-90512e96a4df',
+        challan_number: 'DO-26-0019',
+        delivery_challan_item_id: '23ff20cb-355b-45ea-ab39-b465a84eac49',
+        product_id: '76a03a5b-c02d-49b0-8ed3-6f53d61a62c9',
+        product_name: 'Corn Starch BP',
+        delivered_qty: 550,
+        unit: 'kg',
+      },
+      {
+        delivery_challan_id: '73ba7cd3-6dcf-4cfc-a1cd-0b416ee55732',
+        challan_number: 'DO-26-0020',
+        delivery_challan_item_id: sulfaItem.id,
+        product_id: sulfaItem.product_id,
+        product_name: sulfaItem.product_name,
+        delivered_qty: Number(sulfaItem.quantity),
+        unit: sulfaItem.unit,
+      },
+    ]).lines;
+
+    await client.query(
+      `UPDATE finance_expenses SET sales_order_allocations = $1::jsonb WHERE id = $2`,
+      [JSON.stringify(payload3Lines), e015Id]
+    );
+
+    const reopened = await client.query(
+      `SELECT delivery_challan_id, jsonb_array_length(sales_order_allocations) AS len, sales_order_allocations FROM finance_expenses WHERE id = $1`,
+      [e015Id]
+    );
+    assert.equal(reopened.rows[0].len, 3);
+    assert.equal(reopened.rows[0].delivery_challan_id, '73ba7cd3-6dcf-4cfc-a1cd-0b416ee55732');
+
+    const lineExpRes = await client.query(`
+      SELECT sii.delivery_challan_item_id, le.sales_expense
+      FROM get_sales_profitability_line_expenses('2025-01-01', '2026-11-20') le
+      JOIN sales_invoice_items sii ON sii.id = le.line_id
+      WHERE sii.delivery_challan_item_id = ANY($1::uuid[])
+    `, [payload3Lines.map(l => l.delivery_challan_item_id)]);
+
+    const sumLineExp = lineExpRes.rows.reduce((s, r) => s + Number(r.sales_expense), 0);
+    assert.ok(sumLineExp >= 350000 - 0.05);
+
+    const jeAfter = await client.query(
+      `SELECT id, entry_number, total_debit, total_credit FROM journal_entries WHERE entry_number = 'JE2605-0006'`
+    );
+    assert.deepEqual(jeAfter.rows, jeBefore.rows);
+
+    await client.query('ROLLBACK');
+  } finally {
+    client.release();
+    await pool.end();
+  }
+});

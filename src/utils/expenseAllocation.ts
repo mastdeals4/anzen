@@ -31,7 +31,6 @@ export interface AllocationValidationSummary {
 }
 
 const round2 = (n: number) => Math.round((Number(n) || 0) * 100) / 100;
-const round4 = (n: number) => Math.round((Number(n) || 0) * 10000) / 10000;
 const round6 = (n: number) => Math.round((Number(n) || 0) * 1000000) / 1000000;
 
 const KG_FACTORS: Record<string, number> = {
@@ -116,6 +115,7 @@ export function allocateExpenseByNormalizedWeight(
 
   const totalKg = enriched.reduce((s, l) => s + (l.normalized_qty_kg || 0), 0);
   let runningAllocated = 0;
+  let runningPct = 0;
 
   const result: DoProductAllocationLine[] = enriched.map((l, idx) => {
     const kg = l.normalized_qty_kg || 0;
@@ -124,7 +124,10 @@ export function allocateExpenseByNormalizedWeight(
       ? (isLast ? round2(total - runningAllocated) : round2((total * kg) / totalKg))
       : 0;
     runningAllocated = round2(runningAllocated + amount);
-    const pct = total > 0 ? round4((amount / total) * 100) : 0;
+    const pct = totalKg > 0 && total > 0
+      ? (isLast ? round6(100 - runningPct) : round6((kg / totalKg) * 100))
+      : 0;
+    runningPct = round6(runningPct + pct);
 
     return {
       ...l,
@@ -158,8 +161,8 @@ export function updateLineAllocationValue(
       ? round2((val / 100) * total)
       : round2(val);
     const allocation_pct = field === 'allocation_pct'
-      ? round4(val)
-      : (total > 0 ? round4((allocated_amount / total) * 100) : 0);
+      ? round6(val)
+      : (total > 0 ? round6((allocated_amount / total) * 100) : 0);
 
     return {
       ...l,
@@ -179,20 +182,29 @@ export function validateExpenseAllocations(
   lines: DoProductAllocationLine[]
 ): AllocationValidationSummary {
   const total = round2(totalExpense);
+  const hasNegative = lines.some(
+    (l) => !Number.isFinite(Number(l.allocated_amount)) || Number(l.allocated_amount) < 0 || Number(l.allocation_pct) < 0
+  );
   const allocatedTotal = round2(lines.reduce((s, l) => s + (Number(l.allocated_amount) || 0), 0));
+  const pctTotal = round6(lines.reduce((s, l) => s + (Number(l.allocation_pct) || 0), 0));
   const remainingAmount = round2(total - allocatedTotal);
-  const isBalanced = lines.length === 0 || Math.abs(remainingAmount) < 0.01;
+  const pctBalanced = lines.length === 0 || total <= 0 || Math.abs(100 - pctTotal) <= 0.05;
+  const isBalanced = !hasNegative && (lines.length === 0 || (Math.abs(remainingAmount) <= 0.01 && pctBalanced));
   const exceedsExpense = lines.length > 0 && remainingAmount < -0.01;
   const isIncomplete = lines.length > 0 && remainingAmount > 0.01;
   const requiresManualConversion = lines.some((l) => !l.convertible_to_kg);
 
   let warningMessage: string | null = null;
-  if (requiresManualConversion && isIncomplete) {
+  if (hasNegative) {
+    warningMessage = 'All allocation amounts and percentages must be non-negative.';
+  } else if (requiresManualConversion && isIncomplete) {
     warningMessage = 'One or more selected products lack a reliable kg conversion. Enter manual allocation amounts/percentages.';
   } else if (exceedsExpense) {
     warningMessage = `Allocated total exceeds expense amount by Rp ${Math.abs(remainingAmount).toLocaleString('id-ID')}.`;
   } else if (isIncomplete) {
     warningMessage = `Allocation incomplete: Rp ${remainingAmount.toLocaleString('id-ID')} remaining to allocate.`;
+  } else if (!pctBalanced) {
+    warningMessage = `Allocation percentages total ${pctTotal.toFixed(4)}% instead of 100%.`;
   }
 
   return {
