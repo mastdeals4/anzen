@@ -512,7 +512,7 @@ export async function fetchCanonicalSalesProfitability(options: {
       const grossSales = Number(ord.gross_sales ?? Math.round(qty * sellPrice * 100) / 100);
       const lineCost = costResolution.lineCost;
       const unitCost = costResolution.unitCost;
-      const salesExp = Number(ord.line_sales_expense ?? 0);
+      const salesExp = Number(ord.line_sales_expense ?? (ord as any).sales_expense ?? 0);
       const netRealization = Math.round((grossSales - salesExp) * 100) / 100;
       const grossProfit = lineCost != null ? Math.round((grossSales - lineCost) * 100) / 100 : null;
       const netProfit = grossProfit != null ? Math.round((grossProfit - salesExp) * 100) / 100 : null;

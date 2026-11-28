@@ -343,16 +343,19 @@ test('4. Cancelled SO exclusion, Awaiting Batch Allocation, Shortage + Draft PO,
 });
 
 test('5. UI & Excel export contract: 3 sheets, exact column names, separate Accounting FX, and on-screen/export agreement', () => {
-  const src = readFileSync(resolve(root, 'src/components/finance/FXBusinessDashboard.tsx'), 'utf8');
-  assert.match(src, /'FX Summary'/);
-  assert.match(src, /'Product FX Detail'/);
-  assert.match(src, /'Pending - Unmatched Items'/);
-  assert.match(src, /'Actual Invoice Currency'/);
-  assert.match(src, /'SO USD Quote Equivalent \(reference only\)'/);
-  assert.match(src, /'Commercial FX Rate Effect \(IDR, Resolved Only\)'/);
-  assert.match(src, /'FX Settlement Status'/);
-  assert.match(src, /Net Accounting FX \(Separate\)/);
-  assert.match(src, /filteredRows\.map/);
+  const dash = readFileSync(resolve(root, 'src/components/finance/FXBusinessDashboard.tsx'), 'utf8');
+  assert.match(dash, /buildProductFxWorkbook/);
+  assert.match(dash, /Net Accounting FX \(Separate\)/);
+
+  const exp = readFileSync(resolve(root, 'src/utils/productFxExcelExport.ts'), 'utf8');
+  assert.match(exp, /'FX Summary'/);
+  assert.match(exp, /'Product FX Detail'/);
+  assert.match(exp, /'Pending - Unmatched Items'/);
+  assert.match(exp, /'Actual Invoice Currency'/);
+  assert.match(exp, /'SO USD Quote Equivalent \(reference only\)'/);
+  assert.match(exp, /'Commercial FX Rate Effect \(IDR, Resolved Only\)'/);
+  assert.match(exp, /'FX Settlement Status'/);
+  assert.match(exp, /filteredRows/);
 });
 
 test('6. Automatic Update & P&L GL Consistency: all core finance and profitability reports subscribe to useErpSyncListener and P&L uses pnlModel consistently', () => {
@@ -532,8 +535,11 @@ test('8. FX Dashboard -CORR/reference_id matching & Sales Profitability global d
   const fxDash = readFileSync(resolve(root, 'src/components/finance/FXBusinessDashboard.tsx'), 'utf8');
   assert.match(fxDash, /-CORR/);
   assert.match(fxDash, /reference_id/);
-  assert.match(fxDash, /Commercial FX Rate Effect \(IDR, Resolved Settlements Only\)/);
-  assert.match(fxDash, /Awaiting Payment USD \(Unpaid USD Purchases\)/);
+  assert.match(fxDash, /buildProductFxWorkbook/);
+
+  const fxExp = readFileSync(resolve(root, 'src/utils/productFxExcelExport.ts'), 'utf8');
+  assert.match(fxExp, /Commercial FX Rate Effect \(IDR, Resolved Settlements Only\)/);
+  assert.match(fxExp, /Awaiting Payment USD \(Unpaid USD Purchases\)/);
 
   const salesRep = readFileSync(resolve(root, 'src/pages/reports/CanonicalSalesProfitReport.tsx'), 'utf8');
   assert.match(salesRep, /useFinance\(\)/);
@@ -541,4 +547,20 @@ test('8. FX Dashboard -CORR/reference_id matching & Sales Profitability global d
 
   const salesExcel = readFileSync(resolve(root, 'src/utils/salesProfitabilityExcelExport.ts'), 'utf8');
   assert.match(salesExcel, /SEPARATE FROM FULL-COMPANY GL P&L/);
+});
+
+test('9. adaptBatchOrdersResponse maps RPC sales_expense to line_sales_expense and erpSyncBus maps cross-user postgres_changes', async () => {
+  const normSource = readFileSync(resolve(root, 'src/utils/salesProfitReportNormalizers.ts'), 'utf8');
+  const { outputText: normOut } = ts.transpileModule(normSource, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  });
+  const normMod = await import(`data:text/javascript;base64,${Buffer.from(normOut).toString('base64')}`);
+  const adapted = normMod.adaptBatchOrdersResponse([{ line_id: 'l1', sales_expense: 69230.77 }]);
+  assert.equal(adapted[0].line_sales_expense, 69230.77);
+
+  const busSource = readFileSync(resolve(root, 'src/utils/erpSyncBus.ts'), 'utf8');
+  assert.match(busSource, /postgres_changes/);
+  assert.match(busSource, /handlePostgresChangePayload/);
+  assert.match(busSource, /purchase_batch_cost_layers/);
+  assert.match(busSource, /fx_revaluations/);
 });

@@ -497,11 +497,19 @@ export function adaptBatchOrdersResponse(
   raw: unknown,
   contextLabel = 'batch'
 ): NormalizedOrderSaleRow[] {
-  if (Array.isArray(raw)) {
-    return raw as NormalizedOrderSaleRow[];
+  const rows = Array.isArray(raw)
+    ? raw
+    : (raw && typeof raw === 'object' && Array.isArray((raw as Record<string, unknown>).orders)
+        ? ((raw as Record<string, unknown>).orders as unknown[])
+        : null);
+  if (!rows) {
+    throw new Error(`Invalid batch orders RPC response for ${contextLabel}: expected JSON array`);
   }
-  if (raw && typeof raw === 'object' && Array.isArray((raw as Record<string, unknown>).orders)) {
-    return (raw as Record<string, unknown>).orders as NormalizedOrderSaleRow[];
-  }
-  throw new Error(`Invalid batch orders RPC response for ${contextLabel}: expected JSON array`);
+  return rows.map((item) => {
+    const o = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>;
+    return {
+      ...(o as unknown as NormalizedOrderSaleRow),
+      line_sales_expense: Number(o.line_sales_expense ?? o.sales_expense ?? 0),
+    };
+  });
 }

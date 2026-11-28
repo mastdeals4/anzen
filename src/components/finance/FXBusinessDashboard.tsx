@@ -6,8 +6,7 @@ import {
   TrendingUp, Download, Search, AlertCircle, RefreshCw, Filter, Layers,
   Clock, X
 } from 'lucide-react';
-import * as XLSX from 'xlsx';
-import { sanitizeExportRows } from '../../utils/csvSafe';
+import { buildProductFxWorkbook } from '../../utils/productFxExcelExport';
 import {
   fetchAllPages,
   summarizePostedGlFx,
@@ -746,73 +745,30 @@ export function FXBusinessDashboard({
     };
   }, [filteredRows, filteredPendingItems]);
 
-  // Single Download Excel button exporting 3 sheets matching on-screen totals
-  const handleExportExcel = () => {
-    const wb = XLSX.utils.book_new();
-
-    const summarySheetRows = [
-      { Metric: 'Reporting Date Range', Value: `${dateRange?.startDate || 'All'} to ${dateRange?.endDate || 'All'}` },
-      { Metric: 'Actual Invoice Revenue (IDR excl. PPN)', Value: summary.totalRevenueIdr },
-      { Metric: 'Actual Landed COGS (IDR)', Value: summary.totalCogsIdr },
-      { Metric: 'Gross Profit after COGS (IDR)', Value: summary.totalGrossProfitIdr },
-      { Metric: 'Commercial FX Rate Effect (IDR, Resolved Settlements Only)', Value: summary.netCommercialFxIdr },
-      { Metric: 'Commercial FX Rate Effect (Approx USD, Resolved Only)', Value: summary.approxCommercialFxUsd ?? '—' },
-      { Metric: 'Commercial USD Cost Settled', Value: summary.totalUsdSettled },
-      { Metric: 'Weighted Supplier Payment Rate (IDR/USD)', Value: summary.avgWeightedPayRate || '—' },
-      { Metric: 'Awaiting Payment USD (Unpaid USD Purchases)', Value: summary.totalAwaitingPaymentUsd },
-      { Metric: 'Missing Settlement Evidence (Paid USD without Bank JE)', Value: summary.totalUnresolvedUsd },
-      { Metric: 'Pending Purchase / Batch Allocation Count', Value: summary.pendingCount },
-      { Metric: 'Excluded Cancelled Sales Orders', Value: excludedCancelledCount },
-      { Metric: '---', Value: '---' },
-      { Metric: 'Net Accounting FX Gain/Loss (GL 4930 - GL 7300, Separate)', Value: accountingFx.totalNetAccountingFx },
-      { Metric: 'Realised Accounting FX (Net IDR)', Value: accountingFx.netRealized },
-      { Metric: 'Unrealised Accounting FX (Net IDR)', Value: accountingFx.netUnrealized },
-    ];
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(sanitizeExportRows(summarySheetRows)), 'FX Summary');
-
-    const detailSheetRows = filteredRows.map((r) => ({
-      'Sales Invoice Number': r.si_number,
-      'Actual Invoice Currency': r.actual_invoice_currency,
-      'Product Name': r.product_name,
-      'Quantity': r.invoiced_qty,
-      'Actual Selling Price (IDR/unit)': r.selling_price_per_unit,
-      'Actual Invoice Revenue (IDR excl. PPN)': r.invoiced_revenue_idr,
-      'SO USD Quote Equivalent (reference only)': r.so_usd_quote_equivalent ?? '—',
-      'SO Conversion Rate': r.so_rate ?? '—',
-      'Purchase Invoice Number': r.purchase_invoice_number,
-      'FX Settlement Status': r.fx_settlement_status,
-      'Actual Purchase Price (USD/unit)': r.fx_settlement_status === 'FX Not Applicable' ? 'FX Not Applicable' : (r.actual_purchase_price_usd ?? r.fx_settlement_status),
-      'Purchase Recognition Rate': r.fx_settlement_status === 'FX Not Applicable' ? 'FX Not Applicable' : (r.purchase_recognition_rate ?? '—'),
-      'Supplier Payment Rate': r.fx_settlement_status === 'FX Not Applicable' ? 'FX Not Applicable' : (r.supplier_payment_rate_weighted ?? r.fx_settlement_status),
-      'Actual COGS (IDR)': r.actual_cogs_idr ?? r.fx_settlement_status,
-      'Commercial FX Rate Effect (IDR, Resolved Only)': r.fx_settlement_status === 'FX Not Applicable' ? 'FX Not Applicable' : (r.commercial_fx_gain_loss_idr ?? r.fx_settlement_status),
-      'Gross Profit after COGS (IDR)': r.product_gross_profit_idr ?? r.fx_settlement_status,
-    }));
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(sanitizeExportRows(detailSheetRows)), 'Product FX Detail');
-
-    const pendingSheetRows = [
-      ...filteredPendingItems.map((p) => ({
-        'Category': p.pending_status,
-        'Sales Order': p.so_number,
-        'Order Date': p.so_date,
-        'Customer': p.customer_name,
-        'Product': p.product_name,
-        'Pending Qty': `${p.pending_qty} ${p.product_unit}`,
-        'Planned Procurement': p.planned_po_note || '—',
-      })),
-      ...unmatchedPiExposures.map((u) => ({
-        'Category': 'Unallocated USD Purchase Exposure',
-        'Sales Order': '—',
-        'Order Date': '—',
-        'Customer': u.supplier_name,
-        'Product': `PI ${u.pi_number}`,
-        'Pending Qty': `USD ${u.unsold_unmatched_usd.toFixed(2)}`,
-        'Planned Procurement': `Unallocated ${u.unallocated_share_pct}% (Unpaid USD ${u.pi_unpaid_usd.toFixed(2)})`,
-      })),
-    ];
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(sanitizeExportRows(pendingSheetRows)), 'Pending - Unmatched Items');
-
-    XLSX.writeFile(wb, `Product_FX_Loss_Report_${new Date().toISOString().slice(0, 10)}.xlsx`);
+  // Single Download Excel button exporting 3 sheets matching on-screen totals with numeric IDR/USD cells
+  const handleExportExcel = async () => {
+    const wb = buildProductFxWorkbook({
+      startDate: dateRange?.startDate || 'All',
+      endDate: dateRange?.endDate || 'All',
+      summary,
+      accountingFx,
+      excludedCancelledCount,
+      filteredRows,
+      filteredPendingItems,
+      unmatchedPiExposures,
+    });
+    const buffer = await wb.xlsx.writeBuffer();
+    const blob = new Blob([buffer as BlobPart], {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    });
+    const url = window.URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `Product_FX_Loss_Report_${new Date().toISOString().slice(0, 10)}.xlsx`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.URL.revokeObjectURL(url);
   };
 
   return (

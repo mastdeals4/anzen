@@ -143,6 +143,67 @@ const TAB_ID = typeof crypto !== 'undefined' && crypto.randomUUID
 const BROADCAST_CHANNEL_NAME = 'sapj_erp_sync_bus';
 const DOM_EVENT_NAME = 'sapj_erp_internal_sync';
 const SUPABASE_SYNC_CHANNEL_NAME = 'sapj_erp_broadcast_sync';
+const SUPABASE_DB_SYNC_CHANNEL_NAME = 'sapj_erp_db_sync';
+
+const DB_TABLE_TO_DOMAINS: Record<string, ErpDomain[]> = {
+  sales_orders: ['sales_orders', 'dashboard'],
+  delivery_challans: ['delivery_challans', 'inventory'],
+  sales_invoices: ['sales_invoices', 'dashboard'],
+  sales_invoice_items: ['sales_invoices'],
+  credit_notes: ['credit_notes', 'sales_invoices', 'inventory'],
+  credit_note_items: ['credit_notes', 'sales_invoices'],
+  material_returns: ['material_returns', 'inventory'],
+  purchase_orders: ['purchases', 'inventory'],
+  purchase_invoices: ['purchases', 'inventory'],
+  purchase_invoice_items: ['purchases', 'inventory'],
+  batches: ['inventory', 'purchases'],
+  purchase_batch_cost_layers: ['inventory', 'purchases'],
+  inventory_transactions: ['inventory'],
+  payment_vouchers: ['vouchers', 'purchases'],
+  receipt_vouchers: ['vouchers', 'sales_invoices'],
+  voucher_allocations: ['vouchers', 'purchases', 'sales_invoices'],
+  expenses: ['expenses', 'sales_invoices'],
+  expense_allocations: ['expenses', 'sales_invoices'],
+  petty_cash_transactions: ['petty_cash', 'expenses'],
+  bank_statement_lines: ['bank_transactions'],
+  journal_entries: ['vouchers', 'purchases', 'sales_invoices', 'expenses'],
+  fx_revaluations: ['vouchers', 'purchases'],
+};
+
+export function mapDbTableToErpDomains(table: string): ErpDomain[] {
+  return DB_TABLE_TO_DOMAINS[table] || [];
+}
+
+export function handlePostgresChangePayload(payload: {
+  table?: string;
+  eventType?: string;
+  new?: Record<string, unknown> | null;
+  old?: Record<string, unknown> | null;
+}): ErpSyncEvent[] {
+  const table = typeof payload?.table === 'string' ? payload.table : '';
+  const domains = mapDbTableToErpDomains(table);
+  if (domains.length === 0) return [];
+
+  const actionMap: Record<string, ErpSyncAction> = {
+    INSERT: 'created',
+    UPDATE: 'updated',
+    DELETE: 'deleted',
+  };
+  const action: ErpSyncAction = actionMap[String(payload?.eventType || '').toUpperCase()] || 'updated';
+  const row = payload?.new || payload?.old;
+  const entityId = row && typeof row.id === 'string' ? row.id.slice(0, 64) : undefined;
+  const ts = Date.now();
+
+  const events: ErpSyncEvent[] = domains.map((domain) => ({
+    domain,
+    action,
+    entityId,
+    timestamp: ts,
+    originTabId: 'supabase_postgres_changes',
+  }));
+  events.forEach((ev) => notifyLocalListeners(ev));
+  return events;
+}
 
 // Global BroadcastChannel instance
 let broadcastChannel: BroadcastChannel | null = null;
@@ -208,6 +269,23 @@ if (typeof window !== 'undefined') {
           console.warn('[ErpSyncBus] Supabase broadcast channel error, local BroadcastChannel remains active.');
         }
       });
+
+    // Cross-user database-level synchronization via Supabase Realtime postgres_changes
+    const dbSyncChannel = supabase.channel(SUPABASE_DB_SYNC_CHANNEL_NAME);
+    Object.keys(DB_TABLE_TO_DOMAINS).forEach((table) => {
+      dbSyncChannel.on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table },
+        (payload) => {
+          handlePostgresChangePayload(payload as any);
+        }
+      );
+    });
+    dbSyncChannel.subscribe((status) => {
+      if (status === 'CHANNEL_ERROR') {
+        console.warn('[ErpSyncBus] Supabase postgres_changes channel error, broadcast sync remains active.');
+      }
+    });
   } catch (err) {
     console.warn('[ErpSyncBus] Failed to initialize Supabase Realtime broadcast:', err);
   }
