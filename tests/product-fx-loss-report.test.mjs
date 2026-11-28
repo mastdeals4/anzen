@@ -1,0 +1,380 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import ts from 'typescript';
+
+const root = process.cwd();
+
+async function loadProductFxModule() {
+  const tsSource = readFileSync(resolve(root, 'src/utils/productFxLossReport.ts'), 'utf8');
+  const { outputText } = ts.transpileModule(tsSource, {
+    compilerOptions: {
+      module: ts.ModuleKind.ESNext,
+      target: ts.ScriptTarget.ES2022,
+    },
+  });
+  return import(`data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`);
+}
+
+test('1. SAPJ-26-016 / SO-2026-0018: uses actual COGS layer E0000333/2526 (USD 107.31, Rp 17,775) instead of batch E0000311/2526 (USD 112), keeps IDR invoice currency, and prorates PV/26-26/034', async () => {
+  const { resolvePiPaymentSummaries, buildProductFxDetailRow } = await loadProductFxModule();
+
+  const piE311 = {
+    id: 'pi-e311',
+    invoice_number: 'E0000311/2526',
+    invoice_date: '2026-09-15',
+    currency: 'USD',
+    exchange_rate: 17500,
+    total_amount: 56000,
+    paid_amount: 56000,
+    balance_amount: 0,
+    supplier_name: 'Nectar Lifesciences',
+  };
+  const piE333 = {
+    id: 'pi-e333',
+    invoice_number: 'E0000333/2526',
+    invoice_date: '2026-10-10',
+    currency: 'USD',
+    exchange_rate: 17775,
+    total_amount: 21462,
+    paid_amount: 21462,
+    balance_amount: 0,
+    supplier_name: 'Nectar Lifesciences',
+  };
+  const piMap = new Map([
+    [piE311.id, piE311],
+    [piE333.id, piE333],
+  ]);
+
+  // PV/26-26/034 settles multiple PIs (E0000333/2526 gets USD 21,462; another PI gets USD 34,390.40)
+  const piPaymentsMap = resolvePiPaymentSummaries({
+    allocations: [
+      {
+        id: 'va-1',
+        purchase_invoice_id: 'pi-e333',
+        payment_voucher_id: 'pv-034',
+        allocated_amount: 21462,
+        voucher_number: 'PV/26-26/034',
+        voucher_date: '2026-11-04',
+        payment_currency: 'USD',
+        exchange_rate: 18136,
+        amount: 55852.4,
+        bank_currency: 'IDR',
+        is_posted: true,
+      },
+      {
+        id: 'va-2',
+        purchase_invoice_id: 'pi-other',
+        payment_voucher_id: 'pv-034',
+        allocated_amount: 34390.4,
+        voucher_number: 'PV/26-26/034',
+        voucher_date: '2026-11-04',
+        payment_currency: 'USD',
+        exchange_rate: 18136,
+        amount: 55852.4,
+        bank_currency: 'IDR',
+        is_posted: true,
+      },
+    ],
+    piMap,
+    usdBankOutflowByVoucherId: new Map(),
+  });
+
+  const layerE311 = {
+    id: 'layer-e311',
+    purchase_invoice_id: 'pi-e311',
+    purchase_invoice_item_id: 'pii-e311',
+    batch_id: 'batch-xmep',
+    quantity: 500,
+    currency: 'USD',
+    exchange_rate: 17500,
+    transaction_unit_cost: 112,
+    functional_unit_cost: 1960000,
+    final_functional_unit_cost: 1960000,
+  };
+  const layerE333 = {
+    id: 'layer-e333',
+    purchase_invoice_id: 'pi-e333',
+    purchase_invoice_item_id: 'pii-e333',
+    batch_id: 'batch-xmep',
+    quantity: 200,
+    currency: 'USD',
+    exchange_rate: 17775,
+    transaction_unit_cost: 107.31,
+    functional_unit_cost: 1907435.25,
+    final_functional_unit_cost: 1919879.58,
+  };
+
+  const row = buildProductFxDetailRow({
+    si: {
+      id: 'si-016',
+      invoice_number: 'SAPJ-26-016',
+      invoice_date: '2026-10-20',
+      sales_order_id: 'so-018',
+      customer_name: 'PT Pharma Customer',
+    },
+    sii: {
+      id: 'sii-016',
+      product_id: 'prod-cefixime',
+      product_name: 'Cefixime USP',
+      product_unit: 'kg',
+      batch_id: 'batch-xmep',
+      quantity: 200,
+      unit_price: 2069100,
+      cogs_total_cost: 383975915.06,
+      cogs_layer_allocations: [
+        {
+          layer_id: 'layer-e333',
+          pi_number: 'E0000333/2526',
+          consumed_qty: 200,
+          unit_cost: 1919879.58,
+          cost: 383975915.06,
+        },
+      ],
+    },
+    so: {
+      id: 'so-018',
+      so_number: 'SO-2026-0018',
+      currency: 'USD',
+      commercial_usd_to_idr_rate: 17100,
+      quoted_usd_unit_price: 121,
+      so_unit_price: 121,
+    },
+    layersById: new Map([
+      [layerE311.id, layerE311],
+      [layerE333.id, layerE333],
+    ]),
+    layersByBatchId: new Map([['batch-xmep', [layerE311, layerE333]]]),
+    // Batch points to E0000311/2526 @ USD 112/kg — must NOT be used over cogs_layer_allocations!
+    batchMap: new Map([
+      ['batch-xmep', { id: 'batch-xmep', batch_number: 'XMEP250178', import_price_usd: 112, purchase_invoice_id: 'pi-e311' }],
+    ]),
+    piMap,
+    piItemsByPiAndProduct: new Map(),
+    piPaymentsMap,
+  });
+
+  assert.equal(row.actual_invoice_currency, 'IDR');
+  assert.equal(row.invoiced_revenue_idr, 413820000);
+  assert.equal(row.so_usd_quote_equivalent, 24200);
+  assert.equal(row.so_rate, 17100);
+  assert.equal(row.purchase_invoice_number, 'E0000333/2526');
+  assert.equal(row.actual_purchase_price_usd, 107.31);
+  assert.equal(row.purchase_recognition_rate, 17775);
+  assert.equal(row.supplier_payment_rate_weighted, 18136);
+  assert.equal(row.usd_cost_settled, 21462);
+  assert.equal(row.actual_cogs_idr, 383975915.06);
+  assert.equal(row.product_gross_profit_idr, 29844084.94);
+  assert.equal(row.commercial_fx_gain_loss_idr, -22234632); // 21,462 * (17,100 - 18,136)
+});
+
+test('2. USD-bank settlement rate evidence (PV/25-26/003 -> Rp 16,736) and missing journal fail-closed', async () => {
+  const { resolvePiPaymentSummaries } = await loadProductFxModule();
+
+  const piMap = new Map([
+    ['pi-1', { id: 'pi-1', invoice_number: 'PI-001', invoice_date: '2026-10-01', currency: 'USD', exchange_rate: 16743, total_amount: 40000, paid_amount: 40000, balance_amount: 0 }],
+    ['pi-2', { id: 'pi-2', invoice_number: 'PI-002', invoice_date: '2026-10-05', currency: 'USD', exchange_rate: 16800, total_amount: 5308.68, paid_amount: 5308.68, balance_amount: 0 }],
+  ]);
+
+  const summaryMap = resolvePiPaymentSummaries({
+    allocations: [
+      {
+        id: 'va-usd-ok',
+        purchase_invoice_id: 'pi-1',
+        payment_voucher_id: 'pv-003',
+        allocated_amount: 40000,
+        voucher_number: 'PV/25-26/003',
+        voucher_date: '2026-11-10',
+        payment_currency: 'USD',
+        exchange_rate: 1,
+        amount: 40000,
+        bank_currency: 'USD',
+        is_posted: true,
+      },
+      {
+        id: 'va-usd-missing-je',
+        purchase_invoice_id: 'pi-2',
+        payment_voucher_id: 'pv-missing',
+        allocated_amount: 5308.68,
+        voucher_number: 'PV/25-26/999',
+        voucher_date: '2026-11-12',
+        payment_currency: 'USD',
+        exchange_rate: 1,
+        amount: 5308.68,
+        bank_currency: 'USD',
+        is_posted: true,
+      },
+    ],
+    piMap,
+    usdBankOutflowByVoucherId: new Map([['pv-003', 669440000]]), // 40,000 * 16,736
+  });
+
+  const s1 = summaryMap.get('pi-1');
+  assert.equal(s1.weighted_payment_rate, 16736);
+  assert.equal(s1.resolved_usd_settled, 40000);
+  assert.equal(s1.unresolved_usd_settled, 0);
+
+  const s2 = summaryMap.get('pi-2');
+  assert.equal(s2.weighted_payment_rate, null);
+  assert.equal(s2.resolved_usd_settled, 0);
+  assert.equal(s2.unresolved_usd_settled, 5308.68);
+});
+
+test('3. Weighted purchase price & weighted payment rate across multiple cost layers and multiple payments', async () => {
+  const { resolvePiPaymentSummaries, buildProductFxDetailRow } = await loadProductFxModule();
+
+  const piA = { id: 'pi-a', invoice_number: 'PI-A', invoice_date: '2026-10-01', currency: 'USD', exchange_rate: 16000, total_amount: 1000, paid_amount: 1000, balance_amount: 0, supplier_name: 'Sup A' };
+  const piB = { id: 'pi-b', invoice_number: 'PI-B', invoice_date: '2026-10-15', currency: 'USD', exchange_rate: 17000, total_amount: 2000, paid_amount: 2000, balance_amount: 0, supplier_name: 'Sup B' };
+  const piMap = new Map([[piA.id, piA], [piB.id, piB]]);
+
+  const piPaymentsMap = resolvePiPaymentSummaries({
+    allocations: [
+      { id: 'va-a1', purchase_invoice_id: 'pi-a', payment_voucher_id: 'pv-a1', allocated_amount: 500, voucher_number: 'PV-1', voucher_date: '2026-10-10', payment_currency: 'USD', exchange_rate: 16200, amount: 500, bank_currency: 'IDR', is_posted: true },
+      { id: 'va-a2', purchase_invoice_id: 'pi-a', payment_voucher_id: 'pv-a2', allocated_amount: 500, voucher_number: 'PV-2', voucher_date: '2026-10-20', payment_currency: 'USD', exchange_rate: 16600, amount: 500, bank_currency: 'IDR', is_posted: true },
+      { id: 'va-b1', purchase_invoice_id: 'pi-b', payment_voucher_id: 'pv-b1', allocated_amount: 2000, voucher_number: 'PV-3', voucher_date: '2026-10-25', payment_currency: 'USD', exchange_rate: 17200, amount: 2000, bank_currency: 'IDR', is_posted: true },
+    ],
+    piMap,
+    usdBankOutflowByVoucherId: new Map(),
+  });
+
+  // PI-A weighted payment rate = (500*16200 + 500*16600)/1000 = 16400
+  assert.equal(piPaymentsMap.get('pi-a').weighted_payment_rate, 16400);
+
+  const lA = { id: 'l-a', purchase_invoice_id: 'pi-a', purchase_invoice_item_id: 'pii-a', batch_id: 'b-1', quantity: 100, currency: 'USD', exchange_rate: 16000, transaction_unit_cost: 10, functional_unit_cost: 160000, final_functional_unit_cost: 160000 };
+  const lB = { id: 'l-b', purchase_invoice_id: 'pi-b', purchase_invoice_item_id: 'pii-b', batch_id: 'b-1', quantity: 100, currency: 'USD', exchange_rate: 17000, transaction_unit_cost: 20, functional_unit_cost: 340000, final_functional_unit_cost: 340000 };
+
+  const row = buildProductFxDetailRow({
+    si: { id: 'si-m', invoice_number: 'SAPJ-26-099', invoice_date: '2026-10-28', sales_order_id: null, customer_name: 'Cust' },
+    sii: {
+      id: 'sii-m',
+      product_id: 'prod-1',
+      product_name: 'Product M',
+      product_unit: 'kg',
+      batch_id: 'b-1',
+      quantity: 200,
+      unit_price: 400000,
+      cogs_total_cost: 50000000,
+      cogs_layer_allocations: [
+        { layer_id: 'l-a', consumed_qty: 100, unit_cost: 160000, cost: 16000000 },
+        { layer_id: 'l-b', consumed_qty: 100, unit_cost: 340000, cost: 34000000 },
+      ],
+    },
+    so: null,
+    layersById: new Map([[lA.id, lA], [lB.id, lB]]),
+    layersByBatchId: new Map([['b-1', [lA, lB]]]),
+    batchMap: new Map(),
+    piMap,
+    piItemsByPiAndProduct: new Map(),
+    piPaymentsMap,
+  });
+
+  // Weighted purchase USD/kg = (100*10 + 100*20) / 200 = 15
+  assert.equal(row.actual_purchase_price_usd, 15);
+  // Weighted rec rate = (1000*16000 + 2000*17000)/3000 = 16666.67
+  assert.equal(row.purchase_recognition_rate, 16666.67);
+  // Weighted pay rate = (1000*16400 + 2000*17200)/3000 = 16933.33
+  assert.equal(row.supplier_payment_rate_weighted, 16933.33);
+  assert.equal(row.purchase_invoice_number, 'PI-A (+1)');
+});
+
+test('4. Cancelled SO exclusion, Awaiting Batch Allocation, Shortage + Draft PO, and Missing Purchase Price fail-closed', async () => {
+  const { buildPendingFxItems, buildProductFxDetailRow } = await loadProductFxModule();
+
+  const { pendingItems, excludedCancelledCount } = buildPendingFxItems({
+    salesOrders: [
+      {
+        id: 'so-24',
+        so_number: 'SO-2026-0024',
+        so_date: '2026-10-05',
+        status: 'cancelled',
+        customer_name: 'Cancelled Cust',
+        items: [{ id: 'soi-24', product_id: 'p1', product_name: 'Prod 1', product_unit: 'kg', quantity: 100 }],
+      },
+      {
+        id: 'so-13',
+        so_number: 'SO-2026-0013',
+        so_date: '2026-10-10',
+        status: 'stock_reserved',
+        customer_name: 'Reserved Cust',
+        items: [{ id: 'soi-13', product_id: 'p2', product_name: 'Prod 2', product_unit: 'kg', quantity: 50 }],
+      },
+      {
+        id: 'so-27',
+        so_number: 'SO-2026-0027',
+        so_date: '2026-11-01',
+        status: 'shortage',
+        customer_name: 'Shortage Cust',
+        items: [{ id: 'soi-27', product_id: 'p3', product_name: 'Prod 3', product_unit: 'kg', quantity: 5000 }],
+      },
+    ],
+    invoicedQtyBySoProduct: new Map(),
+    reservationsBySoItemId: new Map([
+      ['soi-13', [{ batch_id: null, reserved_quantity: 50, status: 'active', is_released: false }]],
+    ]),
+    draftPoByProductId: new Map([
+      ['p3', { po_number: 'PO-2611-0002', status: 'draft', quantity: 5000 }],
+    ]),
+  });
+
+  assert.equal(excludedCancelledCount, 1);
+  assert.equal(pendingItems.length, 2);
+  assert.equal(pendingItems[0].so_number, 'SO-2026-0013');
+  assert.equal(pendingItems[0].pending_status, 'Awaiting Batch Allocation');
+  assert.equal(pendingItems[1].so_number, 'SO-2026-0027');
+  assert.equal(pendingItems[1].pending_status, 'Shortage');
+  assert.equal(pendingItems[1].planned_po_number, 'PO-2611-0002');
+  assert.match(pendingItems[1].planned_po_note, /not actual received cost/i);
+
+  // Unallocated invoice item without batch or layers must NEVER invent a purchase price
+  const unallocRow = buildProductFxDetailRow({
+    si: { id: 'si-u', invoice_number: 'SAPJ-26-U', invoice_date: '2026-11-01', sales_order_id: null, customer_name: 'Cust' },
+    sii: { id: 'sii-u', product_id: 'p2', product_name: 'Prod 2', product_unit: 'kg', batch_id: null, quantity: 50, unit_price: 100000, cogs_total_cost: null, cogs_layer_allocations: null },
+    so: null,
+    layersById: new Map(),
+    layersByBatchId: new Map(),
+    batchMap: new Map(),
+    piMap: new Map(),
+    piItemsByPiAndProduct: new Map(),
+    piPaymentsMap: new Map(),
+  });
+  assert.equal(unallocRow.actual_purchase_price_usd, null);
+  assert.equal(unallocRow.cost_resolution_status, 'unresolved');
+});
+
+test('5. UI & Excel export contract: 3 sheets, exact column names, separate Accounting FX, and on-screen/export agreement', () => {
+  const src = readFileSync(resolve(root, 'src/components/finance/FXBusinessDashboard.tsx'), 'utf8');
+  assert.match(src, /'FX Summary'/);
+  assert.match(src, /'Product FX Detail'/);
+  assert.match(src, /'Pending - Unmatched Items'/);
+  assert.match(src, /'Actual Invoice Currency'/);
+  assert.match(src, /'SO USD Quote Equivalent \(reference only\)'/);
+  assert.match(src, /'Commercial FX Rate Effect \(IDR\)'/);
+  assert.match(src, /Net Accounting FX \(Separate\)/);
+  assert.match(src, /filteredRows\.map/);
+});
+
+test('6. Automatic Update & P&L GL Consistency: all core finance and profitability reports subscribe to useErpSyncListener and P&L uses pnlModel consistently', () => {
+  const filesWithSync = [
+    'src/components/finance/FXBusinessDashboard.tsx',
+    'src/components/finance/FXReport.tsx',
+    'src/components/finance/FinancialReports.tsx',
+    'src/pages/reports/CanonicalSalesProfitReport.tsx',
+    'src/components/finance/PayablesManager.tsx',
+    'src/components/finance/PartyLedger.tsx',
+    'src/components/finance/AccountLedger.tsx',
+    'src/components/finance/BankLedger.tsx',
+    'src/components/finance/CAReports.tsx',
+  ];
+  for (const rel of filesWithSync) {
+    const content = readFileSync(resolve(root, rel), 'utf8');
+    assert.match(content, /useErpSyncListener\(/, `Expected useErpSyncListener in ${rel}`);
+  }
+
+  const finRep = readFileSync(resolve(root, 'src/components/finance/FinancialReports.tsx'), 'utf8');
+  // FinancialReports KPI cards, table, and Excel export all read from pnlModel (Trial Balance GL)
+  assert.match(finRep, /buildPnLWorkbook\(pnlModel/);
+  assert.doesNotMatch(finRep, /detailedPnL\?\.net_commercial_sales \?\?/);
+  assert.doesNotMatch(finRep, /detailedPnL\?\.net_income \?\?/);
+  assert.match(finRep, /GL Reconciliation Notice/);
+});

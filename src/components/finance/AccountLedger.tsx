@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { supabase } from '../../lib/supabase';
 import { useFinance } from '../../contexts/FinanceContext';
+import { useErpSyncListener } from '../../utils/erpSyncBus';
 import { Search, Printer, Download } from 'lucide-react';
 import { formatCurrency } from '../../utils/currency';
 
@@ -66,6 +67,13 @@ export function AccountLedger({ initialCode, onCodeConsumed, onOpenJournal }: Ac
       loadLedger();
     }
   }, [selectedAccount, dateRange]);
+
+  useErpSyncListener(
+    ['sales_invoices', 'credit_notes', 'purchases', 'vouchers', 'expenses', 'petty_cash', 'bank_transactions', 'inventory', 'material_returns'],
+    () => {
+      if (selectedAccount) loadLedger();
+    }
+  );
 
   const loadAccounts = async () => {
     try {

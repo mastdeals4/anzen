@@ -833,6 +833,7 @@ export function PettyCashManager({ canManage, onNavigateToFundTransfer, initialV
 
       showToast({ type: 'success', title: 'Success', message: editingTransaction ? 'Petty cash transaction updated successfully!' : 'Petty cash transaction added successfully!' });
       notifyFinanceReconciliationRefresh();
+      emitErpSync('petty_cash', editingTransaction ? 'updated' : 'created', { entityId: transactionId });
       closeModal();
       await loadData();
     } catch (error: any) {
@@ -914,6 +915,7 @@ export function PettyCashManager({ canManage, onNavigateToFundTransfer, initialV
       }
 
       showToast({ type: 'success', title: 'Success', message: 'Transaction deleted successfully!' });
+      emitErpSync('petty_cash', 'deleted', { entityId: id });
       await loadData();
     } catch (error: any) {
       console.error('Error deleting transaction:', error);
@@ -931,6 +933,7 @@ export function PettyCashManager({ canManage, onNavigateToFundTransfer, initialV
         .eq('id', id);
       if (error) throw error;
       notifyFinanceReconciliationRefresh();
+      emitErpSync('petty_cash', 'approved', { entityId: id });
       setViewModalOpen(false);
       await loadData();
     } catch (err: any) {
@@ -949,6 +952,7 @@ export function PettyCashManager({ canManage, onNavigateToFundTransfer, initialV
         .update({ approval_status: 'rejected', approved_by: profile?.id, approved_at: new Date().toISOString(), rejection_reason: pcRejectionReason })
         .eq('id', pcRejectionTarget);
       if (error) throw error;
+      emitErpSync('petty_cash', 'rejected', { entityId: pcRejectionTarget });
       setTransactions(prev => prev.map(t => t.id === pcRejectionTarget ? { ...t, approval_status: 'rejected', rejection_reason: pcRejectionReason } : t));
       setViewingTransaction(prev => prev?.id === pcRejectionTarget ? { ...prev, approval_status: 'rejected', rejection_reason: pcRejectionReason } : prev);
       setPcRejectionModalOpen(false);
@@ -977,6 +981,7 @@ export function PettyCashManager({ canManage, onNavigateToFundTransfer, initialV
       setCancelPostingReason('');
       setViewModalOpen(false);
       notifyFinanceReconciliationRefresh();
+      emitErpSync('petty_cash', 'cancelled', { entityId: cancelPostingTarget.id });
       await loadData();
     } catch (err: any) {
       const msg: string = err.message || '';
@@ -1019,6 +1024,7 @@ export function PettyCashManager({ canManage, onNavigateToFundTransfer, initialV
       setFormData(prev => ({ ...prev, bank_statement_line_id: '' }));
       setSelectedBankTransaction(null);
       notifyFinanceReconciliationRefresh();
+      emitErpSync('bank_transactions', 'reconciled', { entityId: transaction.id });
       await loadData();
       showToast({ type: 'success', title: 'Unlinked', message: 'Bank transaction unlinked successfully.' });
     } catch (error: any) {

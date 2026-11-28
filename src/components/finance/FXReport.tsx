@@ -8,6 +8,7 @@ import {
 import * as XLSX from 'xlsx';
 import { sanitizeExportRows } from '../../utils/csvSafe';
 import { useFinance } from '../../contexts/FinanceContext';
+import { useErpSyncListener } from '../../utils/erpSyncBus';
 import {
   fetchAllPages,
   summarizePostedGlFx,
@@ -744,6 +745,13 @@ export function FXReport({ onViewInvoice, onViewJournal, onSwitchToCommercialDas
   useEffect(() => {
     loadData();
   }, [dateRange, manualMarketRate]);
+
+  useErpSyncListener(
+    ['purchases', 'vouchers', 'sales_invoices', 'bank_transactions', 'expenses'],
+    () => {
+      loadData();
+    }
+  );
 
   // ── Aggregations ────────────────────────────────────────────────────────────
   const summary = useMemo(() => {

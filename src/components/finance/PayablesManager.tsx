@@ -10,6 +10,7 @@ import { Plus, Pencil as Edit, Trash2, FileText, DollarSign, Calendar, AlertCirc
 import { formatDate } from '../../utils/dateFormat';
 import { useExpenseCategories } from './useExpenseCategories';
 import { useFinance } from '../../contexts/FinanceContext';
+import { useErpSyncListener } from '../../utils/erpSyncBus';
 import * as XLSX from 'xlsx';
 
 interface VendorBill {
@@ -165,6 +166,10 @@ export function PayablesManager({ canManage }: PayablesManagerProps) {
   useEffect(() => {
     loadData();
   }, [dateRange.startDate, dateRange.endDate]);
+
+  useErpSyncListener(['purchases', 'vouchers', 'expenses', 'bank_transactions'], () => {
+    loadData();
+  });
 
   const loadData = async () => {
     setLoading(true);

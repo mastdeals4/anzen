@@ -7,6 +7,7 @@ import { Users, Building2, Download, Mail, RefreshCw } from 'lucide-react';
 import jsPDF from 'jspdf';
 import html2canvas from 'html2canvas';
 import { useFinance } from '../../contexts/FinanceContext';
+import { useErpSyncListener } from '../../utils/erpSyncBus';
 import { FINANCE_RECONCILIATION_REFRESH_EVENT } from './bankTransactionLinking';
 import { formatCurrency } from '../../utils/currency';
 import { calculateCanonicalCashPayable } from '../../utils/taxCalculations';
@@ -101,6 +102,18 @@ export default function PartyLedger() {
       setImportCostEntries([]);
     }
   }, [selectedParty, globalDateRange.startDate, globalDateRange.endDate, partyType, supplierSubView]);
+
+  useErpSyncListener(
+    ['sales_invoices', 'credit_notes', 'purchases', 'vouchers', 'expenses', 'petty_cash', 'bank_transactions'],
+    () => {
+      if (selectedParty) {
+        loadLedgerEntries();
+        if (partyType === 'supplier' && supplierSubView === 'import_customs') {
+          loadImportCosts();
+        }
+      }
+    }
+  );
 
   useEffect(() => {
     const refresh = () => {

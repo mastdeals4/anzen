@@ -21,6 +21,7 @@ import {
   rankCandidateLines,
   type BankTransactionLine
 } from './bankTransactionLinking';
+import { emitErpSync } from '../../utils/erpSyncBus';
 
 interface BankAccount {
   id: string;
@@ -556,6 +557,10 @@ export function GeneralJournalEntry({ canManage, onNavigateToLedger, initialEdit
         message: editingEntryId ? 'Entry updated successfully' : `Entry ${savedEntry?.entry_number || ''} posted successfully`,
       });
       resetForm();
+      emitErpSync('vouchers', editingEntryId ? 'updated' : 'created', {
+        entityId: editingEntryId || undefined,
+        entityNumber: savedEntry?.entry_number,
+      });
       triggerRefresh();
     } catch (err: any) {
       showToast({ type: 'error', title: 'Posting Failed', message: err.message || 'Could not post journal entry' });
@@ -769,6 +774,10 @@ export function GeneralJournalEntry({ canManage, onNavigateToLedger, initialEdit
       }
       await loadEntries();
       notifyFinanceReconciliationRefresh();
+      emitErpSync('bank_transactions', 'reconciled', {
+        entityId: targetBankLinkEntry.id,
+        entityNumber: targetBankLinkEntry.entry_number,
+      });
       showToast({ type: 'success', title: 'Bank Linked', message: 'Bank statement linked successfully' });
     } catch (err: any) {
       console.error('Error linking bank statement:', err);
@@ -869,6 +878,7 @@ export function GeneralJournalEntry({ canManage, onNavigateToLedger, initialEdit
       if (entryError) throw entryError;
 
       showToast({ type: 'success', title: 'Journal Deleted', message: 'Journal entry deleted successfully' });
+      emitErpSync('vouchers', 'deleted', { entityId: entryId });
       loadEntries();
     } catch (error: any) {
       showToast({ type: 'error', title: 'Delete Failed', message: error.message });

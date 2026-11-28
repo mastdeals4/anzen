@@ -2315,6 +2315,10 @@ export function ExpenseManager({
         // Add to local state (with bank link if applicable)
         setExpenses(prev => [finalExpense, ...prev]);
         inFlightExpenseIdRef.current = null;
+        emitErpSync('expenses', editingExpense ? 'updated' : 'created', {
+          entityId: finalExpense?.id,
+          entityNumber: finalExpense?.voucher_number ?? undefined,
+        });
         void loadHealthCheck();
         if (!embeddedModalOnly) {
           alert('Expense recorded successfully');
@@ -2502,6 +2506,7 @@ export function ExpenseManager({
       // Remove from local state and refresh reconciliation
       setExpenses(prev => prev.filter(exp => exp.id !== id));
       notifyFinanceReconciliationRefresh();
+      emitErpSync('expenses', 'deleted', { entityId: id });
       alert('Expense deleted successfully');
     } catch (error: any) {
       console.error('Error deleting expense:', error.message);
@@ -2557,6 +2562,7 @@ export function ExpenseManager({
 
       await syncExpenseBankLinks([id]);
       notifyFinanceReconciliationRefresh();
+      emitErpSync('expenses', 'approved', { entityId: id });
       const lifecycle = await getConsistentExpensePostingState(id);
       setExpenses(prev => prev.map(e => e.id === id ? {
         ...e,
@@ -2664,6 +2670,7 @@ export function ExpenseManager({
         p_reason:       cancelPostingReason,
       });
       if (error) throw error;
+      emitErpSync('expenses', 'cancelled', { entityId: cancelPostingTarget.id });
       closeCancelPostingModal();
       loadData();
     } catch (err) {
@@ -2696,6 +2703,7 @@ export function ExpenseManager({
       await unlinkBankTransaction(cancelPostingBlock.bankStatementLineId);
       await supabase.rpc('recalculate_expense_payment_state', { p_expense_id: cancelPostingTarget.id });
       notifyFinanceReconciliationRefresh();
+      emitErpSync('bank_transactions', 'reconciled', { entityId: cancelPostingTarget.id });
       const { block } = await preflightExpenseCancellation(cancelPostingTarget.id);
       setCancelPostingBlock(block);
       await loadData();
@@ -2742,6 +2750,7 @@ export function ExpenseManager({
         setViewingExpense(merged);
       }
       notifyFinanceReconciliationRefresh();
+      emitErpSync('bank_transactions', 'reconciled', { entityId: expenseId });
 
       alert('Expense unlinked from bank statement successfully');
       setModalOpen(false);

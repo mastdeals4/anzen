@@ -4,6 +4,7 @@ import { Download, FileText, TrendingUp, Package, Building2 } from 'lucide-react
 import * as XLSX from 'xlsx';
 import { useAuth } from '../../contexts/AuthContext';
 import { useFinance } from '../../contexts/FinanceContext';
+import { useErpSyncListener } from '../../utils/erpSyncBus';
 import { sanitizeCsvCell } from '../../utils/csvSafe';
 import { fetchInBatches } from '../../utils/batchQuery';
 import { FinancialReports } from './FinancialReports';
@@ -80,6 +81,13 @@ export function CAReports({ onOpenJournal, onDrillDown }: CAReportsProps) {
       loadReportData();
     }
   }, [selectedReport, contextDateRange.startDate, contextDateRange.endDate, selectedBankAccount]);
+
+  useErpSyncListener(
+    ['sales_invoices', 'credit_notes', 'purchases', 'vouchers', 'expenses', 'petty_cash', 'bank_transactions', 'inventory', 'material_returns'],
+    () => {
+      if (selectedReport) loadReportData();
+    }
+  );
 
   const loadBankAccounts = async () => {
     const { data, error } = await supabase

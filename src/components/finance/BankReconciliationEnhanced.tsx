@@ -1369,10 +1369,22 @@ export function BankReconciliationEnhanced({
           (legacyFundAllocation ? legacyFundAllocation.allocation_amount : 0) +
           (isDirectRecorded && !legacyFundAllocation ? bankAmount : 0);
         const remainingAmount = Math.max(0, bankAmount - allocatedAmount);
+        const hasLegacyLink =
+          !row.manually_unlinked &&
+          Boolean(
+            row.matched_expense_id ||
+            row.matched_receipt_id ||
+            row.matched_payment_id ||
+            row.matched_fund_transfer_id ||
+            row.matched_petty_cash_id ||
+            row.matched_tax_payment_id ||
+            row.matched_entry_id
+          );
         const isSuggested =
           (row.matching_status === 'suggested' ||
             row.reconciliation_status === 'needs_review' ||
-            row.reconciliation_status === 'suggested') &&
+            row.reconciliation_status === 'suggested' ||
+            hasLegacyLink) &&
           allocatedAmount <= BANK_ALLOCATION_EPSILON;
         const status: StatementLine['status'] = isSuggested
           ? 'suggested'
@@ -2935,6 +2947,7 @@ export function BankReconciliationEnhanced({
       selfActionTimestampRef.current = Date.now();
       await loadStatementLines();
       notifyFinanceReconciliationRefresh();
+      emitErpSync('bank_transactions', 'reconciled');
       setActionFeedback({
         type: 'success',
         title: 'Expense recorded as pending',
@@ -3037,6 +3050,7 @@ export function BankReconciliationEnhanced({
       selfActionTimestampRef.current = Date.now();
       await loadStatementLines();
       notifyFinanceReconciliationRefresh();
+      emitErpSync('bank_transactions', 'reconciled');
       setActionFeedback({
         type: 'success',
         title: 'Linked to expense successfully',
@@ -3264,6 +3278,7 @@ export function BankReconciliationEnhanced({
       selfActionTimestampRef.current = Date.now();
       await loadStatementLines();
       notifyFinanceReconciliationRefresh();
+      emitErpSync('bank_transactions', 'reconciled');
 
       setActionFeedback({
         type: 'success',
@@ -3337,6 +3352,7 @@ export function BankReconciliationEnhanced({
       selfActionTimestampRef.current = Date.now();
       await loadStatementLines();
       notifyFinanceReconciliationRefresh();
+      emitErpSync('bank_transactions', 'reconciled');
     } catch (err: any) {
       console.error('Error recording director transaction:', err);
       setActionFeedback({
@@ -3576,6 +3592,7 @@ export function BankReconciliationEnhanced({
       selfActionTimestampRef.current = Date.now();
       await loadStatementLines();
       notifyFinanceReconciliationRefresh();
+      emitErpSync('bank_transactions', 'reconciled');
     } catch (error: any) {
       console.error('Error recording receipt:', error);
       setActionFeedback({
@@ -3643,6 +3660,7 @@ export function BankReconciliationEnhanced({
       selfActionTimestampRef.current = Date.now();
       await loadStatementLines();
       notifyFinanceReconciliationRefresh();
+      emitErpSync('bank_transactions', 'reconciled');
       const { data: journal } = await supabase
         .from('journal_entries')
         .select('entry_number')
@@ -3702,6 +3720,7 @@ export function BankReconciliationEnhanced({
       selfActionTimestampRef.current = Date.now();
       await loadStatementLines();
       notifyFinanceReconciliationRefresh();
+      emitErpSync('bank_transactions', 'reconciled');
       setActionFeedback({
         type: 'success',
         title: 'Linked to existing receipt successfully',
@@ -4474,6 +4493,7 @@ export function BankReconciliationEnhanced({
       selfActionTimestampRef.current = Date.now();
       await loadStatementLines();
       notifyFinanceReconciliationRefresh();
+      emitErpSync('bank_transactions', 'reconciled');
       setActionFeedback({
         type: 'success',
         title: 'Payment voucher created, posted and linked',
@@ -4566,6 +4586,7 @@ export function BankReconciliationEnhanced({
       selfActionTimestampRef.current = Date.now();
       await loadStatementLines();
       notifyFinanceReconciliationRefresh();
+      emitErpSync('bank_transactions', 'reconciled');
 
       setActionFeedback({
         type: 'success',
@@ -4613,6 +4634,7 @@ export function BankReconciliationEnhanced({
       selfActionTimestampRef.current = Date.now();
       await loadStatementLines();
       notifyFinanceReconciliationRefresh();
+      emitErpSync('bank_transactions', 'reconciled');
       const { data: journal } = await supabase
         .from('journal_entries')
         .select('entry_number')
@@ -5010,6 +5032,7 @@ export function BankReconciliationEnhanced({
       setEditingLine(null);
       await loadStatementLines();
       notifyFinanceReconciliationRefresh();
+      emitErpSync('bank_transactions', 'reconciled');
       alert('✅ Transaction unlinked successfully');
     } catch (error: any) {
       console.error('Error unlinking transaction:', error);
@@ -5027,6 +5050,7 @@ export function BankReconciliationEnhanced({
       await unlinkBankStatementAllocation(allocationId);
       await loadStatementLines();
       notifyFinanceReconciliationRefresh();
+      emitErpSync('bank_transactions', 'reconciled');
       alert('✅ Allocation unlinked successfully');
     } catch (err: any) {
       console.error('Error unlinking allocation:', err);
@@ -9897,6 +9921,7 @@ export function BankReconciliationEnhanced({
             await loadStatementLines();
             await loadExpenses();
             notifyFinanceReconciliationRefresh();
+      emitErpSync('bank_transactions', 'reconciled');
             let voucherNumber = savedExpense.voucher_number;
             if (!voucherNumber && savedExpense.id) {
               const { data: expRow } = await supabase
@@ -9946,6 +9971,7 @@ export function BankReconciliationEnhanced({
             setEmbeddedReceiptPrefill(null);
             await loadStatementLines();
             notifyFinanceReconciliationRefresh();
+      emitErpSync('bank_transactions', 'reconciled');
           }}
         />
       )}
@@ -9960,6 +9986,7 @@ export function BankReconciliationEnhanced({
             setEmbeddedPaymentPrefill(null);
             await loadStatementLines();
             notifyFinanceReconciliationRefresh();
+      emitErpSync('bank_transactions', 'reconciled');
           }}
         />
       )}

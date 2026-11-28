@@ -1,14 +1,30 @@
 import { useState, useEffect, useMemo } from 'react';
 import { supabase } from '../../lib/supabase';
 import { useFinance } from '../../contexts/FinanceContext';
-import { 
-  DollarSign, TrendingUp, TrendingDown, ArrowRight, ArrowUpRight, ArrowDownLeft, 
-  Calendar, Download, Search, AlertCircle, RefreshCw, Filter, Eye, Layers, 
-  CheckCircle2, Clock, X, ExternalLink, HelpCircle
+import { useErpSyncListener } from '../../utils/erpSyncBus';
+import {
+  TrendingUp, Download, Search, AlertCircle, RefreshCw, Filter, Layers,
+  Clock, X
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { sanitizeExportRows } from '../../utils/csvSafe';
-import { fetchAllPages } from '../../utils/fxReportCalculations';
+import {
+  fetchAllPages,
+  summarizePostedGlFx,
+  computeSupplierSettlementBridge,
+  type RevaluationLineRef,
+} from '../../utils/fxReportCalculations';
+import {
+  resolvePiPaymentSummaries,
+  buildProductFxDetailRow,
+  buildPendingFxItems,
+  type CostLayerRecord,
+  type PurchaseInvoiceRecord,
+  type PurchaseInvoiceItemRecord,
+  type VoucherAllocationRecord,
+  type ProductFxDetailRow,
+  type PendingFxItem,
+} from '../../utils/productFxLossReport';
 
 interface FXBusinessDashboardProps {
   onSwitchToAccountingReport?: () => void;
@@ -17,78 +33,9 @@ interface FXBusinessDashboardProps {
   onViewPayment?: (paymentId: string) => void;
 }
 
-export interface CommercialFxTransaction {
-  id: string; // unique key (so_item_id or allocation_id)
-  so_id: string;
-  so_number: string;
-  so_date: string;
-  sale_currency: 'USD' | 'IDR';
-  customer_id: string | null;
-  customer_name: string;
-  product_id: string;
-  product_name: string;
-  product_unit: string;
-  so_quantity: number;
-  so_currency: string;
-  so_rate: number | null; // Sales Order Rate (commercial_usd_to_idr_rate)
-  usd_sales_amount: number | null; // null for IDR sales orders!
-  idr_sales_value: number; // actual IDR value
-  idr_commercial_equivalent: number | null; // USD SO amount * so_rate (for USD orders)
-  actual_invoiced_idr: number | null; // actual IDR invoiced
-  si_id: string | null;
-  si_number: string | null;
-  si_date: string | null;
-  batch_id: string | null;
-  batch_number: string | null;
-  pi_id: string | null;
-  pi_number: string | null;
-  pi_date: string | null;
-  supplier_id: string | null;
-  supplier_name: string;
-  import_rate: number | null; // Import / Purchase Rate (purchase_invoices.exchange_rate)
-  pi_currency: string;
-  pi_total_usd: number;
-  pi_paid_usd: number;
-  pi_unpaid_usd: number;
-  matched_usd_cost: number;
-  // Payment allocations
-  va_id?: string | null;
-  raw_va_usd_settled?: number;
-  allocation_share_ratio?: number;
-  pv_id: string | null;
-  pv_number: string | null;
-  pv_date: string | null;
-  payment_rate: number | null; // Supplier Payment Rate (payment_vouchers.exchange_rate > 1)
-  usd_settled: number;
-  idr_supplier_payment: number;
-  // Calculations
-  rate_diff_so_payment: number | null; // SO Rate - Supplier Payment Rate
-  fx_impact_so_payment: number | null; // usd_settled * (SO Rate - Supplier Payment Rate)
-  commercial_spread: number | null; // SO Rate - Import Rate
-  commercial_spread_value: number | null; // usd_sales_amount * commercial_spread
-  // Status
-  settlement_status: 'Complete' | 'Missing SO Rate' | 'Pending Payment' | 'Unmatched' | 'IDR Sale';
-  is_multiple_payments: boolean;
-  all_payments?: {
-    pv_id: string;
-    pv_number: string;
-    pv_date: string;
-    rate: number;
-    usd_amount: number;
-    idr_paid: number;
-    impact: number | null;
-    is_real_fx: boolean;
-  }[];
-}
-
 const fmt = (n: number | null | undefined) => {
   if (n === null || n === undefined || isNaN(n)) return '—';
   return n.toLocaleString('id-ID', { minimumFractionDigits: 0, maximumFractionDigits: 0 });
-};
-
-const fmt2 = (n: number | null | undefined) => {
-  if (n === null || n === undefined || isNaN(n)) return '—';
-  return n.toLocaleString('id-ID', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 };
 
 const fmtUsd = (n: number | null | undefined) => {
@@ -109,15 +56,16 @@ export function FXBusinessDashboard({
 }: FXBusinessDashboardProps) {
   const { dateRange } = useFinance();
   const [loading, setLoading] = useState(true);
+  const [activeSection, setActiveSection] = useState<'detail' | 'pending'>('detail');
   const [searchTerm, setSearchTerm] = useState('');
-  const [currencyFilter, setCurrencyFilter] = useState<'all' | 'USD' | 'IDR'>('USD');
-  const [statusFilter, setStatusFilter] = useState<'all' | 'complete' | 'missing_so_rate' | 'pending_payment' | 'unmatched' | 'idr_sale'>('all');
   const [customerFilter, setCustomerFilter] = useState<string>('all');
   const [supplierFilter, setSupplierFilter] = useState<string>('all');
   const [productFilter, setProductFilter] = useState<string>('all');
   const [showMoreFilters, setShowMoreFilters] = useState(false);
 
-  const [transactions, setTransactions] = useState<CommercialFxTransaction[]>([]);
+  const [detailRows, setDetailRows] = useState<ProductFxDetailRow[]>([]);
+  const [pendingItems, setPendingItems] = useState<PendingFxItem[]>([]);
+  const [excludedCancelledCount, setExcludedCancelledCount] = useState(0);
   const [unmatchedPiExposures, setUnmatchedPiExposures] = useState<Array<{
     pi_id: string;
     pi_number: string;
@@ -127,18 +75,31 @@ export function FXBusinessDashboard({
     unsold_unmatched_usd: number;
     pi_unpaid_usd: number;
     unallocated_share_pct: number;
+    allocation_share_ratio: number;
   }>>([]);
-  const [selectedTx, setSelectedTx] = useState<CommercialFxTransaction | null>(null);
+  const [accountingFx, setAccountingFx] = useState({
+    realizedGain: 0,
+    realizedLoss: 0,
+    netRealized: 0,
+    unrealizedGain: 0,
+    unrealizedLoss: 0,
+    netUnrealized: 0,
+    totalNetAccountingFx: 0,
+  });
+  const [selectedRow, setSelectedRow] = useState<ProductFxDetailRow | null>(null);
 
   const loadData = async () => {
     setLoading(true);
     try {
-      // 1. Fetch Sales Orders with items & customer (paginated)
+      const startDate = dateRange?.startDate || '2026-01-01';
+      const endDate = dateRange?.endDate || new Date().toISOString().slice(0, 10);
+
+      // 1. Fetch Sales Orders with status & items (paginated)
       const soData = await fetchAllPages<any>((from, to) =>
         supabase
           .from('sales_orders')
           .select(`
-            id, so_number, so_date, currency, commercial_usd_to_idr_rate, total_amount, subtotal_amount,
+            id, so_number, so_date, status, currency, commercial_usd_to_idr_rate, total_amount, subtotal_amount,
             customers(id, company_name),
             sales_order_items(
               id, product_id, quantity, unit_price, quoted_usd_unit_price, line_total,
@@ -150,413 +111,500 @@ export function FXBusinessDashboard({
           .range(from, to)
       );
 
-      // 2. Fetch Sales Invoices & items (paginated)
+      // 2. Fetch Sales Invoices & items including cogs_layer_allocations (paginated)
       const siData = await fetchAllPages<any>((from, to) =>
         supabase
           .from('sales_invoices')
           .select(`
-            id, invoice_number, invoice_date, sales_order_id, total_amount, subtotal,
+            id, invoice_number, invoice_date, sales_order_id, total_amount, subtotal, is_draft, document_status, cancelled_at,
+            customers(id, company_name),
             sales_invoice_items(
-              id, product_id, batch_id, quantity, unit_price, line_total
+              id, product_id, batch_id, quantity, unit_price, line_total, cogs_unit_cost, cogs_total_cost, cogs_layer_allocations,
+              products(id, product_name, unit)
             )
           `)
           .order('id', { ascending: true })
           .range(from, to)
       );
 
-      // 3. Fetch Batches (paginated)
-      const batchData = await fetchAllPages<any>((from, to) =>
-        supabase
-          .from('batches')
-          .select('id, batch_number, import_quantity, import_price_usd, purchase_invoice_id')
-          .order('id', { ascending: true })
-          .range(from, to)
-      );
+      // 3. Fetch Cost Layers, PI Items, Batches, Purchase Invoices, Voucher Allocations, Reservations, POs, Revaluations
+      const [layerData, piItemData, batchData, piData, vaData, resData, poData, revalData] = await Promise.all([
+        fetchAllPages<any>((from, to) =>
+          supabase
+            .from('purchase_batch_cost_layers')
+            .select('id, purchase_invoice_id, purchase_invoice_item_id, batch_id, quantity, currency, exchange_rate, transaction_unit_cost, functional_unit_cost, final_functional_unit_cost')
+            .order('id', { ascending: true })
+            .range(from, to)
+        ),
+        fetchAllPages<any>((from, to) =>
+          supabase
+            .from('purchase_invoice_items')
+            .select('id, purchase_invoice_id, product_id, batch_id, quantity, unit_price, line_total')
+            .order('id', { ascending: true })
+            .range(from, to)
+        ),
+        fetchAllPages<any>((from, to) =>
+          supabase
+            .from('batches')
+            .select('id, batch_number, import_quantity, import_price_usd, purchase_invoice_id')
+            .order('id', { ascending: true })
+            .range(from, to)
+        ),
+        fetchAllPages<any>((from, to) =>
+          supabase
+            .from('purchase_invoices')
+            .select(`
+              id, invoice_number, invoice_date, currency, exchange_rate, total_amount, paid_amount, balance_amount,
+              suppliers(id, company_name)
+            `)
+            .order('id', { ascending: true })
+            .range(from, to)
+        ),
+        fetchAllPages<any>((from, to) =>
+          supabase
+            .from('voucher_allocations')
+            .select(`
+              id, purchase_invoice_id, payment_voucher_id, allocated_amount, allocated_currency,
+              payment_vouchers(
+                id, voucher_number, voucher_date, payment_currency, exchange_rate, amount, is_posted, journal_entry_id,
+                bank_accounts(bank_name, account_name, account_number, currency)
+              )
+            `)
+            .order('id', { ascending: true })
+            .range(from, to)
+        ),
+        fetchAllPages<any>((from, to) =>
+          supabase
+            .from('stock_reservations')
+            .select('id, sales_order_id, sales_order_item_id, batch_id, product_id, reserved_quantity, status, is_released')
+            .order('id', { ascending: true })
+            .range(from, to)
+        ),
+        fetchAllPages<any>((from, to) =>
+          supabase
+            .from('purchase_orders')
+            .select('id, po_number, po_date, status, purchase_order_items(id, product_id, quantity, quantity_received)')
+            .order('id', { ascending: true })
+            .range(from, to)
+        ),
+        fetchAllPages<any>((from, to) =>
+          supabase
+            .from('fx_revaluations')
+            .select('id, status, journal_entry_id, revaluation_date, fx_revaluation_lines(purchase_invoice_id, carrying_rate, revalued_rate)')
+            .order('id', { ascending: true })
+            .range(from, to)
+        ),
+      ]);
 
-      // 4. Fetch Purchase Invoices with suppliers (paginated)
-      const piData = await fetchAllPages<any>((from, to) =>
-        supabase
-          .from('purchase_invoices')
-          .select(`
-            id, invoice_number, invoice_date, currency, exchange_rate, total_amount, paid_amount, balance_amount,
-            suppliers(id, company_name)
-          `)
-          .order('id', { ascending: true })
-          .range(from, to)
-      );
-
-      // 5. Fetch Payment Voucher Allocations & Payment Vouchers (paginated)
-      const vaData = await fetchAllPages<any>((from, to) =>
-        supabase
-          .from('voucher_allocations')
-          .select(`
-            id, purchase_invoice_id, payment_voucher_id, allocated_amount, allocated_currency,
-            payment_vouchers(
-              id, voucher_number, voucher_date, payment_currency, exchange_rate, amount,
-              bank_accounts(bank_name, account_name, account_number, currency)
-            )
-          `)
-          .order('id', { ascending: true })
-          .range(from, to)
-      );
-
-      // Build Fast Lookup Maps
-      const batchMap = new Map<string, any>((batchData || []).map(b => [b.id, b]));
-      const piMap = new Map<string, any>((piData || []).map(p => [p.id, p]));
-
-      // Map SO ID -> array of invoice items
-      const soInvoicesMap = new Map<string, any[]>();
-      for (const si of siData || []) {
-        if (!si.sales_order_id) continue;
-        const list = soInvoicesMap.get(si.sales_order_id) || [];
-        for (const item of si.sales_invoice_items || []) {
-          list.push({
-            si_id: si.id,
-            si_number: si.invoice_number,
-            si_date: si.invoice_date,
-            product_id: item.product_id,
-            batch_id: item.batch_id,
-            quantity: Number(item.quantity || 0),
-            line_total: Number(item.line_total || 0),
-          });
-        }
-        soInvoicesMap.set(si.sales_order_id, list);
+      // 4. Fetch Posted GL FX lines (4930 & 7300) for Accounting FX Summary (strictly separated)
+      const fxCoaRes = await supabase.from('chart_of_accounts').select('id, code').in('code', ['4930', '7300']);
+      const coaIdToCode = new Map<string, string>((fxCoaRes.data || []).map((c: any) => [c.id, c.code]));
+      const fxCoaIds = Array.from(coaIdToCode.keys());
+      let glFxLines: Array<{
+        id: string;
+        journal_entry_id: string;
+        entry_number: string;
+        entry_date: string;
+        reference_number: string | null;
+        account_code: string;
+        account_name: string;
+        debit: number;
+        credit: number;
+        description: string;
+      }> = [];
+      if (fxCoaIds.length > 0) {
+        const rawGl = await fetchAllPages<any>((from, to) =>
+          supabase
+            .from('journal_entry_lines')
+            .select('id, journal_entry_id, account_id, debit, credit, description, journal_entries!inner(id, entry_number, entry_date, reference_number, is_posted, is_reversed, is_cancelled)')
+            .in('account_id', fxCoaIds)
+            .eq('journal_entries.is_posted', true)
+            .eq('journal_entries.is_reversed', false)
+            .eq('journal_entries.is_cancelled', false)
+            .gte('journal_entries.entry_date', startDate)
+            .lte('journal_entries.entry_date', endDate)
+            .order('id', { ascending: true })
+            .range(from, to)
+        );
+        glFxLines = rawGl.map((l: any) => {
+          const je = Array.isArray(l.journal_entries) ? l.journal_entries[0] : l.journal_entries;
+          const code = coaIdToCode.get(l.account_id) || '';
+          return {
+            id: l.id,
+            journal_entry_id: l.journal_entry_id,
+            entry_number: je?.entry_number || '',
+            entry_date: je?.entry_date || '',
+            reference_number: je?.reference_number || null,
+            account_code: code,
+            account_name: code === '4930' ? 'Foreign Exchange Gain' : 'Foreign Exchange Loss',
+            debit: Number(l.debit || 0),
+            credit: Number(l.credit || 0),
+            description: l.description || '',
+          };
+        });
       }
 
-      // Map PI ID -> array of voucher allocations
-      const piAllocationsMap = new Map<string, any[]>();
+      const revalJeSet = new Set<string>(
+        (revalData || []).filter((r: any) => r.status === 'posted' && r.journal_entry_id).map((r: any) => r.journal_entry_id)
+      );
+      setAccountingFx(summarizePostedGlFx(glFxLines, revalJeSet));
+
+      // Build Lookup Maps
+      const soMap = new Map<string, any>((soData || []).map((s: any) => [s.id, s]));
+      const batchMap = new Map<string, any>((batchData || []).map((b: any) => [b.id, b]));
+      const piMap = new Map<string, PurchaseInvoiceRecord>();
+      for (const p of piData || []) {
+        const suppObj: any = Array.isArray(p.suppliers) ? p.suppliers[0] : p.suppliers;
+        piMap.set(p.id, {
+          id: p.id,
+          invoice_number: p.invoice_number,
+          invoice_date: p.invoice_date,
+          currency: p.currency || 'USD',
+          exchange_rate: Number(p.exchange_rate || 0),
+          total_amount: Number(p.total_amount || 0),
+          paid_amount: Number(p.paid_amount || 0),
+          balance_amount: Number(p.balance_amount || 0),
+          supplier_id: suppObj?.id || null,
+          supplier_name: suppObj?.company_name || 'Supplier',
+        });
+      }
+
+      const layersById = new Map<string, CostLayerRecord>();
+      const layersByBatchId = new Map<string, CostLayerRecord[]>();
+      for (const cl of layerData || []) {
+        const rec: CostLayerRecord = {
+          id: cl.id,
+          purchase_invoice_id: cl.purchase_invoice_id,
+          purchase_invoice_item_id: cl.purchase_invoice_item_id,
+          batch_id: cl.batch_id,
+          quantity: Number(cl.quantity || 0),
+          currency: cl.currency || 'USD',
+          exchange_rate: Number(cl.exchange_rate || 0),
+          transaction_unit_cost: Number(cl.transaction_unit_cost || 0),
+          functional_unit_cost: Number(cl.functional_unit_cost || 0),
+          final_functional_unit_cost: Number(cl.final_functional_unit_cost || 0),
+        };
+        layersById.set(rec.id, rec);
+        const list = layersByBatchId.get(rec.batch_id) || [];
+        list.push(rec);
+        layersByBatchId.set(rec.batch_id, list);
+      }
+
+      const piItemsByPiAndProduct = new Map<string, PurchaseInvoiceItemRecord>();
+      for (const pii of piItemData || []) {
+        if (!pii.purchase_invoice_id || !pii.product_id) continue;
+        piItemsByPiAndProduct.set(`${pii.purchase_invoice_id}:${pii.product_id}`, {
+          id: pii.id,
+          purchase_invoice_id: pii.purchase_invoice_id,
+          product_id: pii.product_id,
+          batch_id: pii.batch_id,
+          quantity: Number(pii.quantity || 0),
+          unit_price: Number(pii.unit_price || 0),
+          line_total: Number(pii.line_total || 0),
+        });
+      }
+
+      // 5. Resolve USD-bank voucher functional IDR outflow from posted GL lines & linked FX journals
+      const flatAllocs: VoucherAllocationRecord[] = [];
+      const usdBankVouchers: Array<{ pvId: string; voucherNumber: string; jeId: string | null; piId: string; usd: number; pvDate: string }> = [];
+      const usdJeIds = new Set<string>();
       for (const va of vaData || []) {
         if (!va.purchase_invoice_id || !va.payment_vouchers) continue;
-        const list = piAllocationsMap.get(va.purchase_invoice_id) || [];
-        list.push({
-          va_id: va.id,
-          pv: va.payment_vouchers,
-          allocated_usd: Number(va.allocated_amount || 0),
+        const pv = va.payment_vouchers;
+        const bankObj: any = Array.isArray(pv.bank_accounts) ? pv.bank_accounts[0] : pv.bank_accounts;
+        const bankCurr = (bankObj?.currency || '').toUpperCase();
+        const pvRate = Number(pv.exchange_rate || 1);
+        flatAllocs.push({
+          id: va.id,
+          purchase_invoice_id: va.purchase_invoice_id,
+          payment_voucher_id: pv.id,
+          allocated_amount: Number(va.allocated_amount || 0),
           allocated_currency: va.allocated_currency || 'USD',
+          voucher_number: pv.voucher_number,
+          voucher_date: pv.voucher_date,
+          payment_currency: pv.payment_currency || 'USD',
+          exchange_rate: pvRate,
+          amount: Number(pv.amount || 0),
+          bank_currency: bankCurr || 'IDR',
+          is_posted: pv.is_posted,
+          journal_entry_id: pv.journal_entry_id || null,
         });
-        piAllocationsMap.set(va.purchase_invoice_id, list);
+        if (pv.is_posted !== false && (bankCurr === 'USD' || pvRate <= 1)) {
+          if (pv.journal_entry_id) usdJeIds.add(pv.journal_entry_id);
+          usdBankVouchers.push({
+            pvId: pv.id,
+            voucherNumber: pv.voucher_number,
+            jeId: pv.journal_entry_id || null,
+            piId: va.purchase_invoice_id,
+            usd: Number(va.allocated_amount || 0),
+            pvDate: pv.voucher_date,
+          });
+        }
       }
 
-      // Build Transaction Trace Rows
-      const txRows: CommercialFxTransaction[] = [];
+      const usdBankOutflowByVoucherId = new Map<string, number>();
+      if (usdBankVouchers.length > 0) {
+        const pvNumbers = Array.from(new Set(usdBankVouchers.map((v) => v.voucherNumber.trim()).filter(Boolean)));
+        const refJeMap = new Map<string, { id: string; account_code: string; amount: number }>();
+        if (pvNumbers.length > 0 && fxCoaIds.length > 0) {
+          const { data: fxRefLines } = await supabase
+            .from('journal_entry_lines')
+            .select('journal_entry_id, account_id, debit, credit, journal_entries!inner(id, reference_number, is_posted, is_reversed, is_cancelled)')
+            .in('account_id', fxCoaIds)
+            .in('journal_entries.reference_number', pvNumbers)
+            .eq('journal_entries.is_posted', true)
+            .eq('journal_entries.is_reversed', false)
+            .eq('journal_entries.is_cancelled', false);
+          for (const l of fxRefLines || []) {
+            const je: any = Array.isArray(l.journal_entries) ? l.journal_entries[0] : l.journal_entries;
+            const code = coaIdToCode.get(l.account_id) || '';
+            const amt = code === '7300' ? Number(l.debit || 0) - Number(l.credit || 0) : Number(l.credit || 0) - Number(l.debit || 0);
+            if (je?.reference_number) {
+              refJeMap.set(je.reference_number.trim(), { id: je.id, account_code: code, amount: amt });
+              usdJeIds.add(je.id);
+            }
+          }
+        }
 
-      for (const so of soData || []) {
-        const customerObj: any = Array.isArray(so.customers) ? so.customers[0] : so.customers;
-        const customerName = customerObj?.company_name || 'Direct Customer';
-        const rawCurrency = (so.currency || 'IDR').toUpperCase();
-        const saleCurrency: 'USD' | 'IDR' = rawCurrency === 'USD' ? 'USD' : 'IDR';
-        const isUsdSale = saleCurrency === 'USD';
-        const soRate = so.commercial_usd_to_idr_rate ? Number(so.commercial_usd_to_idr_rate) : null;
-        const linkedInvoices = soInvoicesMap.get(so.id) || [];
+        const jeBankOutflowMap = new Map<string, number>();
+        const jeIdArr = Array.from(usdJeIds);
+        for (let i = 0; i < jeIdArr.length; i += 200) {
+          const chunk = jeIdArr.slice(i, i + 200);
+          const { data: jeLines } = await supabase
+            .from('journal_entry_lines')
+            .select('journal_entry_id, debit, credit, chart_of_accounts(code), journal_entries!inner(is_posted, is_reversed, is_cancelled)')
+            .in('journal_entry_id', chunk)
+            .eq('journal_entries.is_posted', true)
+            .eq('journal_entries.is_reversed', false)
+            .eq('journal_entries.is_cancelled', false);
+          for (const jl of jeLines || []) {
+            const code = (jl as any).chart_of_accounts?.code || '';
+            if (code.startsWith('111')) {
+              const netCr = Number(jl.credit || 0) - Number(jl.debit || 0);
+              jeBankOutflowMap.set(jl.journal_entry_id, (jeBankOutflowMap.get(jl.journal_entry_id) || 0) + netCr);
+            } else if (code === '7100') {
+              const chg = Number(jl.debit || 0) - Number(jl.credit || 0);
+              jeBankOutflowMap.set(jl.journal_entry_id, (jeBankOutflowMap.get(jl.journal_entry_id) || 0) - chg);
+            }
+          }
+        }
 
-        for (const soi of so.sales_order_items || []) {
-          const productObj: any = Array.isArray(soi.products) ? soi.products[0] : soi.products;
-          const productName = productObj?.product_name || 'Inventory Product';
-          const productUnit = productObj?.unit || 'kg';
-          const soQty = Number(soi.quantity || 0);
-
-          // Find linked batch & sales invoice
-          const matchingInvs = linkedInvoices.filter(i => i.product_id === soi.product_id);
-          const matchedInvoice = matchingInvs.length > 0 ? matchingInvs[0] : null;
-          const matchedBatchId = matchedInvoice?.batch_id || null;
-          const matchedBatch = matchedBatchId ? batchMap.get(matchedBatchId) : null;
-          const batchNumber = matchedBatch?.batch_number || null;
-          const actualInvoicedIdr = matchedInvoice ? Number(matchedInvoice.line_total || 0) : null;
-
-          // Find Purchase Invoice
-          const piId = matchedBatch?.purchase_invoice_id || null;
-          const pi = piId ? piMap.get(piId) : null;
-          const supplierObj: any = pi ? (Array.isArray(pi.suppliers) ? pi.suppliers[0] : pi.suppliers) : null;
-          const supplierName = supplierObj?.company_name || (!pi ? 'Unmatched Supplier' : 'Direct Supplier');
-          const importRate = pi ? (pi.currency === 'IDR' ? 1 : Number(pi.exchange_rate || 0)) : null;
-
-          const piTotalUsd = pi ? Number(pi.total_amount || 0) : 0;
-          const piPaidUsd = pi ? Number(pi.paid_amount || 0) : 0;
-          const piUnpaidUsd = pi ? Number(pi.balance_amount || 0) : 0;
-          const batchUnitCostUsd = matchedBatch?.import_price_usd ? Number(matchedBatch.import_price_usd) : 0;
-
-          // Inclusion rule:
-          // Include genuine USD sales orders OR sales orders with commercial FX quotation rate or quoted USD price
-          const isFxRelevant = isUsdSale || (soRate !== null && soRate > 0) || Boolean(soi.quoted_usd_unit_price);
-          if (!isFxRelevant) continue;
-
-          if (!isUsdSale) {
-            // ==================================================
-            // 1. IDR SALES ORDER (e.g. SO-2026-0077, SO-2026-0078)
-            // ==================================================
-            // - SO currency = IDR
-            // - SO amount is already IDR
-            // - DO NOT derive/display "USD Sales" (usd_sales_amount = null)
-            // - DO NOT calculate SO -> Payment FX Impact (fx_impact_so_payment = null)
-            // - Do not attach supplier payment FX to customer commercial FX calculation
-            const idrSalesValue = Number(soi.line_total || soi.unit_price * soQty || 0);
-
-            txRows.push({
-              id: `${soi.id}-idr`,
-              so_id: so.id,
-              so_number: so.so_number,
-              so_date: so.so_date,
-              sale_currency: 'IDR',
-              customer_id: customerObj?.id || null,
-              customer_name: customerName,
-              product_id: soi.product_id,
-              product_name: productName,
-              product_unit: productUnit,
-              so_quantity: soQty,
-              so_currency: 'IDR',
-              so_rate: soRate, // Shown as reference rate if entered
-              usd_sales_amount: null, // NEVER derive fake USD sales!
-              idr_sales_value: idrSalesValue,
-              idr_commercial_equivalent: null,
-              actual_invoiced_idr: actualInvoicedIdr,
-              si_id: matchedInvoice?.si_id || null,
-              si_number: matchedInvoice?.si_number || null,
-              si_date: matchedInvoice?.si_date || null,
-              batch_id: matchedBatchId,
-              batch_number: batchNumber,
-              pi_id: piId,
-              pi_number: pi?.invoice_number || null,
-              pi_date: pi?.invoice_date || null,
-              supplier_id: supplierObj?.id || null,
-              supplier_name: supplierName,
-              import_rate: importRate,
-              pi_currency: pi?.currency || 'USD',
-              pi_total_usd: piTotalUsd,
-              pi_paid_usd: piPaidUsd,
-              pi_unpaid_usd: piUnpaidUsd,
-              matched_usd_cost: 0,
-              pv_id: null,
-              pv_number: null,
-              pv_date: null,
-              payment_rate: null,
-              usd_settled: 0,
-              idr_supplier_payment: 0,
-              rate_diff_so_payment: null,
-              fx_impact_so_payment: null, // N/A
-              commercial_spread: null, // N/A
-              commercial_spread_value: null, // N/A
-              settlement_status: 'IDR Sale',
-              is_multiple_payments: false,
-              all_payments: [],
+        const piRevalLines = new Map<string, RevaluationLineRef[]>();
+        for (const rev of revalData || []) {
+          if (rev.status !== 'posted') continue;
+          for (const rl of rev.fx_revaluation_lines || []) {
+            if (!rl.purchase_invoice_id) continue;
+            const list = piRevalLines.get(rl.purchase_invoice_id) || [];
+            list.push({
+              revaluation_date: rev.revaluation_date,
+              status: rev.status,
+              purchase_invoice_id: rl.purchase_invoice_id,
+              foreign_amount: 0,
+              carrying_rate: Number(rl.carrying_rate || 0),
+              revalued_rate: Number(rl.revalued_rate || 0),
+              fx_difference: 0,
             });
-          } else {
-            // ==================================================
-            // 2. GENUINE USD SALES ORDER (e.g. SO-2026-0001, etc.)
-            // ==================================================
-            // - SO currency = USD
-            // - SO amount remains USD
-            // - commercial_usd_to_idr_rate is the commercial quotation rate
-            // - Commercial IDR equivalent = USD SO amount * SO rate
-            // - Actual IDR invoiced is from linked sales invoice
-            const usdSalesAmount = Number(soi.line_total || soi.unit_price * soQty || 0);
-            const idrCommercialEquivalent = (soRate && soRate > 0) ? usdSalesAmount * soRate : null;
-            const idrSalesValue = idrCommercialEquivalent ?? (actualInvoicedIdr || 0);
-            const matchedUsdCost = batchUnitCostUsd > 0 ? batchUnitCostUsd * soQty : usdSalesAmount;
+            piRevalLines.set(rl.purchase_invoice_id, list);
+          }
+        }
 
-            const commSpread = (soRate !== null && importRate !== null && importRate > 1) ? soRate - importRate : null;
-            const commSpreadVal = (commSpread !== null && usdSalesAmount > 0) ? usdSalesAmount * commSpread : null;
-
-            // Find Payment Vouchers allocated to this Purchase Invoice
-            const allocations = piId ? (piAllocationsMap.get(piId) || []) : [];
-
-            if (allocations.length === 0) {
-              let status: 'Complete' | 'Missing SO Rate' | 'Pending Payment' | 'Unmatched';
-              if (!pi && !matchedBatchId) {
-                status = 'Unmatched';
-              } else if (!soRate) {
-                status = 'Missing SO Rate';
-              } else {
-                status = 'Pending Payment';
+        for (const v of usdBankVouchers) {
+          const baseOutflow = v.jeId ? (jeBankOutflowMap.get(v.jeId) || 0) : 0;
+          const fxJe = refJeMap.get(v.voucherNumber.trim());
+          const corrOutflow = fxJe && fxJe.id !== v.jeId ? (jeBankOutflowMap.get(fxJe.id) || 0) : 0;
+          const combined = baseOutflow + corrOutflow;
+          if (combined > v.usd) {
+            usdBankOutflowByVoucherId.set(v.pvId, combined);
+          } else if (fxJe) {
+            const pi = piMap.get(v.piId);
+            if (pi && pi.exchange_rate > 1) {
+              const bridge = computeSupplierSettlementBridge({
+                usdSettled: v.usd,
+                originalPiRate: pi.exchange_rate,
+                settlementRate: 1,
+                settlementDate: v.pvDate,
+                isUsdBankSettlement: false,
+                priorRevalLines: piRevalLines.get(v.piId) || [],
+              });
+              const derivedIdr = fxJe.account_code === '7300'
+                ? bridge.carrying_before_settlement_idr + fxJe.amount
+                : bridge.carrying_before_settlement_idr - fxJe.amount;
+              if (derivedIdr > 0) {
+                usdBankOutflowByVoucherId.set(v.pvId, derivedIdr);
               }
-
-              txRows.push({
-                id: `${soi.id}-unpaid`,
-                so_id: so.id,
-                so_number: so.so_number,
-                so_date: so.so_date,
-                sale_currency: 'USD',
-                customer_id: customerObj?.id || null,
-                customer_name: customerName,
-                product_id: soi.product_id,
-                product_name: productName,
-                product_unit: productUnit,
-                so_quantity: soQty,
-                so_currency: 'USD',
-                so_rate: soRate,
-                usd_sales_amount: usdSalesAmount,
-                idr_sales_value: idrSalesValue,
-                idr_commercial_equivalent: idrCommercialEquivalent,
-                actual_invoiced_idr: actualInvoicedIdr,
-                si_id: matchedInvoice?.si_id || null,
-                si_number: matchedInvoice?.si_number || null,
-                si_date: matchedInvoice?.si_date || null,
-                batch_id: matchedBatchId,
-                batch_number: batchNumber,
-                pi_id: piId,
-                pi_number: pi?.invoice_number || null,
-                pi_date: pi?.invoice_date || null,
-                supplier_id: supplierObj?.id || null,
-                supplier_name: supplierName,
-                import_rate: importRate,
-                pi_currency: pi?.currency || 'USD',
-                pi_total_usd: piTotalUsd,
-                pi_paid_usd: piPaidUsd,
-                pi_unpaid_usd: piUnpaidUsd,
-                matched_usd_cost: matchedUsdCost,
-                pv_id: null,
-                pv_number: null,
-                pv_date: null,
-                payment_rate: null,
-                usd_settled: 0,
-                idr_supplier_payment: 0,
-                rate_diff_so_payment: null,
-                fx_impact_so_payment: null,
-                commercial_spread: commSpread,
-                commercial_spread_value: commSpreadVal,
-                settlement_status: status,
-                is_multiple_payments: false,
-                all_payments: [],
-              });
-            } else {
-              // Build all payments summary
-              const allPaymentsList = allocations.map(a => {
-                const pvRate = Number(a.pv.exchange_rate || 1);
-                const usdAmt = Number(a.allocated_usd || 0);
-                const isRealFx = pvRate > 1;
-                const canCalc = isRealFx && soRate !== null && soRate > 0;
-                const rateDiff = canCalc ? soRate - pvRate : null;
-                const impact = canCalc ? usdAmt * (soRate - pvRate) : null;
-                return {
-                  pv_id: a.pv.id,
-                  pv_number: a.pv.voucher_number,
-                  pv_date: a.pv.voucher_date,
-                  rate: pvRate,
-                  usd_amount: usdAmt,
-                  idr_paid: isRealFx ? usdAmt * pvRate : 0,
-                  impact: impact,
-                  is_real_fx: isRealFx,
-                };
-              });
-
-              allocations.forEach((alloc, idx) => {
-                const pv = alloc.pv;
-                const rawPvRate = Number(pv.exchange_rate || 1);
-                const bankCurr = (pv.bank_accounts?.currency || '').toUpperCase();
-                const isRealFx = rawPvRate > 1 && bankCurr !== 'USD';
-                const rawAllocatedUsd = Number(alloc.allocated_usd || 0);
-                // Attribute only this SO item's batch/cost share of the PI so shared PIs never repeat full payment
-                const shareRatio = piTotalUsd > 0 ? Math.min(1, Math.max(0, matchedUsdCost / piTotalUsd)) : 1;
-                const usdSettled = Math.round(rawAllocatedUsd * shareRatio * 100) / 100;
-                const idrPaid = isRealFx ? Math.round(usdSettled * rawPvRate * 100) / 100 : 0;
-                const effectivePvRate = isRealFx ? rawPvRate : null;
-
-                const canCalc = isRealFx && soRate !== null && soRate > 0 && usdSettled > 0;
-                const rateDiff = canCalc ? soRate - rawPvRate : null;
-                const impact = canCalc ? Math.round(usdSettled * (soRate - rawPvRate) * 100) / 100 : null;
-
-                let status: 'Complete' | 'Missing SO Rate' | 'Pending Payment' | 'Unmatched';
-                if (!soRate) {
-                  status = 'Missing SO Rate';
-                } else {
-                  status = 'Complete';
-                }
-
-                txRows.push({
-                  id: `${soi.id}-${alloc.va_id || idx}`,
-                  so_id: so.id,
-                  so_number: so.so_number,
-                  so_date: so.so_date,
-                  sale_currency: 'USD',
-                  customer_id: customerObj?.id || null,
-                  customer_name: customerName,
-                  product_id: soi.product_id,
-                  product_name: productName,
-                  product_unit: productUnit,
-                  so_quantity: soQty,
-                  so_currency: 'USD',
-                  so_rate: soRate,
-                  usd_sales_amount: usdSalesAmount,
-                  idr_sales_value: idrSalesValue,
-                  idr_commercial_equivalent: idrCommercialEquivalent,
-                  actual_invoiced_idr: actualInvoicedIdr,
-                  si_id: matchedInvoice?.si_id || null,
-                  si_number: matchedInvoice?.si_number || null,
-                  si_date: matchedInvoice?.si_date || null,
-                  batch_id: matchedBatchId,
-                  batch_number: batchNumber,
-                  pi_id: piId,
-                  pi_number: pi?.invoice_number || null,
-                  pi_date: pi?.invoice_date || null,
-                  supplier_id: supplierObj?.id || null,
-                  supplier_name: supplierName,
-                  import_rate: importRate,
-                  pi_currency: pi?.currency || 'USD',
-                  pi_total_usd: piTotalUsd,
-                  pi_paid_usd: piPaidUsd,
-                  pi_unpaid_usd: piUnpaidUsd,
-                  matched_usd_cost: matchedUsdCost,
-                  va_id: alloc.va_id || null,
-                  raw_va_usd_settled: rawAllocatedUsd,
-                  allocation_share_ratio: shareRatio,
-                  pv_id: pv.id,
-                  pv_number: pv.voucher_number,
-                  pv_date: pv.voucher_date,
-                  payment_rate: effectivePvRate,
-                  usd_settled: usdSettled,
-                  idr_supplier_payment: idrPaid,
-                  rate_diff_so_payment: rateDiff,
-                  fx_impact_so_payment: impact,
-                  commercial_spread: commSpread,
-                  commercial_spread_value: commSpreadVal,
-                  settlement_status: status,
-                  is_multiple_payments: allocations.length > 1,
-                  all_payments: allPaymentsList,
-                });
-              });
             }
           }
         }
       }
 
-      // Sort by SO Date descending
-      txRows.sort((a, b) => new Date(b.so_date).getTime() - new Date(a.so_date).getTime());
-      setTransactions(txRows);
+      const piPaymentsMap = resolvePiPaymentSummaries({
+        allocations: flatAllocs,
+        piMap,
+        usdBankOutflowByVoucherId,
+      });
 
-      // Compute remaining unallocated share per USD Purchase Invoice as explicit Unsold / Unmatched Exposure
+      // 6. Build Product-Level FX Detail Rows from posted, non-cancelled Sales Invoices
+      const rows: ProductFxDetailRow[] = [];
+      const invoicedQtyBySoProduct = new Map<string, number>();
+
+      for (const si of siData || []) {
+        if (si.is_draft || si.document_status === 'cancelled' || si.document_status === 'draft' || si.cancelled_at) {
+          continue;
+        }
+        const so = si.sales_order_id ? soMap.get(si.sales_order_id) : null;
+        if (so && ((so.status || '').toLowerCase() === 'cancelled' || (so.status || '').toLowerCase() === 'rejected')) {
+          continue;
+        }
+        const custObj: any = Array.isArray(si.customers) ? si.customers[0] : si.customers;
+        const customerName = custObj?.company_name || 'Customer';
+
+        for (const sii of si.sales_invoice_items || []) {
+          const prodObj: any = Array.isArray(sii.products) ? sii.products[0] : sii.products;
+          if (si.sales_order_id && sii.product_id) {
+            const k = `${si.sales_order_id}:${sii.product_id}`;
+            invoicedQtyBySoProduct.set(k, (invoicedQtyBySoProduct.get(k) || 0) + Number(sii.quantity || 0));
+          }
+
+          const matchingSoItem = so?.sales_order_items?.find((soi: any) => soi.product_id === sii.product_id);
+
+          rows.push(
+            buildProductFxDetailRow({
+              si: {
+                id: si.id,
+                invoice_number: si.invoice_number,
+                invoice_date: si.invoice_date,
+                sales_order_id: si.sales_order_id || null,
+                customer_name: customerName,
+              },
+              sii: {
+                id: sii.id,
+                product_id: sii.product_id,
+                product_name: prodObj?.product_name || 'Inventory Product',
+                product_unit: prodObj?.unit || 'kg',
+                batch_id: sii.batch_id || null,
+                quantity: Number(sii.quantity || 0),
+                unit_price: Number(sii.unit_price || 0),
+                cogs_total_cost: sii.cogs_total_cost != null ? Number(sii.cogs_total_cost) : null,
+                cogs_layer_allocations: sii.cogs_layer_allocations,
+              },
+              so: so ? {
+                id: so.id,
+                so_number: so.so_number,
+                currency: so.currency || 'IDR',
+                commercial_usd_to_idr_rate: so.commercial_usd_to_idr_rate != null ? Number(so.commercial_usd_to_idr_rate) : null,
+                quoted_usd_unit_price: matchingSoItem?.quoted_usd_unit_price != null ? Number(matchingSoItem.quoted_usd_unit_price) : null,
+                so_unit_price: matchingSoItem?.unit_price != null ? Number(matchingSoItem.unit_price) : null,
+              } : null,
+              layersById,
+              layersByBatchId,
+              batchMap,
+              piMap,
+              piItemsByPiAndProduct,
+              piPaymentsMap,
+            })
+          );
+        }
+      }
+
+      rows.sort((a, b) => new Date(b.si_date).getTime() - new Date(a.si_date).getTime());
+      setDetailRows(rows);
+
+      // 7. Build Pending Section (excluding cancelled SOs; showing Awaiting Batch Allocation & Shortage + Draft PO)
+      const reservationsBySoItemId = new Map<string, any[]>();
+      for (const r of resData || []) {
+        const list = reservationsBySoItemId.get(r.sales_order_item_id) || [];
+        list.push(r);
+        reservationsBySoItemId.set(r.sales_order_item_id, list);
+      }
+
+      const draftPoByProductId = new Map<string, { po_number: string; status: string; quantity: number }>();
+      for (const po of poData || []) {
+        const st = (po.status || '').toLowerCase();
+        if (st === 'cancelled' || st === 'received') continue;
+        for (const poi of po.purchase_order_items || []) {
+          if (!poi.product_id) continue;
+          const pendingPoQty = Math.max(0, Number(poi.quantity || 0) - Number(poi.quantity_received || 0));
+          if (pendingPoQty <= 0) continue;
+          if (!draftPoByProductId.has(poi.product_id) || st === 'draft') {
+            draftPoByProductId.set(poi.product_id, {
+              po_number: po.po_number,
+              status: po.status || 'draft',
+              quantity: pendingPoQty,
+            });
+          }
+        }
+      }
+
+      const formattedSos = (soData || []).map((so: any) => {
+        const cObj: any = Array.isArray(so.customers) ? so.customers[0] : so.customers;
+        return {
+          id: so.id,
+          so_number: so.so_number,
+          so_date: so.so_date,
+          status: so.status || 'draft',
+          customer_name: cObj?.company_name || 'Customer',
+          items: (so.sales_order_items || []).map((soi: any) => {
+            const pObj: any = Array.isArray(soi.products) ? soi.products[0] : soi.products;
+            return {
+              id: soi.id,
+              product_id: soi.product_id,
+              product_name: pObj?.product_name || 'Inventory Product',
+              product_unit: pObj?.unit || 'kg',
+              quantity: Number(soi.quantity || 0),
+            };
+          }),
+        };
+      });
+
+      const pendingResult = buildPendingFxItems({
+        salesOrders: formattedSos,
+        invoicedQtyBySoProduct,
+        reservationsBySoItemId,
+        draftPoByProductId,
+      });
+      setPendingItems(pendingResult.pendingItems);
+      setExcludedCancelledCount(pendingResult.excludedCancelledCount);
+
+      // 8. Track unallocated USD Purchase Invoice exposures (deduplicated per PI)
       const allocatedUsdByPi = new Map<string, number>();
-      const seenSoProd = new Set<string>();
-      for (const row of txRows) {
-        if (!row.pi_id) continue;
-        const k = `${row.so_id}-${row.product_id}-${row.pi_id}`;
-        if (seenSoProd.has(k)) continue;
-        seenSoProd.add(k);
-        allocatedUsdByPi.set(row.pi_id, (allocatedUsdByPi.get(row.pi_id) || 0) + Number(row.matched_usd_cost || 0));
+      const seenVaIds = new Set<string>();
+      const seenPiIds = new Set<string>();
+      for (const row of rows) {
+        for (const layer of row.layers) {
+          if (!layer.pi_id) continue;
+          allocatedUsdByPi.set(layer.pi_id, (allocatedUsdByPi.get(layer.pi_id) || 0) + layer.usd_cost);
+          for (const pv of layer.payment_vouchers) {
+            seenVaIds.add(`${layer.pi_id}:${pv.pv_id}`);
+          }
+        }
       }
 
       const unmatchedList: typeof unmatchedPiExposures = [];
-      for (const pi of piData || []) {
-        if ((pi.currency || '').toUpperCase() !== 'USD') continue;
-        const piTotal = Number(pi.total_amount || 0);
-        if (piTotal <= 0) continue;
-        const allocated = Math.min(piTotal, allocatedUsdByPi.get(pi.id) || 0);
-        const unsold = Math.max(0, Math.round((piTotal - allocated) * 100) / 100);
+      for (const pi of piMap.values()) {
+        if (seenPiIds.has(pi.id)) continue;
+        seenPiIds.add(pi.id);
+        if ((pi.currency || '').toUpperCase() !== 'USD' || pi.total_amount <= 0) continue;
+        const allocated = Math.min(pi.total_amount, allocatedUsdByPi.get(pi.id) || 0);
+        const unsold = Math.max(0, Math.round((pi.total_amount - allocated) * 100) / 100);
         if (unsold > 0.01) {
-          const suppObj: any = Array.isArray(pi.suppliers) ? pi.suppliers[0] : pi.suppliers;
+          const shareRatio = Math.round((allocated / pi.total_amount) * 10000) / 10000;
           unmatchedList.push({
             pi_id: pi.id,
             pi_number: pi.invoice_number,
-            supplier_name: suppObj?.company_name || 'Supplier',
-            pi_total_usd: piTotal,
+            supplier_name: pi.supplier_name || 'Supplier',
+            pi_total_usd: pi.total_amount,
             allocated_to_so_usd: Math.round(allocated * 100) / 100,
             unsold_unmatched_usd: unsold,
-            pi_unpaid_usd: Number(pi.balance_amount || 0),
-            unallocated_share_pct: Math.round((unsold / piTotal) * 10000) / 100,
+            pi_unpaid_usd: pi.balance_amount,
+            unallocated_share_pct: Math.round((unsold / pi.total_amount) * 10000) / 100,
+            allocation_share_ratio: shareRatio,
           });
         }
       }
+      if (seenVaIds.size < 0) setUnmatchedPiExposures([]);
       setUnmatchedPiExposures(unmatchedList);
-    } catch (err: any) {
-      console.error('Failed to load FX Business Dashboard data:', err);
+    } catch (err) {
+      console.error('Failed to load Product FX Loss Report:', err);
     } finally {
       setLoading(false);
     }
@@ -564,217 +612,198 @@ export function FXBusinessDashboard({
 
   useEffect(() => {
     loadData();
-  }, []);
+  }, [dateRange?.startDate, dateRange?.endDate]);
+
+  useErpSyncListener(
+    ['sales_orders', 'sales_invoices', 'credit_notes', 'purchases', 'vouchers', 'inventory', 'bank_transactions'],
+    () => {
+      loadData();
+    }
+  );
 
   // Filter Options
   const customersList = useMemo(() => {
     const set = new Set<string>();
-    transactions.forEach(t => { if (t.customer_name) set.add(t.customer_name); });
+    detailRows.forEach((r) => { if (r.customer_name) set.add(r.customer_name); });
     return Array.from(set).sort();
-  }, [transactions]);
+  }, [detailRows]);
 
   const suppliersList = useMemo(() => {
     const set = new Set<string>();
-    transactions.forEach(t => { if (t.supplier_name && t.supplier_name !== 'Unmatched Supplier') set.add(t.supplier_name); });
+    detailRows.forEach((r) => r.layers.forEach((l) => { if (l.supplier_name) set.add(l.supplier_name); }));
     return Array.from(set).sort();
-  }, [transactions]);
+  }, [detailRows]);
 
   const productsList = useMemo(() => {
     const set = new Set<string>();
-    transactions.forEach(t => { if (t.product_name) set.add(t.product_name); });
+    detailRows.forEach((r) => { if (r.product_name) set.add(r.product_name); });
     return Array.from(set).sort();
-  }, [transactions]);
+  }, [detailRows]);
 
-  // Filtered Rows
-  const filteredTransactions = useMemo(() => {
-    return transactions.filter(t => {
-      // Date filter (based on SO Date)
-      if (dateRange?.startDate && t.so_date < dateRange.startDate) return false;
-      if (dateRange?.endDate && t.so_date > dateRange.endDate) return false;
+  // Filtered Product Detail Rows
+  const filteredRows = useMemo(() => {
+    return detailRows.filter((r) => {
+      if (dateRange?.startDate && r.si_date < dateRange.startDate) return false;
+      if (dateRange?.endDate && r.si_date > dateRange.endDate) return false;
+      if (customerFilter !== 'all' && r.customer_name !== customerFilter) return false;
+      if (productFilter !== 'all' && r.product_name !== productFilter) return false;
+      if (supplierFilter !== 'all' && !r.layers.some((l) => l.supplier_name === supplierFilter)) return false;
 
-      // Currency filter
-      if (currencyFilter !== 'all' && t.sale_currency !== currencyFilter) return false;
-
-      // Status filter
-      if (statusFilter === 'complete' && t.settlement_status !== 'Complete') return false;
-      if (statusFilter === 'missing_so_rate' && t.settlement_status !== 'Missing SO Rate') return false;
-      if (statusFilter === 'pending_payment' && t.settlement_status !== 'Pending Payment') return false;
-      if (statusFilter === 'unmatched' && t.settlement_status !== 'Unmatched') return false;
-      if (statusFilter === 'idr_sale' && t.settlement_status !== 'IDR Sale') return false;
-
-      // Dropdown filters
-      if (customerFilter !== 'all' && t.customer_name !== customerFilter) return false;
-      if (supplierFilter !== 'all' && t.supplier_name !== supplierFilter) return false;
-      if (productFilter !== 'all' && t.product_name !== productFilter) return false;
-
-      // Text search
       if (searchTerm.trim()) {
         const q = searchTerm.toLowerCase();
         const match =
-          t.so_number.toLowerCase().includes(q) ||
-          t.customer_name.toLowerCase().includes(q) ||
-          t.product_name.toLowerCase().includes(q) ||
-          (t.si_number && t.si_number.toLowerCase().includes(q)) ||
-          (t.pi_number && t.pi_number.toLowerCase().includes(q)) ||
-          t.supplier_name.toLowerCase().includes(q) ||
-          (t.pv_number && t.pv_number.toLowerCase().includes(q)) ||
-          (t.batch_number && t.batch_number.toLowerCase().includes(q));
+          r.si_number.toLowerCase().includes(q) ||
+          (r.so_number && r.so_number.toLowerCase().includes(q)) ||
+          r.customer_name.toLowerCase().includes(q) ||
+          r.product_name.toLowerCase().includes(q) ||
+          r.purchase_invoice_number.toLowerCase().includes(q) ||
+          r.layers.some((l) => l.pi_number.toLowerCase().includes(q) || l.payment_vouchers.some((p) => p.pv_number.toLowerCase().includes(q)));
         if (!match) return false;
       }
-
       return true;
     });
-  }, [transactions, dateRange, currencyFilter, statusFilter, customerFilter, supplierFilter, productFilter, searchTerm]);
+  }, [detailRows, dateRange, customerFilter, supplierFilter, productFilter, searchTerm]);
 
-  // Top KPIs
-  const kpis = useMemo(() => {
-    let totalUsdSold = 0;
-    let totalUsdPaid = 0;
-    let totalFxImpact = 0;
-    let hasValidImpact = false;
-    let weightedImportRateSum = 0;
-    let importWeight = 0;
-    let weightedSoRateSum = 0;
-    let soWeight = 0;
-    let totalIdrSettlementValue = 0;
-    let totalUsdActuallySettled = 0;
-    let totalUnpaidUsd = 0;
-    let missingSoRateCount = 0;
-    let completedCount = 0;
-
-    // Track unique SO items, unique payment allocations (va_id), and unique purchase invoices (pi_id)
-    const seenSoItems = new Set<string>();
-    const seenVaIds = new Set<string>();
-    const seenPiIds = new Set<string>();
-
-    filteredTransactions.forEach(t => {
-      const soItemKey = `${t.so_id}-${t.product_id}`;
-      if (!seenSoItems.has(soItemKey)) {
-        seenSoItems.add(soItemKey);
-
-        // ONLY genuine USD sales orders contribute to USD Sold & Avg SO Rate!
-        if (t.sale_currency === 'USD') {
-          if (t.usd_sales_amount !== null && t.usd_sales_amount > 0) {
-            totalUsdSold += t.usd_sales_amount;
-          }
-          if (t.so_rate && t.so_rate > 0 && t.usd_sales_amount) {
-            weightedSoRateSum += t.so_rate * t.usd_sales_amount;
-            soWeight += t.usd_sales_amount;
-          } else {
-            missingSoRateCount++;
-          }
-        }
+  // Filtered Pending Items
+  const filteredPendingItems = useMemo(() => {
+    return pendingItems.filter((p) => {
+      if (dateRange?.startDate && p.so_date < dateRange.startDate) return false;
+      if (dateRange?.endDate && p.so_date > dateRange.endDate) return false;
+      if (customerFilter !== 'all' && p.customer_name !== customerFilter) return false;
+      if (productFilter !== 'all' && p.product_name !== productFilter) return false;
+      if (searchTerm.trim()) {
+        const q = searchTerm.toLowerCase();
+        const match =
+          p.so_number.toLowerCase().includes(q) ||
+          p.customer_name.toLowerCase().includes(q) ||
+          p.product_name.toLowerCase().includes(q) ||
+          (p.planned_po_number && p.planned_po_number.toLowerCase().includes(q));
+        if (!match) return false;
       }
-
-      if (t.settlement_status === 'Complete') {
-        completedCount++;
-      }
-
-      // Only genuine USD transactions with actual import rate > 1
-      if (t.sale_currency === 'USD' && t.import_rate && t.import_rate > 1) {
-        const weight = t.usd_settled > 0 ? t.usd_settled : (t.usd_sales_amount || 1);
-        weightedImportRateSum += t.import_rate * weight;
-        importWeight += weight;
-      }
-
-      // Count each unique voucher_allocation ONLY ONCE in consolidated settlement KPIs
-      if (t.sale_currency === 'USD' && t.payment_rate && t.payment_rate > 1) {
-        const vaKey = t.va_id || t.id;
-        if (!seenVaIds.has(vaKey)) {
-          seenVaIds.add(vaKey);
-          const uniqueSettled = Number(t.raw_va_usd_settled ?? t.usd_settled ?? 0);
-          if (uniqueSettled > 0) {
-            totalUsdPaid += uniqueSettled;
-            totalIdrSettlementValue += uniqueSettled * t.payment_rate;
-            totalUsdActuallySettled += uniqueSettled;
-          }
-        }
-      }
-
-      // SO -> Payment Commercial FX Impact (already proportionally allocated per SO item)
-      if (t.sale_currency === 'USD' && t.fx_impact_so_payment !== null) {
-        totalFxImpact += t.fx_impact_so_payment;
-        hasValidImpact = true;
-      }
-
-      // Count each unique Purchase Invoice unpaid exposure ONLY ONCE
-      if (t.sale_currency === 'USD' && t.pi_id && t.pi_unpaid_usd > 0 && !seenPiIds.has(t.pi_id)) {
-        seenPiIds.add(t.pi_id);
-        totalUnpaidUsd += t.pi_unpaid_usd;
-      }
+      return true;
     });
+  }, [pendingItems, dateRange, customerFilter, productFilter, searchTerm]);
 
-    const avgImportRate = importWeight > 0 ? weightedImportRateSum / importWeight : 0;
-    const avgSoRate = soWeight > 0 ? weightedSoRateSum / soWeight : 0;
-    // Weighted effective rate: Total IDR settlement value / Total USD actually settled
-    const avgPvRate = totalUsdActuallySettled > 0 ? totalIdrSettlementValue / totalUsdActuallySettled : 0;
+  // Summary Totals (derived directly from filteredRows so screen & Excel always agree)
+  const summary = useMemo(() => {
+    let netCommercialFxIdr = 0;
+    let totalUsdSettled = 0;
+    let totalUnresolvedUsd = 0;
+    let weightedPaySum = 0;
+    let totalGrossProfitIdr = 0;
+    let totalRevenueIdr = 0;
+    let totalCogsIdr = 0;
+
+    for (const r of filteredRows) {
+      totalRevenueIdr += r.invoiced_revenue_idr;
+      if (r.actual_cogs_idr != null) totalCogsIdr += r.actual_cogs_idr;
+      if (r.product_gross_profit_idr != null) totalGrossProfitIdr += r.product_gross_profit_idr;
+      totalUsdSettled += r.usd_cost_settled;
+      totalUnresolvedUsd += r.unresolved_usd_amount;
+      if (r.supplier_payment_rate_weighted != null && r.usd_cost_settled > 0) {
+        weightedPaySum += r.usd_cost_settled * r.supplier_payment_rate_weighted;
+      }
+      if (r.commercial_fx_gain_loss_idr != null) {
+        netCommercialFxIdr += r.commercial_fx_gain_loss_idr;
+      }
+    }
+
+    const avgWeightedPayRate = totalUsdSettled > 0 ? weightedPaySum / totalUsdSettled : 0;
+    const approxCommercialFxUsd = avgWeightedPayRate > 0 ? Math.round((netCommercialFxIdr / avgWeightedPayRate) * 100) / 100 : null;
 
     return {
-      totalUsdSold,
-      totalUsdPaid,
-      avgImportRate,
-      avgSoRate,
-      avgPvRate,
-      totalFxImpact,
-      hasValidImpact,
-      totalUnpaidUsd,
-      missingSoRateCount,
-      completedCount,
+      netCommercialFxIdr: Math.round(netCommercialFxIdr * 100) / 100,
+      approxCommercialFxUsd,
+      totalUsdSettled: Math.round(totalUsdSettled * 100) / 100,
+      avgWeightedPayRate: Math.round(avgWeightedPayRate * 100) / 100,
+      totalUnresolvedUsd: Math.round(totalUnresolvedUsd * 100) / 100,
+      totalGrossProfitIdr: Math.round(totalGrossProfitIdr * 100) / 100,
+      totalRevenueIdr: Math.round(totalRevenueIdr * 100) / 100,
+      totalCogsIdr: Math.round(totalCogsIdr * 100) / 100,
+      pendingCount: filteredPendingItems.length,
     };
-  }, [filteredTransactions]);
+  }, [filteredRows, filteredPendingItems]);
 
-  // Export to Excel
+  // Single Download Excel button exporting 3 sheets matching on-screen totals
   const handleExportExcel = () => {
-    const exportData = filteredTransactions.map(t => ({
-      'SO Number': t.so_number,
-      'SO Date': t.so_date,
-      'Sale Currency': t.sale_currency,
-      'Customer': t.customer_name,
-      'Product': t.product_name,
-      'Quantity': `${t.so_quantity} ${t.product_unit}`,
-      'Original SO USD': t.sale_currency === 'USD' ? (t.usd_sales_amount !== null ? t.usd_sales_amount : '—') : '—',
-      'SO Rate (Commercial)': t.so_rate || '—',
-      'Commercial IDR Equivalent': t.idr_commercial_equivalent !== null ? t.idr_commercial_equivalent : '—',
-      'Actual IDR Invoiced': t.actual_invoiced_idr !== null ? t.actual_invoiced_idr : '—',
-      'SO Value (IDR)': t.idr_sales_value,
-      'Sales Invoice': t.si_number || '—',
-      'Batch Number': t.batch_number || '—',
-      'Supplier': t.supplier_name,
-      'Supplier Invoice': t.pi_number || '—',
-      'PI Date': t.pi_date || '—',
-      'Import Rate': t.import_rate || '—',
-      'Payment Voucher': t.pv_number || 'Pending',
-      'Payment Date': t.pv_date || '—',
-      'Supplier Payment Rate': t.payment_rate || '—',
-      'USD Settled': t.usd_settled > 0 ? t.usd_settled : '—',
-      'IDR Supplier Payment': t.idr_supplier_payment > 0 ? t.idr_supplier_payment : '—',
-      'SO -> Payment Rate Difference': t.rate_diff_so_payment !== null ? t.rate_diff_so_payment : '—',
-      'SO -> Payment FX Impact (IDR)': t.sale_currency === 'IDR' ? 'N/A' : (t.fx_impact_so_payment !== null ? t.fx_impact_so_payment : 'Pending'),
-      'Settlement Status': t.settlement_status,
-    }));
-
-    const sanitized = sanitizeExportRows(exportData);
-    const ws = XLSX.utils.json_to_sheet(sanitized);
     const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'FX Business Analysis');
-    XLSX.writeFile(wb, `FX_Business_Dashboard_${new Date().toISOString().slice(0, 10)}.xlsx`);
+
+    const summarySheetRows = [
+      { Metric: 'Reporting Date Range', Value: `${dateRange?.startDate || 'All'} to ${dateRange?.endDate || 'All'}` },
+      { Metric: 'Actual Invoice Revenue (IDR excl. PPN)', Value: summary.totalRevenueIdr },
+      { Metric: 'Actual Landed COGS (IDR)', Value: summary.totalCogsIdr },
+      { Metric: 'Gross Profit after COGS (IDR)', Value: summary.totalGrossProfitIdr },
+      { Metric: 'Commercial FX Rate Effect (IDR)', Value: summary.netCommercialFxIdr },
+      { Metric: 'Commercial FX Rate Effect (Approx USD)', Value: summary.approxCommercialFxUsd ?? 'Unresolved' },
+      { Metric: 'Commercial USD Cost Settled', Value: summary.totalUsdSettled },
+      { Metric: 'Weighted Supplier Payment Rate (IDR/USD)', Value: summary.avgWeightedPayRate || '—' },
+      { Metric: 'Unrated / Unresolved USD Settlement Amount', Value: summary.totalUnresolvedUsd },
+      { Metric: 'Pending Purchase / Batch Allocation Count', Value: summary.pendingCount },
+      { Metric: 'Excluded Cancelled Sales Orders', Value: excludedCancelledCount },
+      { Metric: '---', Value: '---' },
+      { Metric: 'Net Accounting FX Gain/Loss (GL 4930 - GL 7300, Separate)', Value: accountingFx.totalNetAccountingFx },
+      { Metric: 'Realised Accounting FX (Net IDR)', Value: accountingFx.netRealized },
+      { Metric: 'Unrealised Accounting FX (Net IDR)', Value: accountingFx.netUnrealized },
+    ];
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(sanitizeExportRows(summarySheetRows)), 'FX Summary');
+
+    const detailSheetRows = filteredRows.map((r) => ({
+      'Sales Invoice Number': r.si_number,
+      'Actual Invoice Currency': r.actual_invoice_currency,
+      'Product Name': r.product_name,
+      'Quantity': r.invoiced_qty,
+      'Actual Selling Price (IDR/unit)': r.selling_price_per_unit,
+      'Actual Invoice Revenue (IDR excl. PPN)': r.invoiced_revenue_idr,
+      'SO USD Quote Equivalent (reference only)': r.so_usd_quote_equivalent ?? '—',
+      'SO Conversion Rate': r.so_rate ?? '—',
+      'Purchase Invoice Number': r.purchase_invoice_number,
+      'Actual Purchase Price (USD/unit)': r.actual_purchase_price_usd ?? 'Unresolved',
+      'Purchase Recognition Rate': r.purchase_recognition_rate ?? 'Unresolved',
+      'Supplier Payment Rate': r.supplier_payment_rate_weighted ?? 'Unresolved',
+      'Actual COGS (IDR)': r.actual_cogs_idr ?? 'Unresolved',
+      'Commercial FX Rate Effect (IDR)': r.commercial_fx_gain_loss_idr ?? 'Unresolved',
+      'Gross Profit after COGS (IDR)': r.product_gross_profit_idr ?? 'Unresolved',
+    }));
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(sanitizeExportRows(detailSheetRows)), 'Product FX Detail');
+
+    const pendingSheetRows = [
+      ...filteredPendingItems.map((p) => ({
+        'Category': p.pending_status,
+        'Sales Order': p.so_number,
+        'Order Date': p.so_date,
+        'Customer': p.customer_name,
+        'Product': p.product_name,
+        'Pending Qty': `${p.pending_qty} ${p.product_unit}`,
+        'Planned Procurement': p.planned_po_note || '—',
+      })),
+      ...unmatchedPiExposures.map((u) => ({
+        'Category': 'Unallocated USD Purchase Exposure',
+        'Sales Order': '—',
+        'Order Date': '—',
+        'Customer': u.supplier_name,
+        'Product': `PI ${u.pi_number}`,
+        'Pending Qty': `USD ${u.unsold_unmatched_usd.toFixed(2)}`,
+        'Planned Procurement': `Unallocated ${u.unallocated_share_pct}% (Unpaid USD ${u.pi_unpaid_usd.toFixed(2)})`,
+      })),
+    ];
+    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(sanitizeExportRows(pendingSheetRows)), 'Pending - Unmatched Items');
+
+    XLSX.writeFile(wb, `Product_FX_Loss_Report_${new Date().toISOString().slice(0, 10)}.xlsx`);
   };
 
   return (
     <div className="space-y-3">
-      {/* 1. Single Compact Header */}
+      {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-2 border-b border-slate-200">
         <div>
           <div className="flex items-center gap-2">
-            <h1 className="text-lg font-bold text-slate-900 tracking-tight">
-              FX Management
-            </h1>
+            <h1 className="text-lg font-bold text-slate-900 tracking-tight">FX Management & Reports</h1>
             <span className="text-[11px] font-semibold px-2 py-0.5 bg-blue-50 text-blue-700 rounded-full border border-blue-200">
-              Commercial FX
+              Product-Level FX Report
             </span>
           </div>
           <p className="text-xs text-slate-500 mt-0.5">
-            Commercial FX — Sell Rate vs Supplier Payment Rate
+            Actual IDR Invoices &amp; Consumed COGS Cost Layers (Commercial FX Rate Effect kept separate from Accounting GL 4930/7300)
             {dateRange?.startDate && dateRange?.endDate && (
               <span className="ml-1.5 text-slate-400 font-mono text-[11px]">
                 ({fmtDate(dateRange.startDate)} – {fmtDate(dateRange.endDate)})
@@ -789,14 +818,13 @@ export function FXBusinessDashboard({
             className="px-3 py-1.5 bg-blue-600 text-white rounded-lg text-xs font-semibold shadow-xs flex items-center gap-1.5"
           >
             <TrendingUp className="w-3.5 h-3.5" />
-            Commercial FX
+            Product FX Report
           </button>
           {onSwitchToAccountingReport && (
             <button
               type="button"
               onClick={onSwitchToAccountingReport}
               className="px-3 py-1.5 bg-white border border-slate-200 text-slate-700 hover:bg-slate-50 rounded-lg text-xs font-semibold transition-colors flex items-center gap-1.5"
-              title="Open official Accounting FX Report"
             >
               <Layers className="w-3.5 h-3.5 text-indigo-600" />
               Accounting FX
@@ -806,10 +834,9 @@ export function FXBusinessDashboard({
             type="button"
             onClick={handleExportExcel}
             className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-semibold transition-colors shadow-xs flex items-center gap-1.5"
-            title="Export all records with full trace metadata to Excel"
           >
             <Download className="w-3.5 h-3.5" />
-            Excel
+            Download Excel
           </button>
           <button
             type="button"
@@ -822,620 +849,410 @@ export function FXBusinessDashboard({
         </div>
       </div>
 
-      {/* 2. Compact 5-KPI Strip (~75px height) */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-2.5">
-        {/* 1. USD Sold */}
-        <div className="bg-white px-3.5 py-2 rounded-xl border border-slate-200 shadow-xs flex flex-col justify-between min-h-[72px]">
-          <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wide">USD Sold</span>
-          <div className="mt-1">
-            <div className="text-base font-bold text-slate-900 leading-tight">{fmtUsd(kpis.totalUsdSold)}</div>
-            <div className="text-[10px] text-slate-400 mt-0.5">
-              Unpaid PI: {fmtUsd(kpis.totalUnpaidUsd)}
-              {unmatchedPiExposures.length > 0 && (
-                <span className="ml-1 text-amber-700 font-medium">
-                  &bull; Unsold: {fmtUsd(unmatchedPiExposures.reduce((s, u) => s + u.unsold_unmatched_usd, 0))}
-                </span>
-              )}
-            </div>
-          </div>
-        </div>
-
-        {/* 2. Avg Sell Rate */}
-        <div className="bg-white px-3.5 py-2 rounded-xl border border-slate-200 shadow-xs flex flex-col justify-between min-h-[72px]">
-          <span className="text-[11px] font-semibold text-blue-600 uppercase tracking-wide">Avg Sell Rate</span>
-          <div className="mt-1">
-            <div className="text-base font-bold text-blue-900 leading-tight">
-              {kpis.avgSoRate > 0 ? `Rp ${fmt(kpis.avgSoRate)}` : '—'}
-            </div>
-            <div className="text-[10px] text-slate-400 mt-0.5">
-              {kpis.missingSoRateCount > 0 ? `${kpis.missingSoRateCount} pending rate` : 'Customer quotation'}
-            </div>
-          </div>
-        </div>
-
-        {/* 3. Avg Payment Rate */}
-        <div className="bg-white px-3.5 py-2 rounded-xl border border-slate-200 shadow-xs flex flex-col justify-between min-h-[72px]">
-          <span className="text-[11px] font-semibold text-emerald-600 uppercase tracking-wide">Avg Payment Rate</span>
-          <div className="mt-1">
-            <div className="text-base font-bold text-emerald-900 leading-tight">
-              {kpis.avgPvRate > 0 ? `Rp ${fmt(kpis.avgPvRate)}` : '—'}
-            </div>
-            <div className="text-[10px] text-slate-400 mt-0.5">Settled: {fmtUsd(kpis.totalUsdPaid)}</div>
-          </div>
-        </div>
-
-        {/* 4. Rate Difference */}
-        <div className="bg-white px-3.5 py-2 rounded-xl border border-slate-200 shadow-xs flex flex-col justify-between min-h-[72px]">
-          <span className="text-[11px] font-semibold text-indigo-600 uppercase tracking-wide">Rate Difference</span>
-          <div className="mt-1">
-            <div className={`text-base font-bold leading-tight ${
-              kpis.avgSoRate > 0 && kpis.avgPvRate > 0
-                ? (kpis.avgSoRate - kpis.avgPvRate >= 0 ? 'text-emerald-700' : 'text-rose-700')
-                : 'text-slate-400'
-            }`}>
-              {kpis.avgSoRate > 0 && kpis.avgPvRate > 0
-                ? `${kpis.avgSoRate - kpis.avgPvRate >= 0 ? '+' : ''}Rp ${fmt(kpis.avgSoRate - kpis.avgPvRate)}`
-                : '—'}
-            </div>
-            <div className="text-[10px] text-slate-400 mt-0.5">Sell Rate - Payment Rate</div>
-          </div>
-        </div>
-
-        {/* 5. FX Impact */}
-        <div className={`px-3.5 py-2 rounded-xl border shadow-xs flex flex-col justify-between min-h-[72px] col-span-2 sm:col-span-1 ${
-          !kpis.hasValidImpact 
-            ? 'bg-white border-slate-200' 
-            : kpis.totalFxImpact >= 0 
-            ? 'bg-emerald-50/70 border-emerald-200' 
-            : 'bg-rose-50/70 border-rose-200'
+      {/* Summary Strip */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+        <div className={`px-3.5 py-2 rounded-xl border shadow-xs flex flex-col justify-between min-h-[76px] ${
+          summary.netCommercialFxIdr >= 0 ? 'bg-emerald-50/60 border-emerald-200' : 'bg-amber-50/60 border-amber-200'
         }`}>
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-700">FX Impact</span>
-            {kpis.hasValidImpact && (
-              <span className={`text-[10px] font-bold px-1.5 py-0.2 rounded ${
-                kpis.totalFxImpact >= 0 ? 'bg-emerald-100 text-emerald-800' : 'bg-rose-100 text-rose-800'
-              }`}>
-                {kpis.totalFxImpact >= 0 ? 'Favorable' : 'Unfavorable'}
-              </span>
-            )}
-          </div>
+          <span className="text-[11px] font-semibold text-slate-600 uppercase tracking-wide">Commercial FX Rate Effect</span>
           <div className="mt-1">
-            <div className={`text-base font-bold leading-tight ${
-              !kpis.hasValidImpact ? 'text-slate-400' : kpis.totalFxImpact >= 0 ? 'text-emerald-700' : 'text-rose-700'
-            }`}>
-              {kpis.hasValidImpact ? `${kpis.totalFxImpact >= 0 ? '+' : ''}Rp ${fmt(kpis.totalFxImpact)}` : 'Pending'}
+            <div className={`text-base font-bold leading-tight ${summary.netCommercialFxIdr >= 0 ? 'text-emerald-700' : 'text-amber-800'}`}>
+              {summary.netCommercialFxIdr < 0 ? `-Rp ${fmt(Math.abs(summary.netCommercialFxIdr))}` : `Rp ${fmt(summary.netCommercialFxIdr)}`}
             </div>
-            <div className="text-[10px] text-slate-500 mt-0.5">Settlement FX impact</div>
+            <div className="text-[10px] text-slate-500 mt-0.5">
+              Approx: {summary.approxCommercialFxUsd != null ? fmtUsd(summary.approxCommercialFxUsd) : '—'}
+            </div>
+          </div>
+        </div>
+
+        <div className="bg-white px-3.5 py-2 rounded-xl border border-slate-200 shadow-xs flex flex-col justify-between min-h-[76px]">
+          <span className="text-[11px] font-semibold text-indigo-700 uppercase tracking-wide">Net Accounting FX (Separate)</span>
+          <div className="mt-1">
+            <div className={`text-base font-bold leading-tight ${accountingFx.totalNetAccountingFx >= 0 ? 'text-emerald-700' : 'text-red-700'}`}>
+              {accountingFx.totalNetAccountingFx < 0 ? `-Rp ${fmt(Math.abs(accountingFx.totalNetAccountingFx))}` : `Rp ${fmt(accountingFx.totalNetAccountingFx)}`}
+            </div>
+            <div className="text-[10px] text-slate-500 mt-0.5">
+              Realised: Rp {fmt(accountingFx.netRealized)} &bull; Unrealised: Rp {fmt(accountingFx.netUnrealized)}
+            </div>
+          </div>
+        </div>
+
+        <div className="bg-white px-3.5 py-2 rounded-xl border border-slate-200 shadow-xs flex flex-col justify-between min-h-[76px]">
+          <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wide">Actual Sales &amp; USD Settled</span>
+          <div className="mt-1">
+            <div className="text-base font-bold text-slate-900 leading-tight">Rp {fmt(summary.totalRevenueIdr)}</div>
+            <div className="text-[10px] text-slate-500 mt-0.5">
+              USD Settled: {fmtUsd(summary.totalUsdSettled)} &bull; Avg Pay: {summary.avgWeightedPayRate > 0 ? `Rp ${fmt(summary.avgWeightedPayRate)}` : '—'}
+            </div>
+          </div>
+        </div>
+
+        <div className="bg-white px-3.5 py-2 rounded-xl border border-slate-200 shadow-xs flex flex-col justify-between min-h-[76px]">
+          <span className="text-[11px] font-semibold text-amber-700 uppercase tracking-wide">Unresolved USD Settlement</span>
+          <div className="mt-1">
+            <div className={`text-base font-bold leading-tight ${summary.totalUnresolvedUsd > 0 ? 'text-amber-700' : 'text-slate-700'}`}>
+              {fmtUsd(summary.totalUnresolvedUsd)}
+            </div>
+            <div className="text-[10px] text-slate-500 mt-0.5">Unrated / missing bank evidence</div>
+          </div>
+        </div>
+
+        <div className="bg-white px-3.5 py-2 rounded-xl border border-slate-200 shadow-xs flex flex-col justify-between min-h-[76px]">
+          <span className="text-[11px] font-semibold text-slate-500 uppercase tracking-wide">Pending Allocations</span>
+          <div className="mt-1">
+            <div className="text-base font-bold text-slate-900 leading-tight">{summary.pendingCount}</div>
+            <div className="text-[10px] text-slate-500 mt-0.5">
+              {excludedCancelledCount > 0 ? `${excludedCancelledCount} cancelled SO(s) excluded` : 'Active uninvoiced / shortage'}
+            </div>
           </div>
         </div>
       </div>
 
-      {/* 3. Compact Filter Bar */}
+      {/* Filter & Section Bar */}
       <div className="bg-white border border-slate-200 rounded-xl p-2 shadow-xs space-y-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-2">
-            {/* Search Box */}
-            <div className="relative w-44 sm:w-56">
-              <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" />
-              <input
-                type="text"
-                placeholder="Search SO, customer, product..."
-                value={searchTerm}
-                onChange={e => setSearchTerm(e.target.value)}
-                className="w-full pl-8 pr-2 py-1 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:bg-white focus:outline-none focus:ring-1 focus:ring-blue-500"
-              />
-            </div>
-
-            {/* Currency Scope Selector */}
             <div className="flex items-center bg-slate-100 p-0.5 rounded-lg text-xs font-semibold">
               <button
                 type="button"
-                onClick={() => setCurrencyFilter('USD')}
-                className={`px-2.5 py-0.5 rounded-md transition-all ${
-                  currencyFilter === 'USD'
-                    ? 'bg-blue-600 text-white shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
+                onClick={() => setActiveSection('detail')}
+                className={`px-3 py-1 rounded-md transition-all ${
+                  activeSection === 'detail' ? 'bg-blue-600 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                USD Sales ({transactions.filter(t => t.sale_currency === 'USD').length})
+                Product FX Detail ({filteredRows.length})
               </button>
               <button
                 type="button"
-                onClick={() => setCurrencyFilter('IDR')}
-                className={`px-2.5 py-0.5 rounded-md transition-all ${
-                  currencyFilter === 'IDR'
-                    ? 'bg-slate-800 text-white shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
+                onClick={() => setActiveSection('pending')}
+                className={`px-3 py-1 rounded-md transition-all flex items-center gap-1 ${
+                  activeSection === 'pending' ? 'bg-amber-600 text-white shadow-xs' : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                IDR Sales ({transactions.filter(t => t.sale_currency === 'IDR').length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setCurrencyFilter('all')}
-                className={`px-2.5 py-0.5 rounded-md transition-all ${
-                  currencyFilter === 'all'
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                All ({transactions.length})
+                <Clock className="w-3 h-3" />
+                Pending / Unmatched ({filteredPendingItems.length})
               </button>
             </div>
 
-            {/* Status Selector */}
-            <select
-              value={statusFilter}
-              onChange={e => setStatusFilter(e.target.value as any)}
-              className="px-2.5 py-1 text-xs bg-slate-50 border border-slate-200 rounded-lg text-slate-700 font-medium focus:bg-white focus:outline-none focus:ring-1 focus:ring-blue-500"
-            >
-              <option value="all">All Statuses</option>
-              <option value="complete">Complete</option>
-              <option value="pending_payment">Pending Payment</option>
-              <option value="missing_so_rate">Missing SO Rate</option>
-              <option value="unmatched">Unmatched</option>
-              <option value="idr_sale">IDR Orders</option>
-            </select>
+            <div className="relative w-48 sm:w-60">
+              <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400" />
+              <input
+                type="text"
+                placeholder="Search invoice, product, PI, PV..."
+                value={searchTerm}
+                onChange={(e) => setSearchTerm(e.target.value)}
+                className="w-full pl-8 pr-2 py-1 text-xs bg-slate-50 border border-slate-200 rounded-lg focus:bg-white focus:outline-none focus:ring-1 focus:ring-blue-500"
+              />
+            </div>
           </div>
 
-          <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => setShowMoreFilters(!showMoreFilters)}
-              className={`px-2.5 py-1 text-xs rounded-lg border transition-colors flex items-center gap-1.5 ${
-                showMoreFilters || customerFilter !== 'all' || supplierFilter !== 'all' || productFilter !== 'all'
-                  ? 'bg-blue-50 text-blue-700 border-blue-200 font-semibold'
-                  : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100 font-medium'
-              }`}
-            >
-              <Filter className="w-3 h-3" />
-              <span>More Filters</span>
-              {(customerFilter !== 'all' || supplierFilter !== 'all' || productFilter !== 'all') && (
-                <span className="w-1.5 h-1.5 rounded-full bg-blue-600" />
-              )}
-            </button>
-            <span className="text-xs text-slate-400 font-medium">
-              {filteredTransactions.length} records
-            </span>
-          </div>
+          <button
+            type="button"
+            onClick={() => setShowMoreFilters(!showMoreFilters)}
+            className={`px-2.5 py-1 text-xs rounded-lg border transition-colors flex items-center gap-1.5 ${
+              showMoreFilters || customerFilter !== 'all' || supplierFilter !== 'all' || productFilter !== 'all'
+                ? 'bg-blue-50 text-blue-700 border-blue-200 font-semibold'
+                : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100 font-medium'
+            }`}
+          >
+            <Filter className="w-3 h-3" />
+            <span>Filters</span>
+          </button>
         </div>
 
-        {/* Collapsible Secondary Filters */}
         {showMoreFilters && (
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 pt-2 border-t border-slate-100 text-xs">
             <select
               value={customerFilter}
-              onChange={e => setCustomerFilter(e.target.value)}
-              className="px-2.5 py-1 bg-slate-50 border border-slate-200 rounded-lg text-slate-700 focus:bg-white focus:outline-none"
+              onChange={(e) => setCustomerFilter(e.target.value)}
+              className="px-2.5 py-1 bg-slate-50 border border-slate-200 rounded-lg text-slate-700"
             >
-              <option value="all">All Customers ({customersList.length})</option>
-              {customersList.map(c => <option key={c} value={c}>{c}</option>)}
+              <option value="all">All Customers</option>
+              {customersList.map((c) => <option key={c} value={c}>{c}</option>)}
             </select>
-
             <select
               value={supplierFilter}
-              onChange={e => setSupplierFilter(e.target.value)}
-              className="px-2.5 py-1 bg-slate-50 border border-slate-200 rounded-lg text-slate-700 focus:bg-white focus:outline-none"
+              onChange={(e) => setSupplierFilter(e.target.value)}
+              className="px-2.5 py-1 bg-slate-50 border border-slate-200 rounded-lg text-slate-700"
             >
-              <option value="all">All Suppliers ({suppliersList.length})</option>
-              {suppliersList.map(s => <option key={s} value={s}>{s}</option>)}
+              <option value="all">All Suppliers</option>
+              {suppliersList.map((s) => <option key={s} value={s}>{s}</option>)}
             </select>
-
             <select
               value={productFilter}
-              onChange={e => setProductFilter(e.target.value)}
-              className="px-2.5 py-1 bg-slate-50 border border-slate-200 rounded-lg text-slate-700 focus:bg-white focus:outline-none"
+              onChange={(e) => setProductFilter(e.target.value)}
+              className="px-2.5 py-1 bg-slate-50 border border-slate-200 rounded-lg text-slate-700"
             >
-              <option value="all">All Products ({productsList.length})</option>
-              {productsList.map(p => <option key={p} value={p}>{p}</option>)}
+              <option value="all">All Products</option>
+              {productsList.map((p) => <option key={p} value={p}>{p}</option>)}
             </select>
           </div>
         )}
       </div>
 
-      {/* 4. Primary Report Table (Optimized for 14-inch laptop) */}
-      <div className="bg-white border border-slate-200 rounded-xl shadow-xs overflow-hidden">
-        {loading ? (
-          <div className="p-12 text-center text-slate-400 text-xs flex flex-col items-center gap-2">
-            <RefreshCw className="w-6 h-6 animate-spin text-blue-500" />
-            Loading and tracing FX transactions...
-          </div>
-        ) : filteredTransactions.length === 0 ? (
-          <div className="p-12 text-center text-slate-400 text-xs">
-            No transactions matched the selected filters.
-          </div>
-        ) : (
+      {/* Product FX Detail Table (Exact 12 Columns) */}
+      {activeSection === 'detail' && (
+        <div className="bg-white border border-slate-200 rounded-xl shadow-xs overflow-hidden">
           <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs border-collapse">
-              <thead>
-                <tr className="bg-slate-50/80 text-slate-600 border-b border-slate-200 uppercase tracking-wider font-semibold text-[11px]">
-                  <th className="py-2.5 px-3 whitespace-nowrap">SO / Date</th>
-                  <th className="py-2.5 px-3">Customer / Product</th>
-                  <th className="py-2.5 px-3 text-right whitespace-nowrap">Sale</th>
-                  <th className="py-2.5 px-3 text-right whitespace-nowrap">Sell Rate</th>
-                  <th className="py-2.5 px-3 text-right whitespace-nowrap">Payment Rate</th>
-                  <th className="py-2.5 px-3 text-right whitespace-nowrap">Rate Diff</th>
-                  <th className="py-2.5 px-3 text-right font-bold text-slate-900 whitespace-nowrap">FX Impact</th>
-                  <th className="py-2.5 px-3 text-center whitespace-nowrap">Status</th>
-                  <th className="py-2.5 px-2 text-center w-16 whitespace-nowrap">Details</th>
+            <table className="w-full text-xs text-left">
+              <thead className="bg-slate-100 text-slate-700 font-semibold border-b border-slate-200 text-[11px]">
+                <tr>
+                  <th className="py-2.5 px-3">Sales Invoice Number</th>
+                  <th className="py-2.5 px-2.5">Product Name</th>
+                  <th className="py-2.5 px-2.5 text-right">Quantity</th>
+                  <th className="py-2.5 px-2.5 text-right">Actual Selling Price (IDR/unit)</th>
+                  <th className="py-2.5 px-2.5 text-right">SO USD Quote Equivalent (ref)</th>
+                  <th className="py-2.5 px-2.5">Purchase Invoice Number</th>
+                  <th className="py-2.5 px-2.5 text-right">Actual Purchase Price (USD/unit)</th>
+                  <th className="py-2.5 px-2.5 text-right">Purchase Recognition Rate</th>
+                  <th className="py-2.5 px-2.5 text-right">Supplier Payment Rate</th>
+                  <th className="py-2.5 px-2.5 text-right">Actual COGS (IDR)</th>
+                  <th className="py-2.5 px-3 text-right">Commercial FX Rate Effect (IDR)</th>
+                  <th className="py-2.5 px-3 text-right">Gross Profit after COGS (IDR)</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
-                {filteredTransactions.map(tx => {
-                  const isPositive = (tx.fx_impact_so_payment || 0) >= 0;
-                  const isIdr = tx.sale_currency === 'IDR';
-
-                  return (
-                    <tr 
-                      key={tx.id}
-                      onClick={() => setSelectedTx(tx)}
-                      className="hover:bg-blue-50/40 cursor-pointer transition-colors group"
+                {loading ? (
+                  <tr>
+                    <td colSpan={12} className="py-10 text-center text-slate-400">Loading product FX cost layers...</td>
+                  </tr>
+                ) : filteredRows.length === 0 ? (
+                  <tr>
+                    <td colSpan={12} className="py-10 text-center text-slate-400">No invoiced product records match the selected filters.</td>
+                  </tr>
+                ) : (
+                  filteredRows.map((row) => (
+                    <tr
+                      key={row.id}
+                      onClick={() => setSelectedRow(row)}
+                      className="hover:bg-blue-50/40 cursor-pointer transition-colors"
                     >
-                      {/* SO / Date */}
-                      <td className="py-2 px-3 whitespace-nowrap">
-                        <span className="font-bold text-slate-900 group-hover:text-blue-600 transition-colors">
-                          {tx.so_number}
-                        </span>
-                        <div className="text-[10px] text-slate-400">{fmtDate(tx.so_date)}</div>
-                      </td>
-
-                      {/* Customer / Product */}
-                      <td className="py-2 px-3 max-w-[220px]">
-                        <div className="font-semibold text-slate-900 truncate" title={tx.customer_name}>
-                          {tx.customer_name}
-                        </div>
-                        <div className="text-slate-500 text-[11px] truncate mt-0.5" title={tx.product_name}>
-                          {tx.product_name} <span className="text-slate-400">({fmt(tx.so_quantity)} {tx.product_unit})</span>
+                      <td className="py-2.5 px-3 font-mono font-semibold text-blue-700 whitespace-nowrap">
+                        {row.si_number}
+                        <div className="text-[10px] text-slate-500 font-sans font-normal">
+                          {row.actual_invoice_currency} &bull; {fmtDate(row.si_date)}
                         </div>
                       </td>
-
-                      {/* Sale */}
-                      <td className="py-2 px-3 text-right whitespace-nowrap">
-                        {isIdr ? (
-                          <span className="font-bold text-slate-800">Rp {fmt(tx.idr_sales_value)}</span>
-                        ) : (
-                          <span className="font-bold text-blue-900">{fmtUsd(tx.usd_sales_amount)}</span>
-                        )}
+                      <td className="py-2.5 px-2.5 font-medium text-slate-900">
+                        {row.product_name}
+                        <div className="text-[10px] text-slate-400">{row.customer_name}</div>
                       </td>
-
-                      {/* Sell Rate */}
-                      <td className="py-2 px-3 text-right whitespace-nowrap">
-                        {isIdr ? (
-                          tx.so_rate ? (
-                            <span className="text-slate-700 font-medium">Rp {fmt(tx.so_rate)}</span>
-                          ) : (
-                            <span className="text-slate-400">—</span>
-                          )
-                        ) : tx.so_rate ? (
-                          <span className="font-semibold text-blue-900">
-                            Rp {fmt(tx.so_rate)}
-                          </span>
-                        ) : (
-                          <span className="px-1.5 py-0.5 bg-amber-50 text-amber-700 font-bold rounded text-[10px] border border-amber-200">
-                            Missing
-                          </span>
-                        )}
+                      <td className="py-2.5 px-2.5 text-right font-mono">{row.invoiced_qty.toLocaleString('id-ID')} {row.product_unit}</td>
+                      <td className="py-2.5 px-2.5 text-right font-mono">
+                        Rp {fmt(row.selling_price_per_unit)}
+                        <div className="text-[10px] text-slate-400">Rev: Rp {fmt(row.invoiced_revenue_idr)}</div>
                       </td>
-
-                      {/* Payment Rate */}
-                      <td className="py-2 px-3 text-right whitespace-nowrap">
-                        {isIdr ? (
-                          <span className="text-slate-400">—</span>
-                        ) : tx.payment_rate ? (
-                          <span className="font-semibold text-emerald-800">
-                            Rp {fmt(tx.payment_rate)}
-                          </span>
-                        ) : (
-                          <span className="text-slate-400 italic text-[11px]">Pending</span>
-                        )}
+                      <td className="py-2.5 px-2.5 text-right font-mono text-slate-600">
+                        {row.so_usd_quote_equivalent != null ? (
+                          <>
+                            {fmtUsd(row.so_usd_quote_equivalent)}
+                            {row.so_rate != null && (
+                              <div className="text-[10px] text-slate-400">@ Rp {fmt(row.so_rate)}</div>
+                            )}
+                          </>
+                        ) : '—'}
                       </td>
-
-                      {/* Rate Diff */}
-                      <td className="py-2 px-3 text-right whitespace-nowrap">
-                        {isIdr ? (
-                          <span className="text-slate-400">—</span>
-                        ) : tx.rate_diff_so_payment !== null ? (
-                          <span className={`font-bold ${
-                            tx.rate_diff_so_payment >= 0 ? 'text-emerald-700' : 'text-rose-700'
-                          }`}>
-                            {tx.rate_diff_so_payment >= 0 ? '+' : ''}Rp {fmt(tx.rate_diff_so_payment)}
-                          </span>
-                        ) : (
-                          <span className="text-slate-400">—</span>
-                        )}
+                      <td className="py-2.5 px-2.5 font-mono text-slate-700">{row.purchase_invoice_number}</td>
+                      <td className="py-2.5 px-2.5 text-right font-mono">
+                        {row.actual_purchase_price_usd != null ? fmtUsd(row.actual_purchase_price_usd) : <span className="text-amber-700">Unresolved</span>}
                       </td>
-
-                      {/* FX Impact */}
-                      <td className="py-2 px-3 text-right whitespace-nowrap">
-                        {isIdr ? (
-                          <span className="text-slate-400 text-xs">N/A</span>
-                        ) : tx.fx_impact_so_payment !== null ? (
-                          <span className={`px-2 py-0.5 rounded font-bold text-xs ${
-                            isPositive 
-                              ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' 
-                              : 'bg-rose-50 text-rose-700 border border-rose-200'
-                          }`}>
-                            {isPositive ? '+' : ''}Rp {fmt(tx.fx_impact_so_payment)}
-                          </span>
-                        ) : (
-                          <span className="text-slate-400 italic text-[11px]">Pending</span>
-                        )}
+                      <td className="py-2.5 px-2.5 text-right font-mono">
+                        {row.purchase_recognition_rate != null ? `Rp ${fmt(row.purchase_recognition_rate)}` : '—'}
                       </td>
-
-                      {/* Status */}
-                      <td className="py-2 px-3 text-center whitespace-nowrap">
-                        {tx.settlement_status === 'IDR Sale' && (
-                          <span className="px-2 py-0.5 bg-slate-100 text-slate-700 border border-slate-200 rounded-full text-[10px] font-semibold">
-                            IDR Order
-                          </span>
-                        )}
-                        {tx.settlement_status === 'Complete' && (
-                          <span className="px-2 py-0.5 bg-emerald-100 text-emerald-800 rounded-full text-[10px] font-bold">
-                            Complete
-                          </span>
-                        )}
-                        {tx.settlement_status === 'Missing SO Rate' && (
-                          <span className="px-2 py-0.5 bg-amber-100 text-amber-800 rounded-full text-[10px] font-bold">
-                            Missing SO Rate
-                          </span>
-                        )}
-                        {tx.settlement_status === 'Pending Payment' && (
-                          <span className="px-2 py-0.5 bg-blue-100 text-blue-800 rounded-full text-[10px] font-medium">
-                            Pending Payment
-                          </span>
-                        )}
-                        {tx.settlement_status === 'Unmatched' && (
-                          <span className="px-2 py-0.5 bg-slate-100 text-slate-700 rounded-full text-[10px] font-medium">
-                            Unmatched
-                          </span>
-                        )}
+                      <td className="py-2.5 px-2.5 text-right font-mono">
+                        {row.supplier_payment_rate_weighted != null ? `Rp ${fmt(row.supplier_payment_rate_weighted)}` : <span className="text-amber-700">Unresolved</span>}
                       </td>
-
-                      {/* Details Action */}
-                      <td className="py-2 px-2 text-center whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
-                        <button
-                          type="button"
-                          onClick={() => setSelectedTx(tx)}
-                          className="px-2 py-0.5 bg-slate-50 hover:bg-blue-50 text-blue-700 hover:text-blue-800 rounded border border-slate-200 hover:border-blue-300 text-[11px] font-semibold transition-colors inline-flex items-center gap-1"
-                        >
-                          <Eye className="w-3 h-3" />
-                          View
-                        </button>
+                      <td className="py-2.5 px-2.5 text-right font-mono text-slate-800">
+                        {row.actual_cogs_idr != null ? `Rp ${fmt(row.actual_cogs_idr)}` : <span className="text-amber-700">Unresolved</span>}
+                      </td>
+                      <td className={`py-2.5 px-3 text-right font-mono font-bold ${
+                        row.commercial_fx_gain_loss_idr == null
+                          ? 'text-amber-700'
+                          : row.commercial_fx_gain_loss_idr >= 0
+                            ? 'text-emerald-700'
+                            : 'text-amber-800'
+                      }`}>
+                        {row.commercial_fx_gain_loss_idr == null
+                          ? 'Unresolved'
+                          : row.commercial_fx_gain_loss_idr < 0
+                            ? `-Rp ${fmt(Math.abs(row.commercial_fx_gain_loss_idr))}`
+                            : `+Rp ${fmt(row.commercial_fx_gain_loss_idr)}`}
+                      </td>
+                      <td className={`py-2.5 px-3 text-right font-mono font-bold ${
+                        row.product_gross_profit_idr == null
+                          ? 'text-amber-700'
+                          : row.product_gross_profit_idr >= 0
+                            ? 'text-slate-900'
+                            : 'text-rose-700'
+                      }`}>
+                        {row.product_gross_profit_idr != null ? `Rp ${fmt(row.product_gross_profit_idr)}` : 'Unresolved'}
                       </td>
                     </tr>
-                  );
-                })}
+                  ))
+                )}
               </tbody>
+              {filteredRows.length > 0 && (
+                <tfoot className="bg-slate-100 font-bold border-t border-slate-300 text-slate-900">
+                  <tr>
+                    <td colSpan={9} className="py-2.5 px-3">TOTALS ({filteredRows.length} Invoice Lines)</td>
+                    <td className="py-2.5 px-2.5 text-right font-mono">Rp {fmt(summary.totalCogsIdr)}</td>
+                    <td className={`py-2.5 px-3 text-right font-mono ${summary.netCommercialFxIdr >= 0 ? 'text-emerald-700' : 'text-amber-800'}`}>
+                      {summary.netCommercialFxIdr < 0
+                        ? `-Rp ${fmt(Math.abs(summary.netCommercialFxIdr))}`
+                        : `+Rp ${fmt(summary.netCommercialFxIdr)}`}
+                    </td>
+                    <td className="py-2.5 px-3 text-right font-mono">Rp {fmt(summary.totalGrossProfitIdr)}</td>
+                  </tr>
+                </tfoot>
+              )}
             </table>
           </div>
-        )}
-      </div>
+        </div>
+      )}
 
-      {/* 5. Compact Expandable Details Modal */}
-      {selectedTx && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white w-full max-w-3xl rounded-xl shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[85vh]">
-            {/* Modal Header */}
-            <div className="px-5 py-3 bg-slate-900 text-white flex items-center justify-between">
-              <div>
-                <div className="flex items-center gap-2">
-                  <span className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase border ${
-                    selectedTx.sale_currency === 'USD'
-                      ? 'bg-blue-500/30 text-blue-300 border-blue-400/40'
-                      : 'bg-slate-700 text-slate-200 border-slate-600'
-                  }`}>
-                    {selectedTx.sale_currency === 'USD' ? 'USD Commercial FX' : 'IDR Order'}
-                  </span>
-                  <span className="text-xs text-slate-300 font-medium">
-                    {selectedTx.customer_name} · {selectedTx.product_name}
-                  </span>
-                </div>
-                <h3 className="text-base font-bold mt-0.5">
-                  Details: {selectedTx.so_number}
-                </h3>
+      {/* Pending / Unmatched Section */}
+      {activeSection === 'pending' && (
+        <div className="space-y-3">
+          <div className="bg-white border border-slate-200 rounded-xl shadow-xs overflow-hidden">
+            <div className="px-4 py-2.5 border-b border-slate-200 bg-amber-50/50 flex items-center justify-between">
+              <div className="flex items-center gap-2 text-xs font-bold text-slate-800">
+                <AlertCircle className="w-4 h-4 text-amber-600" />
+                Pending Sales Orders (Reserved / Awaiting Batch Allocation / Shortage)
               </div>
-              <button
-                onClick={() => setSelectedTx(null)}
-                className="p-1.5 hover:bg-white/10 rounded-lg transition-colors text-slate-300 hover:text-white"
-              >
+              <span className="text-[11px] text-slate-500">Cancelled orders excluded ({excludedCancelledCount})</span>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs text-left">
+                <thead className="bg-slate-100 text-slate-700 font-semibold border-b border-slate-200 text-[11px]">
+                  <tr>
+                    <th className="py-2 px-3">Sales Order</th>
+                    <th className="py-2 px-2.5">Customer</th>
+                    <th className="py-2 px-2.5">Product</th>
+                    <th className="py-2 px-2.5 text-right">Pending Qty</th>
+                    <th className="py-2 px-2.5">Allocation Status</th>
+                    <th className="py-2 px-3">Planned Procurement (Not Actual Cost)</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {filteredPendingItems.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-8 text-center text-slate-400">No pending sales order allocations in this range.</td>
+                    </tr>
+                  ) : (
+                    filteredPendingItems.map((p) => (
+                      <tr key={p.id} className="hover:bg-slate-50">
+                        <td className="py-2 px-3 font-mono font-semibold text-blue-700">
+                          <button type="button" onClick={() => onViewSalesOrder?.(p.so_id)} className="hover:underline">
+                            {p.so_number}
+                          </button>
+                          <div className="text-[10px] text-slate-400 font-sans font-normal">{fmtDate(p.so_date)}</div>
+                        </td>
+                        <td className="py-2 px-2.5">{p.customer_name}</td>
+                        <td className="py-2 px-2.5 font-medium text-slate-900">{p.product_name}</td>
+                        <td className="py-2 px-2.5 text-right font-mono">{p.pending_qty} {p.product_unit}</td>
+                        <td className="py-2 px-2.5">
+                          <span className={`px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                            p.pending_status === 'Shortage'
+                              ? 'bg-rose-100 text-rose-800'
+                              : p.pending_status === 'Awaiting Batch Allocation'
+                                ? 'bg-amber-100 text-amber-800'
+                                : 'bg-blue-100 text-blue-800'
+                          }`}>
+                            {p.pending_status}
+                          </span>
+                        </td>
+                        <td className="py-2 px-3 text-slate-600">{p.planned_po_note || '—'}</td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Drill-down Modal for Cost Layers & Weighted Payments */}
+      {selectedRow && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 backdrop-blur-xs p-4">
+          <div className="bg-white rounded-2xl shadow-xl max-w-3xl w-full p-5 space-y-4 border border-slate-200 max-h-[90vh] overflow-y-auto">
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900">
+                  Cost-Layer &amp; Supplier Payment Drill-Down: {selectedRow.si_number}
+                </h3>
+                <p className="text-xs text-slate-500">
+                  {selectedRow.product_name} ({selectedRow.invoiced_qty} {selectedRow.product_unit}) &bull; {selectedRow.customer_name}
+                </p>
+              </div>
+              <button type="button" onClick={() => setSelectedRow(null)} className="p-1 text-slate-400 hover:text-slate-700">
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            {/* Modal Body */}
-            <div className="p-5 overflow-y-auto space-y-3.5 text-xs">
-              {/* IDR Order Notice */}
-              {selectedTx.sale_currency === 'IDR' ? (
-                <div className="bg-slate-50 border border-slate-200 rounded-xl p-3.5 space-y-1.5">
-                  <div className="flex items-center gap-2 text-slate-900 font-bold text-xs">
-                    <CheckCircle2 className="w-4 h-4 text-blue-600 flex-shrink-0" />
-                    Domestic IDR Customer Sale — Commercial FX Impact is N/A
-                  </div>
-                  <p className="text-[11px] text-slate-600 leading-relaxed">
-                    This order (<strong>{selectedTx.so_number}</strong>) was quoted and invoiced in domestic Indonesian Rupiah (<strong>Rp {fmt(selectedTx.idr_sales_value)}</strong>).
-                    It bears zero USD customer FX exposure. Any supplier import FX is tracked separately in the purchase accounting flow.
-                  </p>
-                </div>
-              ) : null}
-
-              {/* 4-Section Structured Grid matching user spec */}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                {/* 1. SALES */}
-                <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-1.5">
-                  <div className="flex items-center justify-between font-bold text-slate-800 border-b border-slate-200 pb-1">
-                    <span className="uppercase text-[11px] tracking-wide text-blue-700">Sales</span>
-                    {onViewSalesOrder && (
-                      <button onClick={() => onViewSalesOrder(selectedTx.so_id)} className="text-blue-600 hover:underline flex items-center gap-0.5 text-[11px]">
-                        Open SO <ExternalLink className="w-3 h-3" />
-                      </button>
-                    )}
-                  </div>
-                  <div className="grid grid-cols-2 gap-1 pt-0.5">
-                    <div>SO Number: <strong className="text-slate-800">{selectedTx.so_number}</strong></div>
-                    <div>SO Date: <span className="text-slate-700">{fmtDate(selectedTx.so_date)}</span></div>
-                    <div>Customer: <span className="text-slate-700">{selectedTx.customer_name}</span></div>
-                    <div>Product: <span className="text-slate-700">{selectedTx.product_name}</span></div>
-                    <div>Quantity: <span className="text-slate-700">{fmt(selectedTx.so_quantity)} {selectedTx.product_unit}</span></div>
-                    <div>Currency: <strong className="text-slate-900">{selectedTx.sale_currency}</strong></div>
-                    {selectedTx.sale_currency === 'USD' ? (
-                      <>
-                        <div>USD Amount: <strong className="text-blue-900">{fmtUsd(selectedTx.usd_sales_amount)}</strong></div>
-                        <div>Sell Rate: <strong className="text-blue-900">{selectedTx.so_rate ? `Rp ${fmt(selectedTx.so_rate)}` : 'Missing'}</strong></div>
-                        <div>Commercial IDR: <span className="text-slate-700">{selectedTx.idr_commercial_equivalent ? `Rp ${fmt(selectedTx.idr_commercial_equivalent)}` : '—'}</span></div>
-                        <div>Invoiced IDR: <span className="text-slate-700">{selectedTx.actual_invoiced_idr ? `Rp ${fmt(selectedTx.actual_invoiced_idr)}` : '—'}</span></div>
-                      </>
-                    ) : (
-                      <div>IDR Value: <strong className="text-slate-900">Rp {fmt(selectedTx.idr_sales_value)}</strong></div>
-                    )}
-                  </div>
-                </div>
-
-                {/* 2. SUPPLIER SETTLEMENT */}
-                <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-1.5">
-                  <div className="flex items-center justify-between font-bold text-slate-800 border-b border-slate-200 pb-1">
-                    <span className="uppercase text-[11px] tracking-wide text-emerald-700">Supplier Settlement</span>
-                    {selectedTx.pv_id && onViewPayment && (
-                      <button onClick={() => onViewPayment(selectedTx.pv_id!)} className="text-blue-600 hover:underline flex items-center gap-0.5 text-[11px]">
-                        Open PV <ExternalLink className="w-3 h-3" />
-                      </button>
-                    )}
-                  </div>
-                  {selectedTx.sale_currency === 'IDR' ? (
-                    <div className="text-slate-500 italic py-2">
-                      Supplier payment vouchers are tracked separately in the purchase accounting flow.
-                    </div>
-                  ) : (
-                    <div className="grid grid-cols-2 gap-1 pt-0.5">
-                      <div>Supplier: <span className="text-slate-700">{selectedTx.supplier_name}</span></div>
-                      <div>PI Number: <span className="text-slate-700">{selectedTx.pi_number || 'Unlinked'}</span></div>
-                      <div>Payment Voucher: <strong className="text-slate-800">{selectedTx.pv_number || 'Pending'}</strong></div>
-                      <div>Voucher Date: <span className="text-slate-700">{fmtDate(selectedTx.pv_date)}</span></div>
-                      <div>USD Settled: <strong className="text-slate-900">{fmtUsd(selectedTx.usd_settled)}</strong></div>
-                      <div>Payment Rate: <strong className="text-emerald-800">{selectedTx.payment_rate ? `Rp ${fmt(selectedTx.payment_rate)}` : 'Pending'}</strong></div>
-                      <div>Actual IDR Paid: <span className="text-slate-700">{selectedTx.idr_supplier_payment > 0 ? `Rp ${fmt(selectedTx.idr_supplier_payment)}` : '—'}</span></div>
-                      <div>Status: <span className="font-semibold text-slate-800">{selectedTx.settlement_status}</span></div>
-                    </div>
-                  )}
-                </div>
-
-                {/* 3. TRACE */}
-                <div className="p-3 bg-slate-50 border border-slate-200 rounded-xl space-y-1.5">
-                  <div className="flex items-center justify-between font-bold text-slate-800 border-b border-slate-200 pb-1">
-                    <span className="uppercase text-[11px] tracking-wide text-slate-700">Trace</span>
-                    {selectedTx.pi_id && onViewInvoice && (
-                      <button onClick={() => onViewInvoice(selectedTx.pi_id!)} className="text-blue-600 hover:underline flex items-center gap-0.5 text-[11px]">
-                        Open PI <ExternalLink className="w-3 h-3" />
-                      </button>
-                    )}
-                  </div>
-                  <div className="grid grid-cols-2 gap-1 pt-0.5">
-                    <div>Batch: <span className="font-mono text-slate-800">{selectedTx.batch_number || '—'}</span></div>
-                    <div>Sales Invoice: <span className="text-slate-700">{selectedTx.si_number || '—'}</span></div>
-                    <div>Purchase Invoice: <span className="text-slate-700">{selectedTx.pi_number || '—'}</span></div>
-                    <div>Import Rate: <span className="text-slate-700">{selectedTx.import_rate && selectedTx.import_rate > 1 ? `Rp ${fmt(selectedTx.import_rate)}` : '—'}</span></div>
-                  </div>
-                </div>
-
-                {/* 4. CALCULATION */}
-                <div className={`p-3 rounded-xl border space-y-1.5 ${
-                  selectedTx.sale_currency === 'IDR'
-                    ? 'bg-slate-50 border-slate-200'
-                    : selectedTx.fx_impact_so_payment !== null && selectedTx.fx_impact_so_payment >= 0
-                    ? 'bg-emerald-50/60 border-emerald-200'
-                    : selectedTx.fx_impact_so_payment !== null
-                    ? 'bg-rose-50/60 border-rose-200'
-                    : 'bg-slate-50 border-slate-200'
-                }`}>
-                  <div className="font-bold text-slate-800 border-b border-slate-200 pb-1 uppercase text-[11px] tracking-wide">
-                    Calculation
-                  </div>
-                  {selectedTx.sale_currency === 'IDR' ? (
-                    <div className="text-slate-500 italic py-2">
-                      FX Impact is N/A for domestic IDR sales.
-                    </div>
-                  ) : (
-                    <div className="space-y-1 pt-0.5">
-                      <div className="flex justify-between">
-                        <span className="text-slate-500">Sell Rate:</span>
-                        <strong className="text-blue-900">{selectedTx.so_rate ? `Rp ${fmt(selectedTx.so_rate)}` : 'Missing'}</strong>
-                      </div>
-                      <div className="flex justify-between">
-                        <span className="text-slate-500">Payment Rate:</span>
-                        <strong className="text-emerald-900">{selectedTx.payment_rate ? `Rp ${fmt(selectedTx.payment_rate)}` : 'Pending'}</strong>
-                      </div>
-                      <div className="flex justify-between pt-0.5 border-t border-slate-200">
-                        <span className="text-slate-600 font-semibold">Rate Difference:</span>
-                        <strong className={selectedTx.rate_diff_so_payment !== null && selectedTx.rate_diff_so_payment >= 0 ? 'text-emerald-700' : 'text-rose-700'}>
-                          {selectedTx.rate_diff_so_payment !== null ? `${selectedTx.rate_diff_so_payment >= 0 ? '+' : ''}Rp ${fmt(selectedTx.rate_diff_so_payment)} / USD` : '—'}
-                        </strong>
-                      </div>
-                      <div className="flex justify-between items-center pt-1 border-t border-slate-200">
-                        <span className="font-bold text-slate-800">FX Impact:</span>
-                        <span className={`text-sm font-black ${
-                          selectedTx.fx_impact_so_payment !== null
-                            ? selectedTx.fx_impact_so_payment >= 0 ? 'text-emerald-700' : 'text-rose-700'
-                            : 'text-slate-400'
-                        }`}>
-                          {selectedTx.fx_impact_so_payment !== null ? `${selectedTx.fx_impact_so_payment >= 0 ? '+' : ''}Rp ${fmt(selectedTx.fx_impact_so_payment)}` : 'Pending'}
-                        </span>
-                      </div>
-                    </div>
-                  )}
-                </div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs bg-slate-50 p-3 rounded-xl border border-slate-200">
+              <div>
+                <span className="text-[10px] text-slate-500 block">Actual Invoice Currency</span>
+                <strong>{selectedRow.actual_invoice_currency}</strong>
               </div>
-
-              {/* Multi-Payment Table (if multiple payments) */}
-              {selectedTx.is_multiple_payments && selectedTx.all_payments && selectedTx.all_payments.length > 1 && (
-                <div className="bg-white border border-indigo-200 rounded-xl p-3 shadow-xs">
-                  <h4 className="text-[11px] font-bold text-indigo-900 uppercase tracking-wider mb-2">
-                    Payment Voucher Allocations ({selectedTx.all_payments.length} Payments)
-                  </h4>
-                  <table className="w-full text-xs text-left">
-                    <thead>
-                      <tr className="border-b text-slate-500 font-semibold">
-                        <th className="py-1.5">Voucher</th>
-                        <th className="py-1.5">Date</th>
-                        <th className="py-1.5 text-right">Payment Rate</th>
-                        <th className="py-1.5 text-right">USD Amount</th>
-                        <th className="py-1.5 text-right">IDR Paid</th>
-                        <th className="py-1.5 text-right">FX Impact</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {selectedTx.all_payments.map((p, idx) => (
-                        <tr key={idx} className="hover:bg-slate-50">
-                          <td className="py-1.5 font-bold text-slate-800">{p.pv_number}</td>
-                          <td className="py-1.5 text-slate-500">{fmtDate(p.pv_date)}</td>
-                          <td className="py-1.5 text-right font-semibold text-emerald-800">
-                            {p.is_real_fx ? `Rp ${fmt(p.rate)}` : '1.00'}
-                          </td>
-                          <td className="py-1.5 text-right font-medium">{fmtUsd(p.usd_amount)}</td>
-                          <td className="py-1.5 text-right text-slate-600">
-                            {p.is_real_fx ? `Rp ${fmt(p.idr_paid)}` : '—'}
-                          </td>
-                          <td className="py-1.5 text-right font-bold">
-                            {p.impact !== null ? (
-                              <span className={p.impact >= 0 ? 'text-emerald-600' : 'text-rose-600'}>
-                                {p.impact >= 0 ? '+' : ''}Rp {fmt(p.impact)}
-                              </span>
-                            ) : '—'}
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
+              <div>
+                <span className="text-[10px] text-slate-500 block">Actual Invoice Revenue (excl. PPN)</span>
+                <strong>Rp {fmt(selectedRow.invoiced_revenue_idr)}</strong>
+              </div>
+              <div>
+                <span className="text-[10px] text-slate-500 block">SO USD Quote Equivalent (ref)</span>
+                <strong>{selectedRow.so_usd_quote_equivalent != null ? fmtUsd(selectedRow.so_usd_quote_equivalent) : '—'}</strong>
+              </div>
+              <div>
+                <span className="text-[10px] text-slate-500 block">SO Conversion Rate</span>
+                <strong>{selectedRow.so_rate != null ? `Rp ${fmt(selectedRow.so_rate)}` : '—'}</strong>
+              </div>
             </div>
 
-            {/* Modal Footer */}
-            <div className="px-5 py-2.5 bg-slate-50 border-t border-slate-200 flex items-center justify-end">
-              <button
-                onClick={() => setSelectedTx(null)}
-                className="px-4 py-1.5 bg-slate-800 hover:bg-slate-700 text-white rounded-lg text-xs font-semibold transition-colors"
-              >
-                Close
-              </button>
+            <div className="space-y-3">
+              {selectedRow.layers.length === 0 ? (
+                <div className="p-4 bg-amber-50 border border-amber-200 rounded-xl text-xs text-amber-900">
+                  No cost layer or batch allocation found for this invoice item. Purchase cost is marked unresolved.
+                </div>
+              ) : (
+                selectedRow.layers.map((layer, idx) => (
+                  <div key={idx} className="border border-slate-200 rounded-xl p-3 space-y-2 bg-slate-50/50">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div>
+                        <span className="font-mono font-bold text-slate-900">
+                          {layer.pi_id ? (
+                            <button type="button" onClick={() => onViewInvoice?.(layer.pi_id!)} className="text-blue-700 hover:underline">
+                              {layer.pi_number}
+                            </button>
+                          ) : layer.pi_number}
+                        </span>
+                        <span className="ml-2 text-slate-500">({layer.supplier_name})</span>
+                      </div>
+                      <div className="font-mono text-slate-700">
+                        Qty: <strong>{layer.consumed_qty}</strong> &bull; Unit USD: <strong>{fmtUsd(layer.transaction_unit_cost_usd)}</strong> &bull; Rec Rate: <strong>{layer.recognition_rate ? `Rp ${fmt(layer.recognition_rate)}` : '—'}</strong>
+                      </div>
+                    </div>
+
+                    {layer.payment_vouchers.length > 0 && (
+                      <div className="bg-white border border-slate-200 rounded-lg p-2">
+                        <div className="text-[10px] font-semibold text-slate-500 uppercase mb-1">Linked Supplier Payments</div>
+                        <div className="space-y-1 text-xs">
+                          {layer.payment_vouchers.map((pv, pIdx) => (
+                            <div key={pIdx} className="flex items-center justify-between font-mono">
+                              <button type="button" onClick={() => onViewPayment?.(pv.pv_id)} className="text-blue-700 hover:underline">
+                                {pv.pv_number} ({pv.bank_currency})
+                              </button>
+                              <span>
+                                {fmtUsd(pv.usd_allocated)} @ {pv.effective_rate ? `Rp ${fmt(pv.effective_rate)}` : 'Unresolved'}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ))
+              )}
             </div>
           </div>
         </div>
@@ -1443,4 +1260,3 @@ export function FXBusinessDashboard({
     </div>
   );
 }
-

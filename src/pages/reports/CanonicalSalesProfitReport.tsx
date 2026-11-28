@@ -20,6 +20,7 @@ import {
 import { supabase } from '../../lib/supabase';
 import { formatCurrency, formatNumber } from '../../utils/currency';
 import { ExportSalesProfitModal } from '../../components/ExportSalesProfitModal';
+import { useErpSyncListener } from '../../utils/erpSyncBus';
 import {
   resolveAuthoritativeInvoiceItemCOGS,
   adaptProfitabilitySummaryResponse,
@@ -349,6 +350,15 @@ export function CanonicalSalesProfitReport() {
   useEffect(() => {
     void loadSummary();
   }, [loadSummary]);
+
+  useErpSyncListener(
+    ['sales_orders', 'sales_invoices', 'credit_notes', 'delivery_challans', 'inventory', 'purchases', 'expenses', 'material_returns'],
+    () => {
+      setBatchesCache({});
+      setOrdersCache({});
+      void loadSummary();
+    }
+  );
 
   // Reset caches on date range change
   useEffect(() => {

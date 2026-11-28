@@ -4,6 +4,7 @@ import { BookOpen, ChevronDown, Download, FileSpreadsheet, RefreshCw, Search } f
 import { FinanceModal as Modal } from './FinanceModal';
 import { MoneyInput } from '../MoneyInput';
 import { useFinance } from '../../contexts/FinanceContext';
+import { useErpSyncListener } from '../../utils/erpSyncBus';
 import { getSignedUrlCached } from '../../utils/signedUrlCache';
 import { formatCurrency } from '../../utils/currency';
 import { fetchInBatches } from '../../utils/batchQuery';
@@ -76,6 +77,13 @@ export default function BankLedger({ selectedBank: propSelectedBank }: BankLedge
       loadLedgerEntries();
     }
   }, [selectedBank, globalDateRange.startDate, globalDateRange.endDate]);
+
+  useErpSyncListener(
+    ['bank_transactions', 'vouchers', 'expenses', 'petty_cash', 'sales_invoices'],
+    () => {
+      if (selectedBank) loadLedgerEntries();
+    }
+  );
 
   useEffect(() => {
     if (showDetailModal && selectedEntry && selectedEntry.type === 'expense') {

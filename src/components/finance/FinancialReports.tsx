@@ -2,6 +2,7 @@ import { Fragment, useEffect, useMemo, useState } from 'react';
 import { supabase } from '../../lib/supabase';
 import { Download, ChevronDown, ChevronRight, Printer } from 'lucide-react';
 import { useFinance } from '../../contexts/FinanceContext';
+import { useErpSyncListener } from '../../utils/erpSyncBus';
 import {
   buildBalanceSheetModel,
   buildPnLModel,
@@ -71,6 +72,13 @@ export function FinancialReports({ initialReport = 'trial_balance', onDrillDown 
 
   useEffect(() => { setReportType(initialReport); }, [initialReport]);
   useEffect(() => { loadReport(); }, [reportType, dateRange, usdRate]);
+
+  useErpSyncListener(
+    ['sales_invoices', 'credit_notes', 'purchases', 'vouchers', 'expenses', 'petty_cash', 'bank_transactions', 'inventory', 'material_returns'],
+    () => {
+      loadReport();
+    }
+  );
 
   // Dynamic @page orientation per report type for Safari & Chromium print
   useEffect(() => {
@@ -404,13 +412,13 @@ export function FinancialReports({ initialReport = 'trial_balance', onDrillDown 
             subtitle={`For the period ${fmtDate(dateRange.startDate)} to ${fmtDate(dateRange.endDate)}`}
           />
 
-          {/* Compact 4-card summary band on screen only */}
-          <div className="p-3 bg-slate-50 border-b border-gray-200 print:hidden">
+          {/* Compact 4-card summary band on screen only (sourced strictly from pnlModel = Trial Balance GL) */}
+          <div className="p-3 bg-slate-50 border-b border-gray-200 print:hidden space-y-2">
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
               <div className="p-2.5 bg-white rounded border border-gray-200 min-w-[180px]">
                 <p className="text-[10px] text-slate-500 uppercase font-semibold">Net Commercial Sales</p>
                 <p className="text-sm font-bold text-slate-900 mt-0.5 tabular-nums whitespace-nowrap">
-                  {fmtAccounting(detailedPnL?.net_commercial_sales ?? pnlModel.netRevenue, { currency: true })}
+                  {fmtAccounting(pnlModel.netRevenue, { currency: true })}
                 </p>
               </div>
               <div className="p-2.5 bg-white rounded border border-gray-200 min-w-[180px]">
@@ -422,16 +430,21 @@ export function FinancialReports({ initialReport = 'trial_balance', onDrillDown 
               <div className="p-2.5 bg-white rounded border border-gray-200 min-w-[180px]">
                 <p className="text-[10px] text-slate-500 uppercase font-semibold">Operating Expenses</p>
                 <p className="text-sm font-bold text-slate-900 mt-0.5 tabular-nums whitespace-nowrap">
-                  {fmtAccounting(detailedPnL?.operating_expenses ?? pnlModel.totalOpex, { currency: true })}
+                  {fmtAccounting(pnlModel.totalOpex, { currency: true })}
                 </p>
               </div>
-              <div className={`p-2.5 rounded border min-w-[180px] ${(detailedPnL?.net_income ?? pnlModel.netProfit) >= 0 ? 'bg-emerald-50 border-emerald-200' : 'bg-rose-50 border-rose-200'}`}>
+              <div className={`p-2.5 rounded border min-w-[180px] ${pnlModel.netProfit >= 0 ? 'bg-emerald-50 border-emerald-200' : 'bg-rose-50 border-rose-200'}`}>
                 <p className="text-[10px] text-slate-600 uppercase font-semibold">Net Profit / (Loss)</p>
-                <p className={`text-sm font-bold mt-0.5 tabular-nums whitespace-nowrap ${(detailedPnL?.net_income ?? pnlModel.netProfit) >= 0 ? 'text-emerald-800' : 'text-rose-800'}`}>
-                  {fmtAccounting(detailedPnL?.net_income ?? pnlModel.netProfit, { currency: true })}
+                <p className={`text-sm font-bold mt-0.5 tabular-nums whitespace-nowrap ${pnlModel.netProfit >= 0 ? 'text-emerald-800' : 'text-rose-800'}`}>
+                  {fmtAccounting(pnlModel.netProfit, { currency: true })}
                 </p>
               </div>
             </div>
+            {detailedPnL && Math.abs(detailedPnL.net_income - pnlModel.netProfit) > 1 && (
+              <div className="px-3 py-1.5 bg-amber-50 border border-amber-300 rounded text-[11px] text-amber-900">
+                GL Reconciliation Notice: P&amp;L RPC Net Income ({fmtAccounting(detailedPnL.net_income, { currency: true })}) differs from Trial Balance Net Profit ({fmtAccounting(pnlModel.netProfit, { currency: true })}) by {fmtAccounting(detailedPnL.net_income - pnlModel.netProfit, { currency: true })}.
+              </div>
+            )}
           </div>
 
           <div className="overflow-x-auto print:overflow-visible">

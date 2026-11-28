@@ -22,6 +22,7 @@ import { applySettlementAdjustment } from '../../services/financeCommands';
 import { useAuth } from '../../contexts/AuthContext';
 import { useLanguage } from '../../contexts/LanguageContext';
 import { uploadOptimizedFile } from '../../services/storage/uploadOptimizationService';
+import { emitErpSync } from '../../utils/erpSyncBus';
 
 interface Supplier {
   id: string;
@@ -894,6 +895,7 @@ export function PurchaseInvoiceManager({ canManage, onPayInvoice, initialViewInv
       if (error) throw error;
 
       showToast({ type: 'success', title: 'Deleted', message: 'Purchase invoice deleted successfully.' });
+      emitErpSync('purchases', 'deleted', { entityId: invoice.id, entityNumber: invoice.invoice_number });
       loadInvoices();
     } catch (error: any) {
       showToast({ type: 'error', title: 'Error', message: `Error: ${error.message}` });
@@ -1038,6 +1040,10 @@ export function PurchaseInvoiceManager({ canManage, onPayInvoice, initialViewInv
       setPurchaseOrderId(null);
       setEditingInvoice(null);
       setModalOpen(false);
+      emitErpSync('purchases', editingInvoice ? 'updated' : 'created', {
+        entityId: editingInvoice?.id,
+        entityNumber: invoiceData.invoice_number,
+      });
       loadInvoices();
     } catch (error: any) {
       console.error('Error saving purchase invoice:', error);
