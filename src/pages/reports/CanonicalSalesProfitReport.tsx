@@ -361,7 +361,7 @@ export function CanonicalSalesProfitReport() {
   }, [loadSummary]);
 
   useErpSyncListener(
-    ['sales_orders', 'sales_invoices', 'credit_notes', 'delivery_challans', 'inventory', 'purchases', 'expenses', 'material_returns'],
+    ['sales_orders', 'sales_invoices', 'credit_notes', 'delivery_challans', 'inventory', 'purchases', 'expenses', 'petty_cash', 'material_returns'],
     () => {
       setBatchesCache({});
       setOrdersCache({});
@@ -1006,7 +1006,7 @@ export function CanonicalSalesProfitReport() {
                                         <th className="px-2.5 py-2 text-right whitespace-nowrap">Qty & Unit</th>
                                         <th className="px-2.5 py-2 text-right whitespace-nowrap">Selling Price</th>
                                         <th className="px-2.5 py-2 text-right whitespace-nowrap">Gross Sales</th>
-                                        <th className="px-2.5 py-2 text-right whitespace-nowrap">Historical COGS</th>
+                                        <th className="px-2.5 py-2 text-right whitespace-nowrap">COGS</th>
                                         <th className="px-2.5 py-2 text-right whitespace-nowrap">Sales Expense</th>
                                         <th className="px-2.5 py-2 text-right whitespace-nowrap font-bold">Profit After Exp</th>
                                       </tr>

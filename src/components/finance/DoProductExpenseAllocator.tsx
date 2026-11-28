@@ -33,6 +33,7 @@ interface DoProductExpenseAllocatorProps {
   currency?: string;
   deliveryChallanId: string;
   allocations: DoProductAllocationLine[];
+  allowPartialAllocation?: boolean;
   onChange: (next: {
     deliveryChallanId: string;
     allocations: DoProductAllocationLine[];
@@ -90,6 +91,7 @@ export function DoProductExpenseAllocator({
   currency = 'IDR',
   deliveryChallanId,
   allocations,
+  allowPartialAllocation = false,
   onChange,
 }: DoProductExpenseAllocatorProps) {
   const [deliveryOrders, setDeliveryOrders] = useState<SelectableDeliveryOrder[]>([]);
@@ -561,6 +563,10 @@ export function DoProductExpenseAllocator({
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 border border-emerald-300 font-semibold text-[11px]">
                 <CheckCircle2 className="w-3.5 h-3.5" />
                 100% Balanced
+              </span>
+            ) : allowPartialAllocation && validation.isIncomplete && !validation.exceedsExpense && !validation.requiresManualConversion ? (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-100 text-blue-800 border border-blue-300 font-semibold text-[11px]">
+                Unallocated Remainder: Rp {fmtIdr(validation.remainingAmount)}
               </span>
             ) : (
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-300 font-semibold text-[11px]">

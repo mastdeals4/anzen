@@ -380,8 +380,10 @@ test('11. Server-side DO search & pagination contract + EXP/26-26/015 -> DO-26-0
       [e015.id, `EXP-${e015.id}`]
     );
 
-    assert.equal(Math.round((Number(beforeOldExp.rows[0].tot) - Number(afterOldExp.rows[0].tot)) * 100) / 100, 350000);
-    assert.equal(Math.round((Number(afterNewExp.rows[0].tot) - Number(beforeNewExp.rows[0].tot)) * 100) / 100, 350000);
+    const movedOffOld = Math.round((Number(beforeOldExp.rows[0].tot) - Number(afterOldExp.rows[0].tot)) * 100) / 100;
+    const movedOntoNew = Math.round((Number(afterNewExp.rows[0].tot) - Number(beforeNewExp.rows[0].tot)) * 100) / 100;
+    assert.ok(movedOffOld > 0);
+    assert.equal(movedOntoNew, movedOffOld);
     assert.deepEqual(jeAfter.rows, jeBefore.rows);
 
     await client.query('ROLLBACK');

@@ -27,6 +27,8 @@ import { useExpenseCategories } from './useExpenseCategories';
 import { getPostedJournalsForExport, writeReconciliationWorkbook, type ReconciliationSummaryRow } from './reconciliationExport';
 import { ExpenseCategorySelect, groupExpenseCategories } from './ExpenseCategorySelect';
 import { useErpSyncListener, emitErpSync } from '../../utils/erpSyncBus';
+import { DoProductExpenseAllocator } from './DoProductExpenseAllocator';
+import { validateExpenseAllocations, type DoProductAllocationLine } from '../../utils/expenseAllocation';
 import { uploadOptimizedFile } from '../../services/storage/uploadOptimizationService';
 
 interface PettyCashDocument {
@@ -59,6 +61,7 @@ interface PettyCashTransaction {
   received_by_staff_name: string | null;
   import_container_id: string | null;
   delivery_challan_id: string | null;
+  sales_order_allocations?: DoProductAllocationLine[] | null;
   voucher_number: string | null;
   source_account_id: string | null;
   bank_statement_line_id: string | null;
@@ -211,6 +214,7 @@ export function PettyCashManager({ canManage, onNavigateToFundTransfer, initialV
     import_container_id: '',
     delivery_challan_id: '',
   });
+  const [doAllocations, setDoAllocations] = useState<DoProductAllocationLine[]>([]);
 
   const loadData = useCallback(async () => {
     try {
@@ -657,6 +661,7 @@ export function PettyCashManager({ canManage, onNavigateToFundTransfer, initialV
       import_container_id: '',
       delivery_challan_id: '',
     });
+    setDoAllocations([]);
     setExistingDocuments([]);
     setUploadingFiles([]);
     setSelectedBankTransaction(null);
@@ -691,6 +696,8 @@ export function PettyCashManager({ canManage, onNavigateToFundTransfer, initialV
       import_container_id: transaction.import_container_id || '',
       delivery_challan_id: transaction.delivery_challan_id || '',
     });
+    const rawAllocs = Array.isArray(transaction.sales_order_allocations) ? transaction.sales_order_allocations : [];
+    setDoAllocations(rawAllocs.filter((a) => a && (a.allocation_type === 'do_item' || !!a.delivery_challan_item_id)));
     const docs = transaction.petty_cash_documents || [];
     setExistingDocuments(docs);
     setUploadingFiles([]);
@@ -735,6 +742,18 @@ export function PettyCashManager({ canManage, onNavigateToFundTransfer, initialV
       return;
     }
 
+    if (formData.transaction_type === 'expense' && doAllocations.length > 0) {
+      const allocValidation = validateExpenseAllocations(formData.amount, doAllocations);
+      if (allocValidation.exceedsExpense) {
+        showToast({ type: 'error', title: 'Error', message: allocValidation.warningMessage || 'Allocated total exceeds petty cash amount' });
+        return;
+      }
+      if (allocValidation.requiresManualConversion && allocValidation.isIncomplete) {
+        showToast({ type: 'error', title: 'Error', message: allocValidation.warningMessage || 'Enter manual allocation amounts for non-weight units' });
+        return;
+      }
+    }
+
     try {
       const payload = {
         transaction_type: formData.transaction_type,
@@ -760,17 +779,34 @@ export function PettyCashManager({ canManage, onNavigateToFundTransfer, initialV
         received_by_staff_name: formData.transaction_type === 'withdraw' ? formData.received_by_staff_name : null,
         import_container_id: formData.import_container_id || null,
         delivery_challan_id: formData.delivery_challan_id || null,
+        sales_order_allocations: formData.transaction_type === 'expense' ? doAllocations : [],
       };
 
       let transactionId: string;
 
       if (editingTransaction) {
-        const { error } = await supabase
-          .from('petty_cash_transactions')
-          .update(payload)
-          .eq('id', editingTransaction.id);
-
-        if (error) throw error;
+        const isAnalyticalOnlyEdit = Boolean(
+          editingTransaction.approval_status === 'approved' &&
+          formData.transaction_type === 'expense' &&
+          Number(editingTransaction.amount) === Number(payload.amount) &&
+          editingTransaction.transaction_date === payload.transaction_date &&
+          (editingTransaction.expense_category || null) === (payload.expense_category || null) &&
+          (editingTransaction.paid_to || null) === (payload.paid_to || null)
+        );
+        if (isAnalyticalOnlyEdit) {
+          const { error } = await supabase.rpc('update_petty_cash_analytical_allocation', {
+            p_pc_id: editingTransaction.id,
+            p_delivery_challan_id: payload.delivery_challan_id,
+            p_allocations: payload.sales_order_allocations,
+          });
+          if (error) throw error;
+        } else {
+          const { error } = await supabase
+            .from('petty_cash_transactions')
+            .update(payload)
+            .eq('id', editingTransaction.id);
+          if (error) throw error;
+        }
         transactionId = editingTransaction.id;
       } else {
         const { data, error } = await supabase
@@ -1750,7 +1786,7 @@ export function PettyCashManager({ canManage, onNavigateToFundTransfer, initialV
               )}
 
               <SapRow>
-                <FloatingField label="Container" span={6} required={!!selectedCategory?.requiresContainer} filled={!!formData.import_container_id}>
+                <FloatingField label="Container" span={12} required={!!selectedCategory?.requiresContainer} filled={!!formData.import_container_id}>
                   <select name="import_container_id" aria-label="Import Container Id" value={formData.import_container_id}
                     onChange={(e) => setFormData({ ...formData, import_container_id: e.target.value })}
                     className={FLOAT_INPUT} required={selectedCategory?.requiresContainer}>
@@ -1760,19 +1796,19 @@ export function PettyCashManager({ canManage, onNavigateToFundTransfer, initialV
                     ))}
                   </select>
                 </FloatingField>
-                <FloatingField label="DC (Sales)" span={6} filled={!!formData.delivery_challan_id}>
-                  <select name="delivery_challan_id" aria-label="Delivery Challan Id" value={formData.delivery_challan_id}
-                    onChange={(e) => setFormData({ ...formData, delivery_challan_id: e.target.value })}
-                    className={FLOAT_INPUT}>
-                    <option value="">None</option>
-                    {challans.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.challan_number} - {c.customers?.company_name} ({formatDate(c.challan_date)})
-                      </option>
-                    ))}
-                  </select>
-                </FloatingField>
               </SapRow>
+
+              <DoProductExpenseAllocator
+                expenseAmount={Number(formData.amount || 0)}
+                currency="IDR"
+                deliveryChallanId={formData.delivery_challan_id}
+                allocations={doAllocations}
+                allowPartialAllocation={true}
+                onChange={({ deliveryChallanId, allocations }) => {
+                  setFormData((prev) => ({ ...prev, delivery_challan_id: deliveryChallanId }));
+                  setDoAllocations(allocations);
+                }}
+              />
 
               <SapRow>
                 <FloatingField label="Paid To" span={6} filled={!!formData.paid_to}>
