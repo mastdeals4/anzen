@@ -13,6 +13,8 @@ import { SapRow, SapField, SAP_INPUT } from './SapLayout';
 import { FloatingField } from './FloatingField';
 import { useExpenseCategories } from './useExpenseCategories';
 import { BankTransactionLinkField } from './BankTransactionLinkField';
+import { DoProductExpenseAllocator } from './DoProductExpenseAllocator';
+import { validateExpenseAllocations, type DoProductAllocationLine } from '../../utils/expenseAllocation';
 import { validateExpenseMandatoryTaxLinkage } from '../../utils/expenseValidation';
 import {
   approveFinanceExpense,
@@ -574,6 +576,7 @@ export function ExpenseManager({
   const [challans, setChallans] = useState<DeliveryChallan[]>([]);
   const [salesOrders, setSalesOrders] = useState<Array<{ id: string; so_number: string; total_amount: number; currency: string; customers?: { company_name: string } | null }>>([]);
   const [soAllocations, setSoAllocations] = useState<SalesOrderAllocation[]>([]);
+  const [doAllocations, setDoAllocations] = useState<DoProductAllocationLine[]>([]);
   const [bankAccounts, setBankAccounts] = useState<BankAccount[]>([]);
   const [reconciledExpenseIds, setReconciledExpenseIds] = useState<Set<string>>(new Set());
   const [selectedBankTransactionId, setSelectedBankTransactionId] = useState<string>('');
@@ -1413,8 +1416,9 @@ export function ExpenseManager({
         supabase
           .from('delivery_challans')
           .select('id, challan_number, challan_date, customers(company_name)')
+          .order('challan_date', { ascending: false })
           .order('challan_number', { ascending: false })
-          .limit(50),
+          .limit(500),
         supabase
           .from('bank_accounts')
           .select('id, bank_name, account_number, alias, currency')
@@ -2003,7 +2007,9 @@ export function ExpenseManager({
         exchange_rate: exchangeRate,
         bank_account_currency: selectedExpenseBank?.currency || transactionCurrency,
         payment_currency: transactionCurrency,
-        sales_order_allocations: requiresDC && soAllocations.length > 0 ? soAllocations : [],
+        sales_order_allocations: requiresDC
+          ? (doAllocations.length > 0 ? doAllocations : (soAllocations.length > 0 ? soAllocations : []))
+          : [],
         bpjs_employee_deduction: formData.expense_category === 'salary'
           ? Number(formData.bpjs_employee_deduction || salaryCalculation?.bpjs_amount || 0)
           : 0,
@@ -2015,6 +2021,16 @@ export function ExpenseManager({
       console.log('=== EXPENSE DATA TO SAVE ===');
       console.log('document_urls:', expenseData.document_urls);
       console.log('Full expense data:', expenseData);
+
+      if (requiresDC && doAllocations.length > 0) {
+        const allocValidation = validateExpenseAllocations(formData.amount, doAllocations);
+        if (!allocValidation.isBalanced) {
+          alert(allocValidation.warningMessage || 'Allocated total must equal expense amount.');
+          isSubmittingRef.current = false;
+          setIsSubmitting(false);
+          return;
+        }
+      }
 
       if (formData.expense_category === 'salary' && persistedSalaryAdvanceApplied > 0) {
         const minRequired = persistedSalaryAdvanceApplied + (Number(formData.pph_amount) || 0);
@@ -2032,7 +2048,29 @@ export function ExpenseManager({
         console.log('Expense ID:', editingExpense.id);
 
         const editingApprovedExpense = editingExpense.approval_status === 'approved';
-        if (editingApprovedExpense) {
+        const isAnalyticalAllocationOnlyEdit = Boolean(
+          editingApprovedExpense &&
+          requiresDC &&
+          Number(editingExpense.amount) === Number(expenseData.amount) &&
+          editingExpense.expense_category === expenseData.expense_category &&
+          editingExpense.expense_date === expenseData.expense_date &&
+          (editingExpense.bank_account_id || null) === (expenseData.bank_account_id || null) &&
+          (editingExpense.supplier_id || null) === (expenseData.supplier_id || null) &&
+          (editingExpense.payee_id || null) === (expenseData.payee_id || null) &&
+          (editingExpense.payment_method || null) === (expenseData.payment_method || null) &&
+          Number(editingExpense.ppn_amount || 0) === Number(expenseData.ppn_amount || 0) &&
+          Number(editingExpense.pph_amount || 0) === Number(expenseData.pph_amount || 0) &&
+          !selectedBankTransactionId
+        );
+
+        if (isAnalyticalAllocationOnlyEdit) {
+          const { error: allocRpcErr } = await supabase.rpc('update_finance_expense_analytical_allocation', {
+            p_expense_id: editingExpense.id,
+            p_delivery_challan_id: expenseData.delivery_challan_id,
+            p_allocations: expenseData.sales_order_allocations,
+          });
+          if (allocRpcErr) throw allocRpcErr;
+        } else if (editingApprovedExpense) {
           const docPayable = calculateCanonicalCashPayable({ ...editingExpense, ...expenseData });
           const allocAmt = selectedBankAllocationAmount && selectedBankAllocationAmount > 0.01
             ? (docPayable > 0.01 ? Math.min(selectedBankAllocationAmount, docPayable) : selectedBankAllocationAmount)
@@ -2391,14 +2429,16 @@ export function ExpenseManager({
     // Set broker items
     setBrokerItems(expense.broker_items ?? []);
 
-    // Set sales order allocations
+    // Set DO/product allocations and legacy sales order allocations
+    const rawAllocs = Array.isArray(expense.sales_order_allocations) ? expense.sales_order_allocations : [];
+    const doItems = rawAllocs.filter((a: any) => a?.allocation_type === 'do_item' || !!a?.delivery_challan_item_id);
+    const legacySoItems = rawAllocs.filter((a: any) => a?.allocation_type !== 'do_item' && !a?.delivery_challan_item_id);
+    setDoAllocations(doItems as DoProductAllocationLine[]);
     setSoAllocations(
-      Array.isArray(expense.sales_order_allocations)
-        ? (expense.sales_order_allocations as SalesOrderAllocation[]).map(a => ({
-            ...a,
-            allocated_amount: Number(a.allocated_amount) || 0,
-          }))
-        : []
+      legacySoItems.map((a: SalesOrderAllocation) => ({
+        ...a,
+        allocated_amount: Number(a.allocated_amount) || 0,
+      }))
     );
 
     // Dynamic-form load-back — if the expense was saved as Staff or Utility,
@@ -2775,6 +2815,7 @@ export function ExpenseManager({
     setSelectedDocType('');
     setBrokerItems([]);
     setSoAllocations([]);
+    setDoAllocations([]);
     setSelectedStaffId('');
     setSalaryAdvances([]);
     setSalaryCalculation(null);
@@ -4904,16 +4945,6 @@ export function ExpenseManager({
                         />
                       </FloatingField>
                     )}
-                    {requiresDC && (
-                      <FloatingField label="DC" span={3} filled={!!formData.delivery_challan_id}>
-                        <SearchableSelect
-                          value={formData.delivery_challan_id}
-                          onChange={(val) => setFormData({ ...formData, delivery_challan_id: val })}
-                          options={challanOptions}
-                          placeholder="None"
-                        />
-                      </FloatingField>
-                    )}
                     {formData.expense_category === 'fixed_asset' && (
                       <FloatingField label="Asset Acct" required span={3} filled={!!formData.fixed_asset_account_id}>
                         <SearchableSelect
@@ -4926,130 +4957,18 @@ export function ExpenseManager({
                     )}
                   </SapRow>
 
-                  {/* ── Multi-SO Expense Allocation (Sales Order Profitability Distribution) ── */}
+                  {/* ── Multi-DO / Multi-Product Sales Expense Allocation ── */}
                   {requiresDC && (
-                    <div className="my-2 p-3 bg-blue-50/60 border border-blue-200 rounded-lg">
-                      <div className="flex flex-wrap items-center justify-between gap-2 mb-2">
-                        <div className="flex items-center gap-2">
-                          <span className="text-xs font-bold text-blue-900 uppercase tracking-wide">
-                            Multi-SO Expense Allocation
-                          </span>
-                          <span className="text-[11px] text-blue-700">
-                            (Prorates expense across Sales Orders for Profitability reporting)
-                          </span>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          {soAllocations.length > 1 && (
-                            <button
-                              type="button"
-                              onClick={handleAutoSplitProportional}
-                              className="px-2.5 py-1 text-xs bg-white border border-blue-300 text-blue-700 hover:bg-blue-100 rounded shadow-sm font-medium transition"
-                            >
-                              Auto-Split Proportional
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={handleAddSoAllocation}
-                            className="px-2.5 py-1 text-xs bg-blue-600 hover:bg-blue-700 text-white rounded shadow-sm font-medium transition flex items-center gap-1"
-                          >
-                            + Add Sales Order
-                          </button>
-                        </div>
-                      </div>
-
-                      {soAllocations.length === 0 ? (
-                        <p className="text-xs text-gray-500 italic py-1">
-                          Optional: Allocate this expense to specific Sales Orders. If left empty, it attaches generally to the selected Delivery Challan or department.
-                        </p>
-                      ) : (
-                        <div className="space-y-2 mt-2">
-                          <div className="grid grid-cols-12 gap-2 text-[11px] font-semibold text-gray-600 px-1 uppercase tracking-wider">
-                            <div className="col-span-5">Sales Order</div>
-                            <div className="col-span-3 text-right">SO Total</div>
-                            <div className="col-span-3 text-right">Allocated Amount ({formData.transaction_currency})</div>
-                            <div className="col-span-1 text-center">Action</div>
-                          </div>
-                          {soAllocations.map((alloc, idx) => (
-                            <div key={idx} className="grid grid-cols-12 gap-2 items-center bg-white p-1.5 rounded border border-blue-100 shadow-sm">
-                              <div className="col-span-5">
-                                <select
-                                  value={alloc.sales_order_id}
-                                  onChange={(e) => handleUpdateSoAllocation(idx, 'sales_order_id', e.target.value)}
-                                  className="w-full text-xs border border-gray-300 rounded px-2 py-1 font-mono focus:ring-1 focus:ring-blue-500 focus:border-blue-500"
-                                >
-                                  {salesOrders.map((so) => (
-                                    <option key={so.id} value={so.id}>
-                                      {so.so_number} — {(so.customers as any)?.company_name || 'No Customer'} (Rp {Number(so.total_amount || 0).toLocaleString('id-ID')})
-                                    </option>
-                                  ))}
-                                </select>
-                              </div>
-                              <div className="col-span-3 text-right text-xs font-mono text-gray-600">
-                                Rp {Number(alloc.total_amount || 0).toLocaleString('id-ID')}
-                              </div>
-                              <div className="col-span-3">
-                                <input
-                                  type="number"
-                                  min="0"
-                                  step="any"
-                                  value={alloc.allocated_amount === 0 ? '' : alloc.allocated_amount}
-                                  onChange={(e) => handleUpdateSoAllocation(idx, 'allocated_amount', parseFloat(e.target.value) || 0)}
-                                  placeholder="0"
-                                  className="w-full text-right text-xs font-mono border border-gray-300 rounded px-2 py-1 focus:ring-1 focus:ring-blue-500 focus:border-blue-500 font-semibold text-gray-800"
-                                />
-                              </div>
-                              <div className="col-span-1 text-center">
-                                <button
-                                  type="button"
-                                  onClick={() => handleRemoveSoAllocation(idx)}
-                                  className="text-red-500 hover:text-red-700 text-sm font-bold transition p-1"
-                                  title="Remove SO"
-                                >
-                                  ✕
-                                </button>
-                              </div>
-                            </div>
-                          ))}
-
-                          <div className="flex items-center justify-between pt-2 border-t border-blue-200 mt-2 text-xs">
-                            <div className="flex items-center gap-3">
-                              <span>
-                                Allocated Total: <strong className="font-mono text-gray-900">Rp {soAllocations.reduce((s, a) => s + (Number(a.allocated_amount) || 0), 0).toLocaleString('id-ID')}</strong>
-                              </span>
-                              <span>
-                                Expense Amount: <strong className="font-mono text-gray-900">Rp {(formData.amount || 0).toLocaleString('id-ID')}</strong>
-                              </span>
-                            </div>
-                            <div>
-                              {(() => {
-                                const allocSum = soAllocations.reduce((s, a) => s + (Number(a.allocated_amount) || 0), 0);
-                                const diff = (formData.amount || 0) - allocSum;
-                                if (Math.abs(diff) < 0.01) {
-                                  return (
-                                    <span className="px-2 py-0.5 rounded text-[11px] font-semibold bg-emerald-100 text-emerald-800 border border-emerald-300">
-                                      ✓ 100% Balanced
-                                    </span>
-                                  );
-                                } else if (diff > 0) {
-                                  return (
-                                    <span className="px-2 py-0.5 rounded text-[11px] font-semibold bg-amber-100 text-amber-800 border border-amber-300">
-                                      Remaining: Rp {diff.toLocaleString('id-ID')}
-                                    </span>
-                                  );
-                                } else {
-                                  return (
-                                    <span className="px-2 py-0.5 rounded text-[11px] font-semibold bg-rose-100 text-rose-800 border border-rose-300">
-                                      Over-allocated: Rp {Math.abs(diff).toLocaleString('id-ID')}
-                                    </span>
-                                  );
-                                }
-                              })()}
-                            </div>
-                          </div>
-                        </div>
-                      )}
-                    </div>
+                    <DoProductExpenseAllocator
+                      expenseAmount={Number(formData.amount || 0)}
+                      currency={formData.transaction_currency}
+                      deliveryChallanId={formData.delivery_challan_id}
+                      allocations={doAllocations}
+                      onChange={({ deliveryChallanId, allocations }) => {
+                        setFormData((prev) => ({ ...prev, delivery_challan_id: deliveryChallanId }));
+                        setDoAllocations(allocations);
+                      }}
+                    />
                   )}
 
                   {(formData.pph_amount > 0 || !!formData.pph_code_id) && (
@@ -6246,29 +6165,44 @@ export function ExpenseManager({
               </div>
             )}
 
-            {/* ── SALES ORDER ALLOCATION TABLE ── */}
+            {/* ── DO / SALES ORDER ALLOCATION TABLE ── */}
             {viewingExpense.sales_order_allocations && viewingExpense.sales_order_allocations.length > 0 && (
               <div className="px-4 py-2 border-b border-gray-100">
-                <h3 className="text-[11px] font-semibold text-gray-500 uppercase tracking-wide mb-1.5">Sales Order Allocations (Multi-SO Profitability)</h3>
+                <h3 className="text-[11px] font-semibold text-gray-500 uppercase tracking-wide mb-1.5">
+                  Delivery / Sales Expense Allocations
+                </h3>
                 <div className="overflow-x-auto rounded border border-gray-200">
                   <table className="w-full text-[11px]">
                     <thead className="bg-gray-50 text-[9px] uppercase text-gray-500">
                       <tr>
-                        <th className="px-2 py-1 text-left font-medium">SO Number</th>
-                        <th className="px-2 py-1 text-left font-medium">Customer</th>
-                        <th className="px-2 py-1 text-right font-medium">SO Total</th>
+                        <th className="px-2 py-1 text-left font-medium">DO / SO</th>
+                        <th className="px-2 py-1 text-left font-medium">Product / Customer</th>
+                        <th className="px-2 py-1 text-right font-medium">Qty (kg) / SO Total</th>
+                        <th className="px-2 py-1 text-right font-medium">Cost / kg</th>
                         <th className="px-2 py-1 text-right font-medium">Allocated Expense</th>
-                        <th className="px-2 py-1 text-right font-medium">% of Expense</th>
+                        <th className="px-2 py-1 text-right font-medium">%</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {viewingExpense.sales_order_allocations.map((item, i) => {
+                      {viewingExpense.sales_order_allocations.map((item: any, i) => {
                         const pct = viewingExpense.amount > 0 ? ((item.allocated_amount || 0) / viewingExpense.amount) * 100 : 0;
+                        const isDoItem = item?.allocation_type === 'do_item' || !!item?.delivery_challan_item_id;
                         return (
                           <tr key={i} className="border-t border-gray-100 hover:bg-gray-50">
-                            <td className="px-2 py-1 font-mono font-medium text-blue-700">{item.so_number || '—'}</td>
-                            <td className="px-2 py-1 text-gray-700 truncate max-w-[160px]">{item.customer_name || '—'}</td>
-                            <td className="px-2 py-1 text-right font-mono text-gray-700">{fmtMoney(item.total_amount || 0)}</td>
+                            <td className="px-2 py-1 font-mono font-medium text-blue-700">
+                              {isDoItem ? (item.challan_number || '—') : (item.so_number || '—')}
+                            </td>
+                            <td className="px-2 py-1 text-gray-700 truncate max-w-[180px]">
+                              {isDoItem ? `${item.product_name || '—'}${item.customer_name ? ` (${item.customer_name})` : ''}` : (item.customer_name || '—')}
+                            </td>
+                            <td className="px-2 py-1 text-right font-mono text-gray-700">
+                              {isDoItem
+                                ? (item.normalized_qty_kg != null ? `${Number(item.normalized_qty_kg).toLocaleString('id-ID')} kg` : `${item.delivered_qty || 0} ${item.unit || ''}`)
+                                : fmtMoney(item.total_amount || 0)}
+                            </td>
+                            <td className="px-2 py-1 text-right font-mono text-gray-600">
+                              {isDoItem && item.cost_per_kg != null ? `${fmtMoney(item.cost_per_kg)}/kg` : '—'}
+                            </td>
                             <td className="px-2 py-1 text-right font-mono font-bold text-gray-900">{fmtMoney(item.allocated_amount || 0)}</td>
                             <td className="px-2 py-1 text-right font-mono text-gray-600">{pct.toFixed(1)}%</td>
                           </tr>
@@ -6277,7 +6211,7 @@ export function ExpenseManager({
                     </tbody>
                     <tfoot>
                       <tr className="border-t-2 border-gray-200 bg-gray-50">
-                        <td colSpan={3} className="px-2 py-1 text-right text-[10px] font-semibold text-gray-600 uppercase">Total Allocated</td>
+                        <td colSpan={4} className="px-2 py-1 text-right text-[10px] font-semibold text-gray-600 uppercase">Total Allocated</td>
                         <td className="px-2 py-1 text-right font-mono font-bold text-gray-900">
                           {fmtMoney(viewingExpense.sales_order_allocations.reduce((sum, item) => sum + (Number(item.allocated_amount) || 0), 0))}
                         </td>

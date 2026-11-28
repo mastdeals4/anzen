@@ -1,4 +1,5 @@
 import ExcelJS from 'exceljs';
+import { computeCostPerKg, normalizeQtyToKg } from './expenseAllocation';
 import {
   fetchCanonicalSalesProfitability,
   type ReconciledSalesProfitabilityDataset,
@@ -594,6 +595,7 @@ export function buildSalesProfitabilityWorkbook(
       'Gross profit',
       'Net profit',
       'Margin',
+      'Expense / kg',
     ];
     const detailHeaderRow = wsDetail.addRow(detailHeaders);
     detailHeaderRow.height = 24;
@@ -603,7 +605,7 @@ export function buildSalesProfitabilityWorkbook(
       cell.border = BORDER_HEADER;
       cell.alignment = { vertical: 'middle', horizontal: 'center', wrapText: true };
     });
-    wsDetail.autoFilter = { from: 'A5', to: `P${5 + detailRows.length}` };
+    wsDetail.autoFilter = { from: 'A5', to: `Q${5 + detailRows.length}` };
 
     let sumDetGross = 0;
     let sumDetCogs = 0;
@@ -617,6 +619,8 @@ export function buildSalesProfitabilityWorkbook(
       sumDetExp += d.line_sales_expense;
       sumDetGP += d.gross_profit ?? 0;
       sumDetNP += d.net_profit ?? 0;
+      const normKg = normalizeQtyToKg(d.quantity, d.unit);
+      const expPerKg = normKg.convertible ? computeCostPerKg(d.line_sales_expense, normKg.kg) : null;
 
       const r = wsDetail.addRow([
         d.invoice_number,
@@ -635,6 +639,7 @@ export function buildSalesProfitabilityWorkbook(
         d.gross_profit ?? '—',
         d.net_profit ?? '—',
         d.margin ?? '—',
+        expPerKg ?? '—',
       ]);
       r.height = 20;
       r.eachCell((cell, colNum) => {
@@ -783,7 +788,7 @@ export function buildSalesProfitabilityWorkbook(
       });
     }
 
-    [18, 13, 30, 16, 16, 34, 18, 12, 12, 18, 20, 20, 20, 20, 20, 12].forEach((w, i) => {
+    [18, 13, 30, 16, 16, 34, 18, 12, 12, 18, 20, 20, 20, 20, 20, 12, 14].forEach((w, i) => {
       wsDetail.getColumn(i + 1).width = w;
     });
   }
