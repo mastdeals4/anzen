@@ -33,7 +33,7 @@ test('live DB: FX guard, dynamic reallocation, P&L/FX reconciliation, approval s
     assert.equal(dryRun.length, 12);
     const hm = dryRun.find(r => r.container_ref.includes('HM000004'));
     assert.ok(hm);
-    assert.equal(Number(hm.supported_pool), 1250000);
+    assert.equal(Number(hm.shared_eligible_pool), 1250000);
 
     // 2. FX rate registry: IDR = 1, missing USD raises error, approved USD returns exact rate (rolled back)
     const { rows: idrRate } = await client.query(`SELECT public.get_approved_fx_rate('IDR', '2026-11-28') AS r`);
@@ -71,7 +71,7 @@ test('live DB: FX guard, dynamic reallocation, P&L/FX reconciliation, approval s
         FROM public.purchase_batch_cost_layers
         WHERE import_container_id = $1
       `, [targetContainer.container_id]);
-      assert.equal(Number(afterRealloc[0].layer_sum), Number(targetContainer.supported_pool));
+      assert.equal(Number(afterRealloc[0].layer_sum), Number(targetContainer.shared_eligible_pool));
     } finally {
       await client.query('ROLLBACK');
     }

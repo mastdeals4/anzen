@@ -8,6 +8,7 @@ import {
 import * as XLSX from 'xlsx';
 import { sanitizeExportRows } from '../../utils/csvSafe';
 import { useFinance } from '../../contexts/FinanceContext';
+import { FxRatesApprovalPanel } from './FxRatesApprovalPanel';
 import { useErpSyncListener } from '../../utils/erpSyncBus';
 import {
   fetchAllPages,
@@ -991,6 +992,7 @@ export function FXReport({ onViewInvoice, onViewJournal, onSwitchToCommercialDas
 
   return (
     <div className="space-y-3">
+      <FxRatesApprovalPanel />
       {/* 1. Single Compact Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-2 border-b border-slate-200">
         <div>

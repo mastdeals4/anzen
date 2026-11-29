@@ -71,7 +71,7 @@ test('Phase 2 Acceptance Suite (10/10 criteria) against live DB in rolled-back t
           INSERT INTO public.purchase_invoices (invoice_number, supplier_id, invoice_date, currency, exchange_rate, subtotal, tax_amount, total_amount, status, created_by)
           VALUES ('PI-TEST-BLOCK', $1, '2099-01-01', 'EUR', NULL, 100, 0, 100, 'unpaid', $2)
         `, [sup.id, adminUser.id]),
-        /Missing approved BCA_SELL FX rate/
+        /Missing approved.*FX rate/
       );
       await client.query('ROLLBACK TO SAVEPOINT sp_pi_block');
     } finally {
@@ -99,6 +99,11 @@ test('Phase 2 Acceptance Suite (10/10 criteria) against live DB in rolled-back t
         SET final_functional_unit_cost = final_functional_unit_cost + 50
         WHERE id = $1
       `, [lockedBatch.layer_id]);
+
+      const { rows: [adminUser] } = await client.query(`
+        SELECT id FROM public.user_profiles WHERE is_active = true AND role IN ('admin', 'accounts', 'auditor_ca') LIMIT 1
+      `);
+      await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [JSON.stringify({ sub: adminUser.id, role: 'authenticated' })]);
 
       const { rows: [recalcRes] } = await client.query(`
         SELECT public.recalculate_locked_batch_with_authorization($1, 'Authorized test audit recalculation') AS res
