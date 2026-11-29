@@ -84,14 +84,10 @@ export function isImportExpenseCategory(category: string | null | undefined): bo
  */
 export function isCapitalizableLandedCostCategory(
   category: string | null | undefined,
-  effectiveDate?: string | null,
+  _effectiveDate?: string | null,
 ): boolean {
   if (!category) return false;
   const normalized = category.toLowerCase().trim().replace(/ /g, '_');
-  if (normalized === 'bpom_ski_fees' || normalized === 'bpom_ski' || normalized === 'bpom') {
-    const dateStr = (effectiveDate || new Date().toISOString().slice(0, 10)).slice(0, 10);
-    return dateStr >= BPOM_LANDED_COST_CUTOVER_DATE;
-  }
   return CAPITALIZABLE_LANDED_COST_CATEGORIES.has(normalized);
 }
 

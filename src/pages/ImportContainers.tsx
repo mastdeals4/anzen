@@ -234,8 +234,8 @@ export default function ImportContainers() {
         ? await Promise.all(
             containerRows.map(async (container) => {
               const [{ data: expenses }, { data: pettyCash }] = await Promise.all([
-                supabase.from('finance_expenses').select('id, amount, expense_category, ppn_amount, stamp_duty_amount, broker_items, include_in_landed_cost, pib_bm_amount, pib_ppn_amount, pib_pph_amount, voucher_number, invoice_number').eq('import_container_id', container.id),
-                supabase.from('petty_cash_transactions').select('id, amount, transaction_number, transaction_type, expense_category, include_in_landed_cost').eq('import_container_id', container.id),
+                supabase.from('finance_expenses').select('id, amount, expense_category, expense_date, approval_status, ppn_amount, stamp_duty_amount, broker_items, include_in_landed_cost, pib_bm_amount, pib_ppn_amount, pib_pph_amount, voucher_number, invoice_number').eq('import_container_id', container.id),
+                supabase.from('petty_cash_transactions').select('id, amount, transaction_number, transaction_type, transaction_date, created_at, approval_status, finance_expense_id, expense_category, include_in_landed_cost').eq('import_container_id', container.id),
               ]);
               const states = await getEffectiveExpensePostingStates((expenses || []).map(e => e.id));
               const activeExpenses = (expenses || []).filter(e => isEffectiveExpensePosting(states.get(e.id)?.effective_posting_state));
@@ -243,6 +243,7 @@ export default function ImportContainers() {
                 linkedExpenses: activeExpenses,
                 linkedPettyCash: pettyCash || [],
                 otherImportCosts: container.other_import_costs || 0,
+                containerDate: container.import_date,
               });
               return {
                 ...container,
@@ -525,8 +526,8 @@ export default function ImportContainers() {
   const loadLinkedExpenses = async (containerId: string) => {
     try {
       const [{ data: expData, error: expError }, { data: pcData, error: pcError }] = await Promise.all([
-        supabase.from('finance_expenses').select('id, expense_category, amount, expense_date, description, voucher_number, invoice_number, ppn_amount, pph_amount, stamp_duty_amount, bank_charges_amount, broker_items, include_in_landed_cost, pib_bm_amount, pib_ppn_amount, pib_pph_amount').eq('import_container_id', containerId).order('expense_date', { ascending: false }),
-        supabase.from('petty_cash_transactions').select('id, transaction_number, transaction_type, amount, description, transaction_date, expense_category, include_in_landed_cost').eq('import_container_id', containerId).order('transaction_date', { ascending: false }),
+        supabase.from('finance_expenses').select('id, expense_category, amount, expense_date, approval_status, description, voucher_number, invoice_number, ppn_amount, pph_amount, stamp_duty_amount, bank_charges_amount, broker_items, include_in_landed_cost, pib_bm_amount, pib_ppn_amount, pib_pph_amount').eq('import_container_id', containerId).order('expense_date', { ascending: false }),
+        supabase.from('petty_cash_transactions').select('id, transaction_number, transaction_type, amount, description, transaction_date, created_at, approval_status, finance_expense_id, expense_category, include_in_landed_cost').eq('import_container_id', containerId).order('transaction_date', { ascending: false }),
       ]);
       if (expError) throw expError;
       if (pcError) throw pcError;
@@ -700,7 +701,7 @@ export default function ImportContainers() {
         date: e.expense_date,
         description: isPIB ? `${e.description || 'PIB Import'} (Bea Masuk / Customs Duty)` : (e.description || ''),
         include_in_landed_cost: inclusionMap[e.id] ?? (e.include_in_landed_cost === true),
-        isCapitalizable: isCapitalizableLandedCostCategory(e.expense_category),
+        isCapitalizable: isCapitalizableLandedCostCategory(e.expense_category, e.expense_date),
         isPIB,
         pib_bm_amount: e.pib_bm_amount,
         pib_ppn_amount: e.pib_ppn_amount,
@@ -717,7 +718,7 @@ export default function ImportContainers() {
       date: pc.transaction_date,
       description: pc.description || '',
       include_in_landed_cost: inclusionMap[pc.id] ?? (pc.include_in_landed_cost === true),
-      isCapitalizable: isCapitalizableLandedCostCategory(pc.expense_category || pc.transaction_type),
+      isCapitalizable: isCapitalizableLandedCostCategory(pc.expense_category || pc.transaction_type, pc.transaction_date),
       isPIB: false,
     }))
   ];
@@ -730,8 +731,9 @@ export default function ImportContainers() {
       linkedPettyCash,
       inclusionMap,
       otherImportCosts: formData.other_import_costs || 0,
+      containerDate: formData.import_date,
     });
-  }, [linkedExpenses, linkedPettyCash, inclusionMap, formData.other_import_costs]);
+  }, [linkedExpenses, linkedPettyCash, inclusionMap, formData.other_import_costs, formData.import_date]);
 
   const hasLinkedItems = unifiedItems.length > 0;
 
