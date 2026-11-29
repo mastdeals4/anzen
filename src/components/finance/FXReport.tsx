@@ -145,6 +145,12 @@ export function FXReport({ onViewInvoice, onViewJournal, onSwitchToCommercialDas
   const [searchTerm, setSearchTerm] = useState('');
   const [manualMarketRate, setManualMarketRate] = useState<string>('');
   const [latestPostedRevalRate, setLatestPostedRevalRate] = useState<number | null>(null);
+  const [latestPostedRevalMeta, setLatestPostedRevalMeta] = useState<{
+    rate: number;
+    date: string;
+    source: string;
+    revaluationNumber: string;
+  } | null>(null);
 
   const [supplierLines, setSupplierLines] = useState<SupplierFxLine[]>([]);
   const [customerLines, setCustomerLines] = useState<CustomerFxLine[]>([]);
@@ -198,6 +204,12 @@ export function FXReport({ onViewInvoice, onViewJournal, onSwitchToCommercialDas
       const revalJeMap = new Map<string, string>();
       const piRevalLinesMap = new Map<string, RevaluationLineRef[]>();
       let latestPostedRate: number | null = null;
+      let latestPostedMeta: {
+        rate: number;
+        date: string;
+        source: string;
+        revaluationNumber: string;
+      } | null = null;
 
       for (const rev of revDataList) {
         if (rev.status === 'posted') {
@@ -205,7 +217,16 @@ export function FXReport({ onViewInvoice, onViewJournal, onSwitchToCommercialDas
             revalJeMap.set(rev.journal_entry_id, rev.revaluation_number);
           }
           if (latestPostedRate === null && (!rev.revaluation_date || rev.revaluation_date.slice(0, 10) <= endDate)) {
-            latestPostedRate = Number(rev.closing_rate || 0) || null;
+            const rVal = Number(rev.closing_rate || 0) || null;
+            latestPostedRate = rVal;
+            if (rVal !== null) {
+              latestPostedMeta = {
+                rate: rVal,
+                date: (rev.revaluation_date || '').slice(0, 10),
+                source: rev.rate_source || 'Posted Revaluation',
+                revaluationNumber: rev.revaluation_number || 'Revaluation',
+              };
+            }
           }
           for (const rl of rev.fx_revaluation_lines || []) {
             if (rl.purchase_invoice_id) {
@@ -227,6 +248,7 @@ export function FXReport({ onViewInvoice, onViewJournal, onSwitchToCommercialDas
         }
       }
       setLatestPostedRevalRate(latestPostedRate);
+      setLatestPostedRevalMeta(latestPostedMeta);
 
       // 2. Fetch USD Purchase Invoices (paginated)
       const piData = await fetchAllPages<any>((from, to) =>
@@ -970,6 +992,12 @@ export function FXReport({ onViewInvoice, onViewJournal, onSwitchToCommercialDas
     XLSX.utils.book_append_sheet(wb, wsGl, 'Posted GL FX Activity');
 
     // 4. Open Exposure Sheet
+    const isManualExpRate = Boolean(manualMarketRate.trim() && !isNaN(parseFloat(manualMarketRate.replace(/,/g, ''))));
+    const expRateSourceLabel = isManualExpRate
+      ? 'Manual Assumption (Uncertified)'
+      : latestPostedRevalMeta
+        ? `${latestPostedRevalMeta.source} (${latestPostedRevalMeta.revaluationNumber}, ${latestPostedRevalMeta.date}${latestPostedRevalMeta.date < (dateRange?.endDate || '').slice(0, 10) ? ' - STALE/UNCERTIFIED' : ''})`
+        : 'Carrying Rate Only';
     const expRows = openExposures.map(e => ({
       'Type': e.type,
       'Party': e.party_name,
@@ -981,8 +1009,10 @@ export function FXReport({ onViewInvoice, onViewJournal, onSwitchToCommercialDas
       'USD Settled': e.usd_settled,
       'USD Remaining': e.usd_remaining,
       'Carrying IDR Remaining': e.carrying_idr_remaining,
-      'Current Rate': e.current_rate,
-      'Unrealized FX': e.unrealized_fx,
+      'Indicative Valuation Rate': e.current_rate,
+      'Rate Source & Effective Date': expRateSourceLabel,
+      'Indicative Valuation (IDR)': Math.round(e.usd_remaining * e.current_rate * 100) / 100,
+      'Indicative Unrealized Delta (Uncertified)': e.unrealized_fx,
     }));
     const wsExp = XLSX.utils.json_to_sheet(sanitizeExportRows(expRows));
     XLSX.utils.book_append_sheet(wb, wsExp, 'Open USD Exposure');
@@ -1219,7 +1249,9 @@ export function FXReport({ onViewInvoice, onViewJournal, onSwitchToCommercialDas
           <div className="flex items-center justify-between">
             <div>
               <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider">Supplier Payments & FX Settlements</h3>
-              <p className="text-[11px] text-slate-500">6 FX Payment Vouchers covering 10 settlement allocations against USD Purchase Invoices</p>
+              <p className="text-[11px] text-slate-500">
+                {new Set(supplierLines.map(l => l.voucher_id)).size} Payment Vouchers covering {supplierLines.length} settlement allocations against USD Purchase Invoices
+              </p>
             </div>
             <span className="text-xs px-2.5 py-1 bg-indigo-50 text-indigo-700 font-semibold rounded-lg border border-indigo-100">
               {supplierLines.length} settlement allocations
@@ -1458,19 +1490,32 @@ export function FXReport({ onViewInvoice, onViewJournal, onSwitchToCommercialDas
       )}
 
       {/* Tab 5: Open USD Exposure */}
-      {activeTab === 'exposure' && (
+      {activeTab === 'exposure' && (() => {
+        const endDateStr = (dateRange?.endDate || '').slice(0, 10);
+        const isManualRate = Boolean(manualMarketRate.trim() && !isNaN(parseFloat(manualMarketRate.replace(/,/g, ''))));
+        const isStaleRate = !isManualRate && Boolean(latestPostedRevalMeta && endDateStr && latestPostedRevalMeta.date < endDateStr);
+        const rateBadgeText = isManualRate
+          ? 'Manual Assumption (Uncertified)'
+          : latestPostedRevalMeta
+            ? `${latestPostedRevalMeta.source} • ${fmtDate(latestPostedRevalMeta.date)} (${latestPostedRevalMeta.revaluationNumber})`
+            : 'Carrying Rate Only (No Posted Revaluation)';
+        const totalIndicativeValuation = openExposures.reduce((s, r) => s + r.usd_remaining * r.current_rate, 0);
+
+        return (
         <div className="bg-white rounded-b-2xl border border-slate-200 border-t-0 p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider">Open USD Exposure & Valuation</h3>
-              <p className="text-[11px] text-slate-500">Unsettled USD purchase payables awaiting bank settlement.</p>
+              <h3 className="text-xs font-bold text-slate-900 uppercase tracking-wider">Open USD Exposure & Indicative Valuation</h3>
+              <p className="text-[11px] text-slate-500">
+                Unsettled USD purchase payables awaiting bank settlement. Carrying value is separated from indicative valuation.
+              </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <label className="text-xs font-medium text-slate-600">
-                {manualMarketRate.trim()
+                {isManualRate
                   ? 'Manual Valuation Rate (Assumption):'
-                  : latestPostedRevalRate
-                    ? `Posted Revaluation Rate (Rp ${fmt(latestPostedRevalRate)}):`
+                  : latestPostedRevalMeta
+                    ? `Last Posted Revaluation Rate (Rp ${fmt(latestPostedRevalMeta.rate)} • ${fmtDate(latestPostedRevalMeta.date)}):`
                     : 'Manual Valuation Rate (Optional):'}
               </label>
               <input
@@ -1482,6 +1527,38 @@ export function FXReport({ onViewInvoice, onViewJournal, onSwitchToCommercialDas
               />
             </div>
           </div>
+
+          {(isStaleRate || isManualRate || !latestPostedRevalMeta) && (
+            <div className="flex items-start gap-2.5 px-3.5 py-2.5 bg-amber-50 border border-amber-300 rounded-xl text-xs text-amber-900">
+              <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+              <div>
+                <span className="font-bold">
+                  {isStaleRate
+                    ? `Stale / Uncertified Valuation Relative to ${fmtDate(endDateStr)}:`
+                    : isManualRate
+                      ? 'Uncertified Manual Valuation Assumption:'
+                      : 'No Posted Revaluation Rate Available:'}
+                </span>{' '}
+                {isStaleRate && latestPostedRevalMeta && (
+                  <>
+                    Using last posted revaluation rate <strong>Rp {fmt(latestPostedRevalMeta.rate)}/USD</strong> from{' '}
+                    <strong>{fmtDate(latestPostedRevalMeta.date)}</strong> ({latestPostedRevalMeta.source}, {latestPostedRevalMeta.revaluationNumber}).
+                    No evidenced {fmtDate(endDateStr)} market rate is posted; unrealized exposure delta is{' '}
+                    <strong>indicative only and not certified as final</strong>.
+                  </>
+                )}
+                {isManualRate && (
+                  <>
+                    Using manual assumption rate <strong>Rp {fmt(parseFloat(manualMarketRate.replace(/,/g, '')))}/USD</strong>.
+                    This is an uncertified sensitivity estimate and does not post to GL.
+                  </>
+                )}
+                {!isStaleRate && !isManualRate && !latestPostedRevalMeta && (
+                  <>Showing carrying IDR values only until an evidenced valuation rate is available.</>
+                )}
+              </div>
+            </div>
+          )}
 
           <div className="overflow-x-auto border border-slate-200 rounded-xl">
             <table className="w-full text-xs text-left">
@@ -1495,8 +1572,14 @@ export function FXReport({ onViewInvoice, onViewJournal, onSwitchToCommercialDas
                   <th className="py-2.5 px-2.5 text-right">USD Settled</th>
                   <th className="py-2.5 px-2.5 text-right font-bold text-slate-900">USD Remaining</th>
                   <th className="py-2.5 px-2.5 text-right">Carrying IDR Remaining</th>
-                  <th className="py-2.5 px-2.5 text-right">Market Spot Rate</th>
-                  <th className="py-2.5 px-3 text-right font-bold">Unrealized Delta</th>
+                  <th className="py-2.5 px-2.5 text-right">
+                    <div>Indicative Rate</div>
+                    <div className="text-[10px] font-normal text-slate-500">{rateBadgeText}</div>
+                  </th>
+                  <th className="py-2.5 px-2.5 text-right">Indicative Valuation</th>
+                  <th className="py-2.5 px-3 text-right font-bold">
+                    {isStaleRate || isManualRate ? 'Indicative Delta (Uncertified)' : 'Unrealized Delta'}
+                  </th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -1514,7 +1597,11 @@ export function FXReport({ onViewInvoice, onViewJournal, onSwitchToCommercialDas
                     <td className="py-2.5 px-2.5 text-right font-mono text-slate-500">${fmt2(row.usd_settled)}</td>
                     <td className="py-2.5 px-2.5 text-right font-mono font-bold text-indigo-700">${fmt2(row.usd_remaining)}</td>
                     <td className="py-2.5 px-2.5 text-right font-mono text-slate-800">Rp {fmt(row.carrying_idr_remaining)}</td>
-                    <td className="py-2.5 px-2.5 text-right font-mono text-slate-600">{fmt(row.current_rate)}</td>
+                    <td className="py-2.5 px-2.5 text-right font-mono text-slate-600">
+                      {fmt(row.current_rate)}
+                      {isStaleRate && <span className="ml-1 text-[9px] px-1 py-0.5 rounded bg-amber-100 text-amber-800 font-sans">STALE</span>}
+                    </td>
+                    <td className="py-2.5 px-2.5 text-right font-mono text-slate-700">Rp {fmt(row.usd_remaining * row.current_rate)}</td>
                     <td className={`py-2.5 px-3 text-right font-mono font-bold ${row.unrealized_fx > 0 ? 'text-amber-700 bg-amber-50/50' : 'text-emerald-700'}`}>
                       {row.unrealized_fx > 0 ? `+Rp ${fmt(row.unrealized_fx)}` : `Rp ${fmt(row.unrealized_fx)}`}
                     </td>
@@ -1527,13 +1614,15 @@ export function FXReport({ onViewInvoice, onViewJournal, onSwitchToCommercialDas
                   <td className="py-2.5 px-2.5 text-right font-mono text-indigo-700">${fmt2(summary.totalOpenUsd)}</td>
                   <td className="py-2.5 px-2.5 text-right font-mono">Rp {fmt(summary.totalOpenCarrying)}</td>
                   <td />
+                  <td className="py-2.5 px-2.5 text-right font-mono">Rp {fmt(totalIndicativeValuation)}</td>
                   <td className="py-2.5 px-3 text-right font-mono text-amber-800">Rp {fmt(summary.totalUnrealizedExposure)}</td>
                 </tr>
               </tfoot>
             </table>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* Tab 6: FX by Month */}
       {activeTab === 'monthly' && (
@@ -1663,7 +1752,32 @@ export function FXReport({ onViewInvoice, onViewJournal, onSwitchToCommercialDas
                     </div>
                   </div>
 
-                  {rev.fx_revaluation_lines && rev.fx_revaluation_lines.length > 0 && (
+                  {rev.fx_revaluation_lines && rev.fx_revaluation_lines.length > 0 && (() => {
+                    const payableLoss = rev.fx_revaluation_lines
+                      .filter((ln: any) => ln.gain_loss_type !== 'unrealized_gain')
+                      .reduce((s: number, ln: any) => s + Number(ln.fx_difference || 0), 0);
+                    const bankAssetGain = rev.fx_revaluation_lines
+                      .filter((ln: any) => ln.gain_loss_type === 'unrealized_gain')
+                      .reduce((s: number, ln: any) => s + Number(ln.fx_difference || 0), 0);
+                    const netImpact = bankAssetGain - payableLoss;
+                    return (
+                    <>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs">
+                      <div className="bg-white border border-slate-200 rounded-lg px-3 py-2 flex items-center justify-between">
+                        <span className="text-slate-600">Payable Loss (GL 7300)</span>
+                        <strong className="font-mono text-red-700">-Rp {fmt(payableLoss)}</strong>
+                      </div>
+                      <div className="bg-white border border-slate-200 rounded-lg px-3 py-2 flex items-center justify-between">
+                        <span className="text-slate-600">USD Bank-Asset Gain (GL 4930)</span>
+                        <strong className="font-mono text-emerald-700">+Rp {fmt(bankAssetGain)}</strong>
+                      </div>
+                      <div className="bg-white border border-slate-200 rounded-lg px-3 py-2 flex items-center justify-between">
+                        <span className="text-slate-800 font-semibold">Net Revaluation Impact</span>
+                        <strong className={`font-mono ${netImpact >= 0 ? 'text-emerald-700' : 'text-red-700'}`}>
+                          {netImpact < 0 ? `-Rp ${fmt(Math.abs(netImpact))}` : `+Rp ${fmt(netImpact)}`}
+                        </strong>
+                      </div>
+                    </div>
                     <div className="overflow-x-auto">
                       <table className="w-full text-xs text-left bg-white rounded-lg border border-slate-200">
                         <thead className="bg-slate-100 text-slate-600 font-semibold border-b border-slate-200">
@@ -1698,7 +1812,9 @@ export function FXReport({ onViewInvoice, onViewJournal, onSwitchToCommercialDas
                         </tbody>
                       </table>
                     </div>
-                  )}
+                    </>
+                    );
+                  })()}
                 </div>
               ))
             )}
