@@ -32,16 +32,16 @@ test('3. No production query in src/ references non-existent credit_note_items.o
   assert.doesNotMatch(excelCode, /original_invoice_item_id/);
 });
 
-test('4-6. COGS resolver uses saved snapshots first, never falls back to current batch cost, and fails closed to null', () => {
+test('4-6. COGS resolver trusts canonical RPC line_cost/unit_cost first, never falls back to old snapshots or batch cost, and fails closed to null', () => {
   const cogsFnStart = engineCode.indexOf('export function resolveAuthoritativeInvoiceItemCOGS');
   const cogsFnEnd = engineCode.indexOf('// ─── Canonical Sales Profitability Loader', cogsFnStart);
   const cogsFnBody = engineCode.slice(cogsFnStart, cogsFnEnd).replace(/\/\/.*$/gm, '');
 
-  const totalIdx = cogsFnBody.indexOf('sii?.cogs_total_cost');
-  const unitIdx = cogsFnBody.indexOf('sii?.cogs_unit_cost');
-  const ordIdx = cogsFnBody.indexOf('ord.line_cost');
-  assert.ok(totalIdx !== -1 && unitIdx !== -1 && ordIdx !== -1);
-  assert.ok(totalIdx < ordIdx && unitIdx < ordIdx, 'Saved snapshot must take priority over ord.line_cost');
+  const ordLineIdx = cogsFnBody.indexOf('ord.line_cost');
+  const ordUnitIdx = cogsFnBody.indexOf('ord.unit_cost');
+  assert.ok(ordLineIdx !== -1 && ordUnitIdx !== -1);
+  assert.ok(ordLineIdx < ordUnitIdx, 'Canonical ord.line_cost must take priority over ord.unit_cost');
+  assert.doesNotMatch(cogsFnBody, /sii\?\.cogs_total_cost|sii\?\.cogs_unit_cost/);
   assert.doesNotMatch(cogsFnBody, /batchCostPerUnit\s*\*|cost_per_unit|landed_cost_per_unit/);
   assert.match(cogsFnBody, /unitCost:\s*null,\s*lineCost:\s*null,\s*unresolved:\s*true/);
 });

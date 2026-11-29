@@ -253,9 +253,9 @@ export function buildSalesProfitabilityWorkbook(
     ['Gross Sales (IDR)', grossSales, 'Active posted sales invoices (ex-PPN)', IDR_NUM_FMT],
     ['Sales Returns (IDR)', -salesReturns, 'Approved credit notes deducted', IDR_NUM_FMT],
     ['Net Sales (IDR)', netSales, 'Gross Sales minus Returns', IDR_NUM_FMT],
-    ['Original Sales-Line FIFO COGS (IDR)', detailRows.length > 0 ? detailLineCogsTotal : productCogs, 'Original invoice-line FIFO cost (matches SALES DETAIL lines)', IDR_NUM_FMT],
+    ['Original Sales-Line FIFO COGS (IDR)', detailRows.length > 0 ? detailLineCogsTotal : productCogs, 'Canonical invoice-line FIFO cost (matches SALES DETAIL lines; includes JE2611-0509 -Rp 6,721,476.50)', IDR_NUM_FMT],
     ...(detailRows.length > 0 && Math.abs(je0509Trueup) > 0.005
-      ? [['JE2611-0509 Historical COGS True-Up (IDR)', je0509Trueup, 'Allocated historical container landed-cost true-up (73 layers)', IDR_NUM_FMT] as [string, number, string, string]]
+      ? [['JE2611-0509 Unallocated True-Up Delta (IDR)', je0509Trueup, 'Residual historical container true-up not in line detail', IDR_NUM_FMT] as [string, number, string, string]]
       : []),
     ['Product COGS (IDR)', productCogs, 'Sales-line FIFO COGS net of JE2611-0509', IDR_NUM_FMT],
     ['Return COGS Reversal (IDR)', -returnCogs, 'Restocked COGS from approved credit notes', IDR_NUM_FMT],

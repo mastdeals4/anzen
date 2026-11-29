@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   BarChart2,
   Calendar,
@@ -321,8 +321,20 @@ export function CanonicalSalesProfitReport() {
   // Excel Export Modal state
   const [showExportModal, setShowExportModal] = useState(false);
 
+  // Stale-response & duplicate-request protection refs
+  const summaryReqIdRef = useRef(0);
+  const activePeriodKeyRef = useRef(`${startDate}::${endDate}`);
+  const cacheGenRef = useRef(0);
+  const batchesCacheRef = useRef<Record<string, BatchProfitabilityRow[]>>({});
+  const ordersCacheRef = useRef<Record<string, OrderSaleRow[]>>({});
+  const inFlightBatchesRef = useRef<Map<string, Promise<BatchProfitabilityRow[]>>>(new Map());
+  const inFlightOrdersRef = useRef<Map<string, Promise<OrderSaleRow[]>>>(new Map());
+
   // Load summary data
   const loadSummary = useCallback(async () => {
+    const reqId = ++summaryReqIdRef.current;
+    const reqPeriod = `${startDate}::${endDate}`;
+    activePeriodKeyRef.current = reqPeriod;
     setLoading(true);
     setError(null);
     try {
@@ -340,6 +352,10 @@ export function CanonicalSalesProfitReport() {
           .order('company_name'),
       ]);
 
+      if (reqId !== summaryReqIdRef.current || activePeriodKeyRef.current !== reqPeriod) {
+        return;
+      }
+
       if (rpcErr) throw rpcErr;
       if (stockErr) console.warn('Could not load inventory_v1_stock_summary:', stockErr);
       if (Array.isArray(custData)) {
@@ -356,12 +372,19 @@ export function CanonicalSalesProfitReport() {
       });
 
       const adapted = adaptProfitabilitySummaryResponse(res, stockMap);
+      if (reqId !== summaryReqIdRef.current || activePeriodKeyRef.current !== reqPeriod) {
+        return;
+      }
       setData(adapted as ProfitabilitySummaryResponse);
     } catch (err: any) {
-      console.error('Error loading sales profitability summary:', err);
-      setError(err.message || 'Failed to load profitability summary');
+      if (reqId === summaryReqIdRef.current && activePeriodKeyRef.current === reqPeriod) {
+        console.error('Error loading sales profitability summary:', err);
+        setError(err.message || 'Failed to load profitability summary');
+      }
     } finally {
-      setLoading(false);
+      if (reqId === summaryReqIdRef.current) {
+        setLoading(false);
+      }
     }
   }, [startDate, endDate]);
 
@@ -369,22 +392,31 @@ export function CanonicalSalesProfitReport() {
     void loadSummary();
   }, [loadSummary]);
 
+  const invalidateDetailCaches = useCallback(() => {
+    cacheGenRef.current += 1;
+    batchesCacheRef.current = {};
+    ordersCacheRef.current = {};
+    inFlightBatchesRef.current.clear();
+    inFlightOrdersRef.current.clear();
+    setBatchesCache({});
+    setOrdersCache({});
+  }, []);
+
   useErpSyncListener(
     ['sales_orders', 'sales_invoices', 'credit_notes', 'delivery_challans', 'inventory', 'purchases', 'expenses', 'petty_cash', 'material_returns'],
     () => {
-      setBatchesCache({});
-      setOrdersCache({});
+      invalidateDetailCaches();
       void loadSummary();
     }
   );
 
   // Reset caches on date range change
   useEffect(() => {
-    setBatchesCache({});
-    setOrdersCache({});
+    activePeriodKeyRef.current = `${startDate}::${endDate}`;
+    invalidateDetailCaches();
     setExpandedProductIds(new Set());
     setExpandedBatchIds(new Set());
-  }, [startDate, endDate]);
+  }, [startDate, endDate, invalidateDetailCaches]);
 
   // Handle preset change
   const handlePresetChange = (preset: string) => {
@@ -398,100 +430,138 @@ export function CanonicalSalesProfitReport() {
   };
 
   const fetchProductBatches = useCallback(async (productId: string) => {
-    if (batchesCache[productId]) return batchesCache[productId];
-    setLoadingBatchesMap(prev => ({ ...prev, [productId]: true }));
-    try {
-      const { data: res, error: rpcErr } = await supabase.rpc('get_sales_profitability_product_batches', {
-        p_product_id: productId,
-        p_start_date: startDate,
-        p_end_date: endDate,
-      });
-      if (rpcErr) throw rpcErr;
-      const bList = adaptProductBatchesResponse(res, productId) as BatchProfitabilityRow[];
-      setBatchesCache(prev => ({ ...prev, [productId]: bList }));
-      return bList;
-    } catch (err: any) {
-      console.error('Error loading product batches:', err);
-      setError(err?.message || 'Failed to load product batch breakdown');
-      throw err;
-    } finally {
-      setLoadingBatchesMap(prev => ({ ...prev, [productId]: false }));
+    const reqPeriod = `${startDate}::${endDate}`;
+    const reqGen = cacheGenRef.current;
+    if (batchesCacheRef.current[productId] && activePeriodKeyRef.current === reqPeriod) {
+      return batchesCacheRef.current[productId];
     }
-  }, [startDate, endDate, batchesCache]);
+    const flightKey = `${reqPeriod}::${reqGen}::${productId}`;
+    const existing = inFlightBatchesRef.current.get(flightKey);
+    if (existing) return existing;
+
+    const promise = (async () => {
+      setLoadingBatchesMap(prev => ({ ...prev, [productId]: true }));
+      try {
+        const { data: res, error: rpcErr } = await supabase.rpc('get_sales_profitability_product_batches', {
+          p_product_id: productId,
+          p_start_date: startDate,
+          p_end_date: endDate,
+        });
+        if (rpcErr) throw rpcErr;
+        const bList = adaptProductBatchesResponse(res, productId) as BatchProfitabilityRow[];
+        if (activePeriodKeyRef.current === reqPeriod && cacheGenRef.current === reqGen) {
+          batchesCacheRef.current[productId] = bList;
+          setBatchesCache(prev => ({ ...prev, [productId]: bList }));
+        }
+        return bList;
+      } catch (err: any) {
+        if (activePeriodKeyRef.current === reqPeriod && cacheGenRef.current === reqGen) {
+          console.error('Error loading product batches:', err);
+          setError(err?.message || 'Failed to load product batch breakdown');
+        }
+        throw err;
+      } finally {
+        inFlightBatchesRef.current.delete(flightKey);
+        setLoadingBatchesMap(prev => ({ ...prev, [productId]: false }));
+      }
+    })();
+
+    inFlightBatchesRef.current.set(flightKey, promise);
+    return promise;
+  }, [startDate, endDate]);
 
   const fetchBatchOrders = useCallback(async (batchId: string) => {
     if (!batchId) return [];
-    if (ordersCache[batchId]) return ordersCache[batchId];
-    setLoadingOrdersMap(prev => ({ ...prev, [batchId]: true }));
-    try {
-      const { data: res, error: rpcErr } = await supabase.rpc('get_sales_profitability_batch_orders', {
-        p_batch_id: batchId,
-        p_start_date: startDate,
-        p_end_date: endDate,
-      });
-      if (rpcErr) throw rpcErr;
-      const rawOrders = adaptBatchOrdersResponse(res, batchId) as any[];
-
-      // Fetch layer metadata strictly for display (never overrides canonical RPC line_cost)
-      const lineIds = rawOrders.map(o => o.line_id).filter(Boolean);
-      const siiMap = new Map<string, any>();
-      if (lineIds.length > 0) {
-        const { data: siiRows, error: siiErr } = await supabase
-          .from('sales_invoice_items')
-          .select('id, quantity, unit_price, cogs_unit_cost, cogs_total_cost, cogs_layer_allocations')
-          .in('id', lineIds);
-        if (siiErr) throw siiErr;
-        (siiRows || []).forEach((row: any) => siiMap.set(row.id, row));
-      }
-
-      const oList: OrderSaleRow[] = rawOrders.map(ord => {
-        const sii = siiMap.get(ord.line_id);
-        const grossSales = Number(ord.gross_sales ?? ((Number(ord.quantity) || 0) * (Number(ord.selling_price) || 0)));
-        const costResolution = resolveAuthoritativeInvoiceItemCOGS(ord, sii);
-        const lineCost = costResolution.lineCost;
-        const unitCost = costResolution.unitCost;
-        const salesExp = Number(ord.line_sales_expense ?? ord.sales_expense ?? 0);
-        const netRealization = Math.round((grossSales - salesExp) * 100) / 100;
-        const grossProfit = lineCost != null ? Math.round((grossSales - lineCost) * 100) / 100 : null;
-        const netProfit = grossProfit != null ? Math.round((grossProfit - salesExp) * 100) / 100 : null;
-        const marginPct = (grossSales > 0 && netProfit != null) ? (netProfit / grossSales) * 100 : null;
-
-        return {
-          line_id: ord.line_id,
-          invoice_id: ord.invoice_id,
-          invoice_number: ord.invoice_number,
-          invoice_date: ord.invoice_date,
-          customer_id: ord.customer_id,
-          customer_name: ord.customer_name || 'Unknown Customer',
-          sales_order_id: ord.sales_order_id || null,
-          so_number: ord.so_number || null,
-          dc_id: ord.dc_id || null,
-          dc_number: ord.dc_number || null,
-          quantity: Number(ord.quantity || 0),
-          selling_price: Number(ord.selling_price || 0),
-          gross_sales: grossSales,
-          unit_cost: unitCost,
-          line_cost: lineCost,
-          line_sales_expense: salesExp,
-          net_selling_realization: netRealization,
-          gross_profit: grossProfit,
-          profit: netProfit,
-          profit_margin_pct: marginPct != null ? Math.round(marginPct * 100) / 100 : null,
-          layer_allocations: costResolution.allocations,
-          expenses: Array.isArray(ord.expenses) ? ord.expenses : [],
-        };
-      });
-
-      setOrdersCache(prev => ({ ...prev, [batchId]: oList }));
-      return oList;
-    } catch (err: any) {
-      console.error('Error loading batch orders:', err);
-      setError(err?.message || 'Failed to load batch invoice order details');
-      throw err;
-    } finally {
-      setLoadingOrdersMap(prev => ({ ...prev, [batchId]: false }));
+    const reqPeriod = `${startDate}::${endDate}`;
+    const reqGen = cacheGenRef.current;
+    if (ordersCacheRef.current[batchId] && activePeriodKeyRef.current === reqPeriod) {
+      return ordersCacheRef.current[batchId];
     }
-  }, [startDate, endDate, ordersCache]);
+    const flightKey = `${reqPeriod}::${reqGen}::${batchId}`;
+    const existing = inFlightOrdersRef.current.get(flightKey);
+    if (existing) return existing;
+
+    const promise = (async () => {
+      setLoadingOrdersMap(prev => ({ ...prev, [batchId]: true }));
+      try {
+        const { data: res, error: rpcErr } = await supabase.rpc('get_sales_profitability_batch_orders', {
+          p_batch_id: batchId,
+          p_start_date: startDate,
+          p_end_date: endDate,
+        });
+        if (rpcErr) throw rpcErr;
+        const rawOrders = adaptBatchOrdersResponse(res, batchId) as any[];
+
+        // Fetch layer metadata strictly for display (never overrides canonical RPC line_cost)
+        const lineIds = rawOrders.map(o => o.line_id).filter(Boolean);
+        const siiMap = new Map<string, any>();
+        if (lineIds.length > 0) {
+          const { data: siiRows, error: siiErr } = await supabase
+            .from('sales_invoice_items')
+            .select('id, cogs_layer_allocations')
+            .in('id', lineIds);
+          if (siiErr) throw siiErr;
+          (siiRows || []).forEach((row: any) => siiMap.set(row.id, row));
+        }
+
+        const oList: OrderSaleRow[] = rawOrders.map(ord => {
+          const sii = siiMap.get(ord.line_id);
+          const grossSales = Number(ord.gross_sales ?? ((Number(ord.quantity) || 0) * (Number(ord.selling_price) || 0)));
+          const costResolution = resolveAuthoritativeInvoiceItemCOGS(ord, sii);
+          const lineCost = costResolution.lineCost;
+          const unitCost = costResolution.unitCost;
+          const salesExp = Number(ord.line_sales_expense ?? ord.sales_expense ?? 0);
+          const netRealization = Math.round((grossSales - salesExp) * 100) / 100;
+          const grossProfit = lineCost != null ? Math.round((grossSales - lineCost) * 100) / 100 : null;
+          const netProfit = grossProfit != null ? Math.round((grossProfit - salesExp) * 100) / 100 : null;
+          const marginPct = (grossSales > 0 && netProfit != null) ? (netProfit / grossSales) * 100 : null;
+
+          return {
+            line_id: ord.line_id,
+            invoice_id: ord.invoice_id,
+            invoice_number: ord.invoice_number,
+            invoice_date: ord.invoice_date,
+            customer_id: ord.customer_id,
+            customer_name: ord.customer_name || 'Unknown Customer',
+            sales_order_id: ord.sales_order_id || null,
+            so_number: ord.so_number || null,
+            dc_id: ord.dc_id || null,
+            dc_number: ord.dc_number || null,
+            quantity: Number(ord.quantity || 0),
+            selling_price: Number(ord.selling_price || 0),
+            gross_sales: grossSales,
+            unit_cost: unitCost,
+            line_cost: lineCost,
+            line_sales_expense: salesExp,
+            net_selling_realization: netRealization,
+            gross_profit: grossProfit,
+            profit: netProfit,
+            profit_margin_pct: marginPct != null ? Math.round(marginPct * 100) / 100 : null,
+            layer_allocations: costResolution.allocations,
+            expenses: Array.isArray(ord.expenses) ? ord.expenses : [],
+          };
+        });
+
+        if (activePeriodKeyRef.current === reqPeriod && cacheGenRef.current === reqGen) {
+          ordersCacheRef.current[batchId] = oList;
+          setOrdersCache(prev => ({ ...prev, [batchId]: oList }));
+        }
+        return oList;
+      } catch (err: any) {
+        if (activePeriodKeyRef.current === reqPeriod && cacheGenRef.current === reqGen) {
+          console.error('Error loading batch orders:', err);
+          setError(err?.message || 'Failed to load batch invoice order details');
+        }
+        throw err;
+      } finally {
+        inFlightOrdersRef.current.delete(flightKey);
+        setLoadingOrdersMap(prev => ({ ...prev, [batchId]: false }));
+      }
+    })();
+
+    inFlightOrdersRef.current.set(flightKey, promise);
+    return promise;
+  }, [startDate, endDate]);
 
   const toggleProductExpand = useCallback((productId: string) => {
     setExpandedProductIds(prev => {

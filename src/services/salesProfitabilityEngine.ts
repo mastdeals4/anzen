@@ -208,11 +208,11 @@ export async function asyncPool<T, R>(
 
 interface RawSiiRecord {
   id: string;
-  quantity: number;
-  unit_price: number;
-  cogs_unit_cost: number | null;
-  cogs_total_cost: number | null;
-  cogs_layer_allocations: any;
+  quantity?: number;
+  unit_price?: number;
+  cogs_unit_cost?: number | null;
+  cogs_total_cost?: number | null;
+  cogs_layer_allocations?: any;
 }
 
 export function resolveAuthoritativeInvoiceItemCOGS(
@@ -234,7 +234,7 @@ export function resolveAuthoritativeInvoiceItemCOGS(
 } {
   const qty = Number(ord.quantity || 0);
 
-  // Extract cogs_layer_allocations strictly as display metadata (never overrides saved snapshot)
+  // Extract cogs_layer_allocations strictly as display metadata (never overrides canonical RPC COGS)
   let rawAllocs: any[] = [];
   if (sii?.cogs_layer_allocations) {
     if (Array.isArray(sii.cogs_layer_allocations)) {
@@ -263,34 +263,7 @@ export function resolveAuthoritativeInvoiceItemCOGS(
     };
   });
 
-  // Priority 1: Saved posted invoice-line COGS total snapshot (sales_invoice_items.cogs_total_cost)
-  if (sii?.cogs_total_cost != null && Number.isFinite(Number(sii.cogs_total_cost))) {
-    const lCost = Number(sii.cogs_total_cost);
-    const uCost = sii.cogs_unit_cost != null && Number.isFinite(Number(sii.cogs_unit_cost))
-      ? Number(sii.cogs_unit_cost)
-      : (qty > 0 ? lCost / qty : 0);
-
-    return {
-      unitCost: Math.round(uCost * 10000) / 10000,
-      lineCost: Math.round(lCost * 100) / 100,
-      unresolved: false,
-      allocations: cleanAllocs,
-    };
-  }
-
-  // Priority 2: Saved unit snapshot (sales_invoice_items.cogs_unit_cost * quantity)
-  if (sii?.cogs_unit_cost != null && Number.isFinite(Number(sii.cogs_unit_cost))) {
-    const uCost = Number(sii.cogs_unit_cost);
-    const lCost = qty * uCost;
-    return {
-      unitCost: Math.round(uCost * 10000) / 10000,
-      lineCost: Math.round(lCost * 100) / 100,
-      unresolved: false,
-      allocations: cleanAllocs,
-    };
-  }
-
-  // Priority 3: Canonical RPC line_cost / unit_cost (authoritative database result only)
+  // Priority 1: Canonical RPC line_cost (authoritative get_authoritative_sales_line_cogs result)
   if (ord.line_cost != null && Number.isFinite(Number(ord.line_cost))) {
     const lCost = Number(ord.line_cost);
     const uCost = ord.unit_cost != null && Number.isFinite(Number(ord.unit_cost))
@@ -305,7 +278,19 @@ export function resolveAuthoritativeInvoiceItemCOGS(
     };
   }
 
-  // Fail closed: never fall back to current batch cost_per_unit / landed_cost_per_unit or return 0
+  // Priority 2: Canonical RPC unit_cost * quantity
+  if (ord.unit_cost != null && Number.isFinite(Number(ord.unit_cost))) {
+    const uCost = Number(ord.unit_cost);
+    const lCost = qty * uCost;
+    return {
+      unitCost: Math.round(uCost * 10000) / 10000,
+      lineCost: Math.round(lCost * 100) / 100,
+      unresolved: false,
+      allocations: cleanAllocs,
+    };
+  }
+
+  // Fail closed: never fall back to old invoice snapshots, current batch cost, or 0
   return {
     unitCost: null,
     lineCost: null,
@@ -489,7 +474,7 @@ export async function fetchCanonicalSalesProfitability(options: {
       const chunk = allLineIds.slice(i, i + chunkSize);
       const { data: siiRows, error: siiErr } = await supabase
         .from('sales_invoice_items')
-        .select('id, quantity, unit_price, cogs_unit_cost, cogs_total_cost, cogs_layer_allocations')
+        .select('id, cogs_layer_allocations')
         .in('id', chunk);
 
       if (siiErr) {

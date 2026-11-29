@@ -158,7 +158,7 @@ export function normalizeProductProfitabilityRow(
 
   return {
     product_id: raw.product_id,
-    product_name: raw.product_name,
+    product_name: String(raw.product_name || '').replace(/\s+/g, ' ').trim(),
     product_code: raw.product_code || '',
     product_unit: raw.product_unit || 'kg',
     current_stock: currentStock,
