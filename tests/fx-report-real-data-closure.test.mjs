@@ -14,7 +14,7 @@ execFileSync('npx', [
   '--outfile=node_modules/.cache/fx_calc_test.mjs',
 ]);
 
-const { summarizePostedGlFx, computeSupplierSettlementBridge, selectApprovedBcaSellRate } = await import(
+const { summarizePostedGlFx, computeSupplierSettlementBridge, selectApprovedBcaSellRate, selectEffectiveValuationRate } = await import(
   '../node_modules/.cache/fx_calc_test.mjs'
 );
 
@@ -201,6 +201,59 @@ test('2. Live read-only FX closure audit: GL 7300/4930, REV-2610-0001, rate comp
   }
 });
 
+test('5. Dynamic FX system: no BCA blocking, selectEffectiveValuationRate works across CLOSING/SELL/MID, and rate prompt wired across transaction screens', () => {
+  const rates = [
+    { id: 'h1', from_currency: 'USD', to_currency: 'IDR', effective_date: '2026-10-31', rate_type: 'PI_HISTORICAL', rate_source: 'PI', rate: 18100, approval_status: 'historical_recorded' },
+    { id: 'r1', from_currency: 'USD', to_currency: 'IDR', effective_date: '2026-11-20', rate_type: 'MID', rate_source: 'Frankfurter', rate: 18263, approval_status: 'reference' },
+    { id: 'r2', from_currency: 'USD', to_currency: 'IDR', effective_date: '2026-11-20', rate_type: 'CLOSING', rate_source: 'BI Transaction SELL', rate: 18360.35, approval_status: 'confirmed' },
+    { id: 'r3', from_currency: 'USD', to_currency: 'IDR', effective_date: '2026-11-25', rate_type: 'CLOSING', rate_source: 'Future', rate: 18500, approval_status: 'confirmed' },
+  ];
+
+  // Picks confirmed CLOSING on 2026-11-20 (no BCA required), ignoring future r3 and historical_recorded h1
+  const picked = selectEffectiveValuationRate(rates, '2026-11-20');
+  assert.equal(picked?.id, 'r2');
+  assert.equal(picked?.rate, 18360.35);
+
+  // If no confirmed closing exists, falls back to reference MID on 2026-11-20
+  const noClosing = rates.filter((r) => r.id !== 'r2');
+  const pickedRef = selectEffectiveValuationRate(noClosing, '2026-11-20');
+  assert.equal(pickedRef?.id, 'r1');
+  assert.equal(pickedRef?.rate, 18263);
+
+  // Verify ExchangeRatePromptModal contains exact prompt & no BCA blocking remains in PurchaseInvoiceManager
+  const promptSrc = fs.readFileSync('src/components/finance/ExchangeRatePromptModal.tsx', 'utf8');
+  assert.match(promptSrc, /What exchange rate should we use\?/);
+
+  const piSrc = fs.readFileSync('src/components/finance/PurchaseInvoiceManager.tsx', 'utf8');
+  assert.doesNotMatch(piSrc, /Missing Approved BCA_SELL FX Rate/);
+  assert.match(piSrc, /useExchangeRatePrompt/);
+
+  for (const file of [
+    'src/pages/PurchaseOrders.tsx',
+    'src/components/SalesOrderForm.tsx',
+    'src/pages/SalesOrders.tsx',
+    'src/components/finance/ReceiptVoucherManager.tsx',
+    'src/components/finance/PaymentVoucherManager.tsx',
+    'src/components/finance/ExpenseManager.tsx',
+    'src/components/finance/FundTransferManager.tsx',
+  ]) {
+    assert.match(fs.readFileSync(file, 'utf8'), /useExchangeRatePrompt/, `${file} must wire useExchangeRatePrompt`);
+  }
+
+  // No silent reporting-rate fallback in ReceiptVoucherManager or ExpenseManager
+  assert.doesNotMatch(fs.readFileSync('src/components/finance/ReceiptVoucherManager.tsx', 'utf8'), /await getReportingUsdRate\(\)/);
+  assert.doesNotMatch(fs.readFileSync('src/components/finance/ExpenseManager.tsx', 'utf8'), /await getReportingUsdRate\(\)/);
+
+  // fxRateService historical-date protection: open.er-api latest fallback only runs when requestedDate >= today
+  const serviceSrc = fs.readFileSync('src/services/fxRateService.ts', 'utf8');
+  assert.match(serviceSrc, /if \(requestedDate >= today\)/);
+  assert.match(serviceSrc, /rateType: 'MID'/);
+
+  // BankReconciliationEnhanced requires explicit record_exchange_rate > 1 for USD lines
+  const bankReconSrc = fs.readFileSync('src/components/finance/BankReconciliationEnhanced.tsx', 'utf8');
+  assert.match(bankReconSrc, /name="record_exchange_rate"/);
+});
+
 test('3. selectApprovedBcaSellRate strictly filters approved BCA_SELL <= cutoffDate', () => {
   const sampleRates = [
     { id: 'r1', from_currency: 'USD', to_currency: 'IDR', effective_date: '2026-10-31', rate_type: 'PI_HISTORICAL', rate_source: 'PI', rate: 18138, approval_status: 'historical_recorded' },
@@ -297,4 +350,57 @@ test('4. Live DB: 9 open USD PIs total 339,355.88, HM000004/2627 delta is -11,47
   } finally {
     await client.end();
   }
+});
+
+test('5. Dynamic FX system: no BCA blocking, selectEffectiveValuationRate works across CLOSING/SELL/MID, and rate prompt wired across transaction screens', () => {
+  const rates = [
+    { id: 'h1', from_currency: 'USD', to_currency: 'IDR', effective_date: '2026-10-31', rate_type: 'PI_HISTORICAL', rate_source: 'PI', rate: 18100, approval_status: 'historical_recorded' },
+    { id: 'r1', from_currency: 'USD', to_currency: 'IDR', effective_date: '2026-11-20', rate_type: 'MID', rate_source: 'Frankfurter', rate: 18263, approval_status: 'reference' },
+    { id: 'r2', from_currency: 'USD', to_currency: 'IDR', effective_date: '2026-11-20', rate_type: 'CLOSING', rate_source: 'BI Transaction SELL', rate: 18360.35, approval_status: 'confirmed' },
+    { id: 'r3', from_currency: 'USD', to_currency: 'IDR', effective_date: '2026-11-25', rate_type: 'CLOSING', rate_source: 'Future', rate: 18500, approval_status: 'confirmed' },
+  ];
+
+  // Picks confirmed CLOSING on 2026-11-20 (no BCA required), ignoring future r3 and historical_recorded h1
+  const picked = selectEffectiveValuationRate(rates, '2026-11-20');
+  assert.equal(picked?.id, 'r2');
+  assert.equal(picked?.rate, 18360.35);
+
+  // If no confirmed closing exists, falls back to reference MID on 2026-11-20
+  const noClosing = rates.filter((r) => r.id !== 'r2');
+  const pickedRef = selectEffectiveValuationRate(noClosing, '2026-11-20');
+  assert.equal(pickedRef?.id, 'r1');
+  assert.equal(pickedRef?.rate, 18263);
+
+  // Verify ExchangeRatePromptModal contains exact prompt & no BCA blocking remains in PurchaseInvoiceManager
+  const promptSrc = fs.readFileSync('src/components/finance/ExchangeRatePromptModal.tsx', 'utf8');
+  assert.match(promptSrc, /What exchange rate should we use\?/);
+
+  const piSrc = fs.readFileSync('src/components/finance/PurchaseInvoiceManager.tsx', 'utf8');
+  assert.doesNotMatch(piSrc, /Missing Approved BCA_SELL FX Rate/);
+  assert.match(piSrc, /useExchangeRatePrompt/);
+
+  for (const file of [
+    'src/pages/PurchaseOrders.tsx',
+    'src/components/SalesOrderForm.tsx',
+    'src/pages/SalesOrders.tsx',
+    'src/components/finance/ReceiptVoucherManager.tsx',
+    'src/components/finance/PaymentVoucherManager.tsx',
+    'src/components/finance/ExpenseManager.tsx',
+    'src/components/finance/FundTransferManager.tsx',
+  ]) {
+    assert.match(fs.readFileSync(file, 'utf8'), /useExchangeRatePrompt/, `${file} must wire useExchangeRatePrompt`);
+  }
+
+  // No silent reporting-rate fallback in ReceiptVoucherManager or ExpenseManager
+  assert.doesNotMatch(fs.readFileSync('src/components/finance/ReceiptVoucherManager.tsx', 'utf8'), /await getReportingUsdRate\(\)/);
+  assert.doesNotMatch(fs.readFileSync('src/components/finance/ExpenseManager.tsx', 'utf8'), /await getReportingUsdRate\(\)/);
+
+  // fxRateService historical-date protection: open.er-api latest fallback only runs when requestedDate >= today
+  const serviceSrc = fs.readFileSync('src/services/fxRateService.ts', 'utf8');
+  assert.match(serviceSrc, /if \(requestedDate >= today\)/);
+  assert.match(serviceSrc, /rateType: 'MID'/);
+
+  // BankReconciliationEnhanced requires explicit record_exchange_rate > 1 for USD lines
+  const bankReconSrc = fs.readFileSync('src/components/finance/BankReconciliationEnhanced.tsx', 'utf8');
+  assert.match(bankReconSrc, /name="record_exchange_rate"/);
 });

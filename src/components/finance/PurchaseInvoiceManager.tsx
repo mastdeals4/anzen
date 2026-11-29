@@ -23,6 +23,8 @@ import { useAuth } from '../../contexts/AuthContext';
 import { useLanguage } from '../../contexts/LanguageContext';
 import { uploadOptimizedFile } from '../../services/storage/uploadOptimizationService';
 import { emitErpSync } from '../../utils/erpSyncBus';
+import { fetchDynamicFxReferenceBundle } from '../../services/fxRateService';
+import { useExchangeRatePrompt } from './ExchangeRatePromptModal';
 
 interface Supplier {
   id: string;
@@ -160,8 +162,10 @@ export function PurchaseInvoiceManager({ canManage, onPayInvoice, initialViewInv
   const [searchTerm, setSearchTerm] = useState('');
   const [uploading, setUploading] = useState(false);
   const [editingInvoice, setEditingInvoice] = useState<PurchaseInvoice | null>(null);
-  const [approvedFxRate, setApprovedFxRate] = useState<{ id: string; rate: number; effective_date: string } | null>(null);
+  const [approvedFxRate, setApprovedFxRate] = useState<{ id: string; rate: number; effective_date: string; source?: string; rateType?: string } | null>(null);
   const [fxRateStatus, setFxRateStatus] = useState<'idle' | 'loading' | 'found' | 'missing'>('idle');
+  const [rateExplicitlyConfirmed, setRateExplicitlyConfirmed] = useState(false);
+  const { askForExchangeRate, exchangeRatePromptElement } = useExchangeRatePrompt();
   const [deleting, setDeleting] = useState(false);
   const [receivingOpen, setReceivingOpen] = useState(false);
   const [receivingItem, setReceivingItem] = useState<PurchaseInvoiceItem | null>(null);
@@ -235,29 +239,27 @@ export function PurchaseInvoiceManager({ canManage, onPayInvoice, initialViewInv
     }
     let cancelled = false;
     setFxRateStatus('loading');
-    supabase
-      .from('fx_exchange_rates')
-      .select('id, rate, effective_date')
-      .eq('from_currency', formData.currency.toUpperCase())
-      .eq('to_currency', 'IDR')
-      .eq('rate_type', 'BCA_SELL')
-      .eq('approval_status', 'approved')
-      .lte('effective_date', formData.invoice_date)
-      .order('effective_date', { ascending: false })
-      .order('approved_at', { ascending: false })
-      .limit(1)
-      .then(({ data, error }) => {
-        if (cancelled) return;
-        const row = !error && data && data[0] ? data[0] : null;
-        if (row && Number(row.rate) > 0) {
-          setApprovedFxRate({ id: row.id, rate: Number(row.rate), effective_date: row.effective_date });
-          setFxRateStatus('found');
-          setFormData(prev => ({ ...prev, exchange_rate: Number(row.rate) }));
-        } else {
-          setApprovedFxRate(null);
-          setFxRateStatus('missing');
-        }
-      });
+    fetchDynamicFxReferenceBundle({
+      fromCurrency: formData.currency,
+      toCurrency: 'IDR',
+      date: formData.invoice_date,
+    }).then((bundle) => {
+      if (cancelled) return;
+      const suggested = bundle.sell || bundle.confirmedClosing || bundle.mid;
+      if (suggested && suggested.rate > 0) {
+        setApprovedFxRate({
+          id: suggested.id || suggested.provider,
+          rate: suggested.rate,
+          effective_date: suggested.effectiveDate,
+          source: suggested.providerLabel,
+          rateType: suggested.rateType,
+        });
+        setFxRateStatus('found');
+      } else {
+        setApprovedFxRate(null);
+        setFxRateStatus('missing');
+      }
+    });
     return () => { cancelled = true; };
   }, [modalOpen, editingInvoice, formData.currency, formData.invoice_date]);
 
@@ -958,17 +960,24 @@ export function PurchaseInvoiceManager({ canManage, onPayInvoice, initialViewInv
       return;
     }
 
-    // Validate exchange rate for foreign currency
+    // Validate & confirm exchange rate for foreign currency (no BCA dependency)
+    let resolvedExchangeRate = formData.exchange_rate;
     if (formData.currency !== 'IDR') {
-      if (!editingInvoice && fxRateStatus === 'missing') {
-        showToast({
-          type: 'error',
-          title: 'Missing Approved BCA_SELL FX Rate',
-          message: `Missing approved BCA_SELL FX rate for ${formData.currency} on or before ${formData.invoice_date}. Please add and approve one in FX Exchange Rates before posting.`,
+      if (!editingInvoice && (!rateExplicitlyConfirmed || resolvedExchangeRate <= 1)) {
+        const prompted = await askForExchangeRate({
+          fromCurrency: formData.currency,
+          toCurrency: 'IDR',
+          transactionDate: formData.invoice_date,
+          defaultRateType: 'SELL',
+          contextLabel: 'Purchase Invoice',
+          initialRate: resolvedExchangeRate > 1 ? resolvedExchangeRate : null,
         });
-        return;
+        if (!prompted) return;
+        resolvedExchangeRate = prompted.rate;
+        setFormData(prev => ({ ...prev, exchange_rate: prompted.rate }));
+        setRateExplicitlyConfirmed(true);
       }
-      if (formData.exchange_rate <= 1) {
+      if (resolvedExchangeRate <= 1) {
         showToast({ type: 'error', title: 'Error', message: `Please enter a valid exchange rate for ${formData.currency}` });
         return;
       }
@@ -1033,7 +1042,7 @@ export function PurchaseInvoiceManager({ canManage, onPayInvoice, initialViewInv
         invoice_date: formData.invoice_date,
         due_date: formData.due_date || null,
         currency: formData.currency,
-        exchange_rate: formData.exchange_rate,
+        exchange_rate: formData.currency === 'IDR' ? 1 : resolvedExchangeRate,
         subtotal: totals.subtotal,
         tax_amount: totals.ppnAmount,
         stamp_duty_amount: totals.stampDutyAmount,
@@ -1677,25 +1686,45 @@ export function PurchaseInvoiceManager({ canManage, onPayInvoice, initialViewInv
                   className={FLOAT_INPUT} />
               </FloatingField>
 
-              {formData.currency === 'USD' && (
-                <FloatingField label={`${t('purchaseInvoices.exchangeRate', 'Rate')} (USD)`} required span={4} filled={!!formData.exchange_rate}>
-                  <input name="exchange_rate" aria-label="15750" type="number" value={formData.exchange_rate}
-                    onChange={(e) => setFormData({ ...formData, exchange_rate: parseFloat(e.target.value) || 1 })}
-                    min="1" step="0.01" required placeholder="15750"
-                    readOnly={!editingInvoice && fxRateStatus === 'found'}
+              {formData.currency !== 'IDR' && (
+                <FloatingField label={`${t('purchaseInvoices.exchangeRate', 'Rate')} (${formData.currency})`} required span={4} filled={!!formData.exchange_rate}>
+                  <input name="exchange_rate" aria-label="Exchange Rate" type="number" value={formData.exchange_rate}
+                    onChange={(e) => {
+                      setFormData({ ...formData, exchange_rate: parseFloat(e.target.value) || 1 });
+                      setRateExplicitlyConfirmed(true);
+                    }}
+                    min="1" step="0.01" required placeholder="18263"
                     className={FLOAT_INPUT + ' !text-right !font-mono'} />
                 </FloatingField>
               )}
 
-              {!editingInvoice && formData.currency !== 'IDR' && fxRateStatus === 'found' && approvedFxRate && (
-                <div className="col-span-12 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs text-emerald-800">
-                  Using approved <strong>BCA_SELL</strong> FX rate: Rp {approvedFxRate.rate.toLocaleString('id-ID')} (effective {approvedFxRate.effective_date}).
-                </div>
-              )}
-
-              {!editingInvoice && formData.currency !== 'IDR' && fxRateStatus === 'missing' && (
-                <div className="col-span-12 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
-                  <strong>Missing approved BCA_SELL FX rate</strong> for {formData.currency} on or before {formData.invoice_date}. Unapproved manual rates are not permitted — please submit and approve a rate in FX Exchange Rates first.
+              {!editingInvoice && formData.currency !== 'IDR' && (
+                <div className="col-span-12 rounded-md border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs text-blue-800 flex items-center justify-between gap-2">
+                  <span>
+                    {fxRateStatus === 'found' && approvedFxRate
+                      ? <>Reference {approvedFxRate.rateType || 'MID'}: <strong>Rp {approvedFxRate.rate.toLocaleString('id-ID')}</strong> ({approvedFxRate.source || 'Reference'}, {approvedFxRate.effective_date})</>
+                      : `Enter or confirm the actual ${formData.currency}/IDR rate for ${formData.invoice_date}.`}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await askForExchangeRate({
+                        fromCurrency: formData.currency,
+                        toCurrency: 'IDR',
+                        transactionDate: formData.invoice_date,
+                        defaultRateType: 'SELL',
+                        contextLabel: 'Purchase Invoice',
+                        initialRate: formData.exchange_rate > 1 ? formData.exchange_rate : null,
+                      });
+                      if (res) {
+                        setFormData(prev => ({ ...prev, exchange_rate: res.rate }));
+                        setRateExplicitlyConfirmed(true);
+                      }
+                    }}
+                    className="px-2.5 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded font-semibold shrink-0"
+                  >
+                    Choose / Confirm Rate
+                  </button>
                 </div>
               )}
 
@@ -2438,6 +2467,7 @@ export function PurchaseInvoiceManager({ canManage, onPayInvoice, initialViewInv
         </Modal>
       )}
 
+      {exchangeRatePromptElement}
     </div>
   );
 }

@@ -13,6 +13,7 @@ import { CustomerPriceHistoryCard } from './pricing/CustomerPriceHistoryCard';
 import { FloatingField, FLOAT_INPUT, FLOAT_TEXTAREA } from './finance/FloatingField';
 import { SapRow } from './finance/SapLayout';
 import { uploadOptimizedFile } from '../services/storage/uploadOptimizationService';
+import { useExchangeRatePrompt } from './finance/ExchangeRatePromptModal';
 
 interface Customer {
   id: string;
@@ -104,6 +105,7 @@ interface SalesOrderFormProps {
 export default function SalesOrderForm({ existingOrder, prefill, onSuccess, onCancel }: SalesOrderFormProps) {
   const { user } = useAuth();
   const { t } = useLanguage();
+  const { askForExchangeRate, exchangeRatePromptElement } = useExchangeRatePrompt();
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [stockInfo, setStockInfo] = useState<Record<string, StockInfo>>({});
@@ -510,18 +512,24 @@ export default function SalesOrderForm({ existingOrder, prefill, onSuccess, onCa
       'cancelled',
     ].includes(existingOrder.status);
 
-    // Prevent inconsistent approval: IDR SO with quoted USD prices requires commercial FX rate before approval
-    if ((wasApproved || submitForApproval) && formData.currency === 'IDR') {
-      const hasQuotedUsd = items.some(item => item.quoted_usd_unit_price != null && Number(item.quoted_usd_unit_price) > 0);
-      const hasRate = formData.commercial_usd_to_idr_rate != null && Number(formData.commercial_usd_to_idr_rate) > 0;
-      if (hasQuotedUsd && !hasRate) {
-        showToast({
-          type: 'error',
-          title: 'FX Rate Required',
-          message: 'Set the commercial USD→IDR exchange rate before approving this Sales Order.',
-        });
-        return;
-      }
+    // Prompt for actual exchange rate whenever foreign currency or USD quote lacks a captured rate
+    let resolvedCommercialRate = formData.commercial_usd_to_idr_rate;
+    const hasQuotedUsd = items.some(item => item.quoted_usd_unit_price != null && Number(item.quoted_usd_unit_price) > 0);
+    const needsRatePrompt =
+      (formData.currency !== 'IDR' || (formData.currency === 'IDR' && hasQuotedUsd && (wasApproved || submitForApproval))) &&
+      (!resolvedCommercialRate || Number(resolvedCommercialRate) <= 1);
+    if (needsRatePrompt) {
+      const prompted = await askForExchangeRate({
+        fromCurrency: formData.currency === 'IDR' ? 'USD' : formData.currency,
+        toCurrency: 'IDR',
+        transactionDate: formData.so_date,
+        defaultRateType: 'BUY',
+        contextLabel: 'Sales Order',
+        initialRate: null,
+      });
+      if (!prompted) return;
+      resolvedCommercialRate = prompted.rate;
+      setFormData(prev => ({ ...prev, commercial_usd_to_idr_rate: prompted.rate }));
     }
 
     if (wasApproved && existingOrder) {
@@ -618,7 +626,7 @@ export default function SalesOrderForm({ existingOrder, prefill, onSuccess, onCa
             customer_po_file_url: poFileUrl,
             so_date: formData.so_date,
             currency: formData.currency,
-            commercial_usd_to_idr_rate: formData.commercial_usd_to_idr_rate || null,
+            commercial_usd_to_idr_rate: resolvedCommercialRate || null,
             expected_delivery_date: formData.expected_delivery_date || null,
             notes: formData.notes || null,
             status: newStatus,
@@ -696,7 +704,7 @@ export default function SalesOrderForm({ existingOrder, prefill, onSuccess, onCa
             customer_po_file_url: poFileUrl,
             so_date: formData.so_date,
             currency: formData.currency,
-            commercial_usd_to_idr_rate: formData.commercial_usd_to_idr_rate || null,
+            commercial_usd_to_idr_rate: resolvedCommercialRate || null,
             expected_delivery_date: formData.expected_delivery_date || null,
             notes: formData.notes || null,
             status: submitForApproval ? 'pending_approval' : 'draft',
@@ -1083,6 +1091,7 @@ export default function SalesOrderForm({ existingOrder, prefill, onSuccess, onCa
               : t('salesOrders.submitForApproval')}
         </button>
       </div>
+      {exchangeRatePromptElement}
     </form>
   );
 }

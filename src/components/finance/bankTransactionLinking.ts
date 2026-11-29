@@ -86,9 +86,6 @@ export function canonicalBankReconciliationStatus(
 }
 
 export function isAvailableTransaction(line: BankTransactionLine) {
-  if (line.manually_unlinked) {
-    return false;
-  }
   if (line.reconciliation_status === 'matched') {
     return false;
   }
@@ -104,9 +101,11 @@ export function isAvailableTransaction(line: BankTransactionLine) {
     return false;
   }
 
-  // Authoritative check: if remaining amount > epsilon and not fully matched, line is available for allocation
+  // Authoritative check: if remaining amount > epsilon and not fully matched, line is available
+  // for manual linking/relinking (regardless of `manually_unlinked` or `unrecorded` status).
   return (
     (line.reconciliation_status === 'partially_reconciled' ||
+      line.reconciliation_status === 'unrecorded' ||
       canonicalBankReconciliationStatus(bankAmount, allocatedAmount) !== 'matched') &&
     Number(remainingAmount) > BANK_ALLOCATION_EPSILON
   );

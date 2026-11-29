@@ -24,6 +24,7 @@ import { resolveStorageUrlCached } from '../utils/signedUrlCache';
 import { FloatingField, FLOAT_TEXTAREA } from '../components/finance/FloatingField';
 import { SapRow } from '../components/finance/SapLayout';
 import { useErpSyncListener, emitErpSync } from '../utils/erpSyncBus';
+import { useExchangeRatePrompt } from '../components/finance/ExchangeRatePromptModal';
 
 interface Customer {
   id: string;
@@ -112,6 +113,7 @@ export default function SalesOrders() {
   const { t } = useLanguage();
   const { dateRange } = useFinance();
   const [activeTab, setActiveTab] = useState<'active' | 'archived' | 'fx_backfill'>('active');
+  const { askForExchangeRate, exchangeRatePromptElement } = useExchangeRatePrompt();
   const [expandedOrderIds, setExpandedOrderIds] = useState<Set<string>>(new Set());
   const toggleExpandOrder = (id: string) => {
     setExpandedOrderIds(prev => {
@@ -716,17 +718,25 @@ export default function SalesOrders() {
       if (!user) throw new Error('Not authenticated');
 
       const targetOrder = salesOrders.find(o => o.id === orderId);
-      if (targetOrder && targetOrder.currency === 'IDR' && (targetOrder.commercial_usd_to_idr_rate == null || targetOrder.commercial_usd_to_idr_rate <= 0)) {
+      if (targetOrder && (targetOrder.commercial_usd_to_idr_rate == null || targetOrder.commercial_usd_to_idr_rate <= 0)) {
         const hasQuotedUsd = targetOrder.sales_order_items?.some(
           (item: any) => item.quoted_usd_unit_price != null && Number(item.quoted_usd_unit_price) > 0
         );
-        if (hasQuotedUsd) {
-          showToast({
-            type: 'error',
-            title: 'FX Rate Required',
-            message: 'Set the commercial USD→IDR exchange rate before approving this Sales Order.',
+        if (targetOrder.currency !== 'IDR' || hasQuotedUsd) {
+          const prompted = await askForExchangeRate({
+            fromCurrency: targetOrder.currency === 'IDR' ? 'USD' : targetOrder.currency,
+            toCurrency: 'IDR',
+            transactionDate: targetOrder.so_date,
+            defaultRateType: 'BUY',
+            contextLabel: `Sales Order ${targetOrder.so_number}`,
+            initialRate: null,
           });
-          return;
+          if (!prompted) return;
+          const { error: rateErr } = await supabase
+            .from('sales_orders')
+            .update({ commercial_usd_to_idr_rate: prompted.rate })
+            .eq('id', targetOrder.id);
+          if (rateErr) throw rateErr;
         }
       }
 
@@ -1867,6 +1877,7 @@ export default function SalesOrders() {
         />
       )}
 
+      {exchangeRatePromptElement}
       </div>
     </Layout>
   );

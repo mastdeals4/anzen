@@ -18,6 +18,7 @@ import { FinanceActionButton, FinanceBadge } from './FinanceUI';
 import { useFinance } from '../../contexts/FinanceContext';
 import { unlinkBankStatementLine } from '../../services/financeCommands';
 import { useErpSyncListener, emitErpSync } from '../../utils/erpSyncBus';
+import { useExchangeRatePrompt } from './ExchangeRatePromptModal';
 
 interface FundTransfer {
   id: string;
@@ -116,6 +117,7 @@ export function FundTransferManager({
 }: FundTransferManagerProps) {
   const { t } = useLanguage();
   const { dateRange } = useFinance();
+  const { askForExchangeRate, exchangeRatePromptElement } = useExchangeRatePrompt();
   const [transfers, setTransfers] = useState<FundTransfer[]>([]);
   const [bankAccounts, setBankAccounts] = useState<BankAccount[]>([]);
   const [fromBankStatements, setFromBankStatements] = useState<BankStatementLine[]>([]);
@@ -1152,9 +1154,40 @@ export function FundTransferManager({
             {/* Row C: To Amount + optional bank statement links */}
             <SapRow>
               <FloatingField label={`To (${getToCurrency()})`} required span={4 as 3|4|6|8|12} filled={formData.to_amount > 0}
-                right={getFromCurrency() !== getToCurrency() && formData.from_amount > 0 && formData.to_amount > 0 ? (
-                  <span className="text-[9px] text-gray-500">
-                    1 USD = {(getFromCurrency() === 'USD' ? formData.to_amount / formData.from_amount : formData.from_amount / formData.to_amount).toLocaleString('id-ID', { maximumFractionDigits: 2 })}
+                right={getFromCurrency() !== getToCurrency() ? (
+                  <span className="inline-flex items-center gap-1.5 text-[9px] text-gray-500">
+                    {formData.from_amount > 0 && formData.to_amount > 0 && (
+                      <span>
+                        1 USD = {(getFromCurrency() === 'USD' ? formData.to_amount / formData.from_amount : formData.from_amount / formData.to_amount).toLocaleString('id-ID', { maximumFractionDigits: 2 })}
+                      </span>
+                    )}
+                    {!viewOnly && !isAccountingLocked && formData.from_amount > 0 && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const fromCcy = getFromCurrency();
+                          const toCcy = getToCurrency();
+                          const fc = fromCcy !== 'IDR' ? fromCcy : toCcy;
+                          const res = await askForExchangeRate({
+                            fromCurrency: fc,
+                            toCurrency: 'IDR',
+                            transactionDate: formData.transfer_date,
+                            defaultRateType: fromCcy === 'USD' ? 'BUY' : 'SELL',
+                            contextLabel: 'Fund Transfer Conversion',
+                            initialRate: calculateExchangeRate(),
+                          });
+                          if (res) {
+                            const computedTo = fromCcy !== 'IDR'
+                              ? Math.round(formData.from_amount * res.rate * 100) / 100
+                              : Math.round((formData.from_amount / res.rate) * 100) / 100;
+                            setFormData(prev => ({ ...prev, to_amount: computedTo }));
+                          }
+                        }}
+                        className="px-1.5 py-0.5 bg-blue-50 text-blue-700 border border-blue-200 rounded font-semibold hover:bg-blue-100"
+                      >
+                        Choose Rate
+                      </button>
+                    )}
                   </span>
                 ) : null}>
                 <MoneyInput decimal value={formData.to_amount}
@@ -1455,6 +1488,7 @@ export function FundTransferManager({
           </div>
         </FinanceModal>
       )}
+      {exchangeRatePromptElement}
     </>
   );
 }

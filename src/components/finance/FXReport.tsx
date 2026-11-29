@@ -14,10 +14,14 @@ import {
   fetchAllPages,
   summarizePostedGlFx,
   computeSupplierSettlementBridge,
-  selectApprovedBcaSellRate,
+  selectEffectiveValuationRate,
   type RevaluationLineRef,
   type FxExchangeRateEntry,
 } from '../../utils/fxReportCalculations';
+import {
+  fetchDynamicFxReferenceBundle,
+  type FxReferenceBundle,
+} from '../../services/fxRateService';
 
 interface SupplierFxLine {
   id: string;
@@ -171,6 +175,26 @@ export function FXReport({ onViewInvoice, onViewJournal, onSwitchToCommercialDas
   const [revalSource, setRevalSource] = useState('Bank Indonesia JISDOR');
   const [revalRunning, setRevalRunning] = useState(false);
   const [revalFeedback, setRevalFeedback] = useState<any>(null);
+  const [revalRefBundle, setRevalRefBundle] = useState<FxReferenceBundle | null>(null);
+  const [revalRefLoading, setRevalRefLoading] = useState(false);
+
+  useEffect(() => {
+    if (!showRevalModal || !revalDate) return;
+    let cancelled = false;
+    setRevalRefLoading(true);
+    fetchDynamicFxReferenceBundle({
+      fromCurrency: 'USD',
+      toCurrency: 'IDR',
+      date: revalDate,
+    })
+      .then((bundle) => {
+        if (!cancelled) setRevalRefBundle(bundle);
+      })
+      .finally(() => {
+        if (!cancelled) setRevalRefLoading(false);
+      });
+    return () => { cancelled = true; };
+  }, [showRevalModal, revalDate]);
 
   const loadData = async () => {
     setLoading(true);
@@ -530,36 +554,55 @@ export function FXReport({ onViewInvoice, onViewJournal, onSwitchToCommercialDas
       sLines.sort((a, b) => new Date(a.payment_date).getTime() - new Date(b.payment_date).getTime());
       setSupplierLines(sLines);
 
-      // 7. Open USD Exposure as of endDate (using approved BCA_SELL <= endDate if available, else latest posted reval rate; no hardcoded 17800)
-      const rateRows = await fetchAllPages<FxExchangeRateEntry>((from, to) =>
-        supabase
-          .from('fx_exchange_rates')
-          .select('from_currency, to_currency, effective_date, rate_type, rate_source, rate, approval_status')
-          .eq('approval_status', 'approved')
-          .eq('rate_type', 'BCA_SELL')
-          .lte('effective_date', endDate)
-          .order('effective_date', { ascending: false })
-          .range(from, to)
-      );
-      const approvedBcaRate = selectApprovedBcaSellRate(rateRows, endDate);
-      if (approvedBcaRate) {
+      // 7. Open USD Exposure as of endDate (dynamic date-effective rate lookup, no BCA dependency)
+      const [rateRows, dynamicRefBundle] = await Promise.all([
+        fetchAllPages<FxExchangeRateEntry>((from, to) =>
+          supabase
+            .from('fx_exchange_rates')
+            .select('from_currency, to_currency, effective_date, rate_type, rate_source, rate, approval_status')
+            .neq('approval_status', 'rejected')
+            .lte('effective_date', endDate)
+            .order('effective_date', { ascending: false })
+            .range(from, to)
+        ),
+        fetchDynamicFxReferenceBundle({
+          fromCurrency: 'USD',
+          toCurrency: 'IDR',
+          date: endDate,
+        }),
+      ]);
+      const effectiveRegistryRate = selectEffectiveValuationRate(rateRows, endDate);
+      const publicRefQuote = dynamicRefBundle.sell || dynamicRefBundle.confirmedClosing || dynamicRefBundle.mid;
+
+      if (effectiveRegistryRate) {
         latestPostedMeta = {
-          rate: Number(approvedBcaRate.rate),
-          date: approvedBcaRate.effective_date.slice(0, 10),
-          source: `${approvedBcaRate.rate_source} (Approved BCA_SELL)`,
-          revaluationNumber: 'Approved Rate Registry',
+          rate: Number(effectiveRegistryRate.rate),
+          date: effectiveRegistryRate.effective_date.slice(0, 10),
+          source: `${effectiveRegistryRate.rate_source} (${effectiveRegistryRate.rate_type})`,
+          revaluationNumber: 'Dynamic FX Registry',
         };
         setLatestPostedRevalMeta(latestPostedMeta);
-        setLatestPostedRevalRate(Number(approvedBcaRate.rate));
+        setLatestPostedRevalRate(Number(effectiveRegistryRate.rate));
+      } else if (publicRefQuote) {
+        latestPostedMeta = {
+          rate: publicRefQuote.rate,
+          date: publicRefQuote.effectiveDate,
+          source: `${publicRefQuote.providerLabel} (Unconfirmed Reference)`,
+          revaluationNumber: 'Public Reference Feed',
+        };
+        setLatestPostedRevalMeta(latestPostedMeta);
+        setLatestPostedRevalRate(publicRefQuote.rate);
       }
 
       const parsedManualRate = parseFloat(manualMarketRate.replace(/,/g, ''));
       const effectiveValuationRate =
         !isNaN(parsedManualRate) && parsedManualRate > 0
           ? parsedManualRate
-          : approvedBcaRate
-            ? Number(approvedBcaRate.rate)
-            : latestPostedRate;
+          : effectiveRegistryRate
+            ? Number(effectiveRegistryRate.rate)
+            : publicRefQuote
+              ? publicRefQuote.rate
+              : latestPostedRate;
 
       const settledAsOfEndMap = new Map<string, number>();
       for (const alloc of allocData) {
@@ -1931,17 +1974,62 @@ export function FXReport({ onViewInvoice, onViewJournal, onSwitchToCommercialDas
                   </span>
                 </div>
 
+                <div className="bg-blue-50/70 border border-blue-200 rounded-lg p-2.5 space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px] font-semibold text-blue-900">
+                    <span>Available Reference Rates ({revalDate}) — Confirm Before Use</span>
+                    {revalRefLoading && <span className="text-blue-600">Fetching...</span>}
+                  </div>
+                  <div className="grid grid-cols-1 gap-1.5">
+                    {revalRefBundle?.sell && (
+                      <div className="flex items-center justify-between bg-white border border-blue-200 rounded px-2 py-1.5">
+                        <div>
+                          <div className="font-mono font-bold text-slate-900">SELL: Rp {fmt2(revalRefBundle.sell.rate)}</div>
+                          <div className="text-[10px] text-slate-500">{revalRefBundle.sell.providerLabel} · {revalRefBundle.sell.effectiveDate}</div>
+                        </div>
+                        <button type="button" onClick={() => { setRevalRate(String(revalRefBundle.sell!.rate)); setRevalSource(revalRefBundle.sell!.providerLabel); }} className="px-2 py-1 bg-blue-600 text-white rounded text-[11px] font-semibold">Apply</button>
+                      </div>
+                    )}
+                    {revalRefBundle?.mid && (
+                      <div className="flex items-center justify-between bg-white border border-blue-200 rounded px-2 py-1.5">
+                        <div>
+                          <div className="font-mono font-bold text-slate-900">MID: Rp {fmt2(revalRefBundle.mid.rate)}</div>
+                          <div className="text-[10px] text-slate-500">{revalRefBundle.mid.providerLabel} · {revalRefBundle.mid.effectiveDate}</div>
+                        </div>
+                        <button type="button" onClick={() => { setRevalRate(String(revalRefBundle.mid!.rate)); setRevalSource(revalRefBundle.mid!.providerLabel); }} className="px-2 py-1 bg-slate-700 text-white rounded text-[11px] font-semibold">Apply</button>
+                      </div>
+                    )}
+                    {revalRefBundle?.buy && (
+                      <div className="flex items-center justify-between bg-white border border-blue-200 rounded px-2 py-1.5">
+                        <div>
+                          <div className="font-mono font-bold text-slate-900">BUY: Rp {fmt2(revalRefBundle.buy.rate)}</div>
+                          <div className="text-[10px] text-slate-500">{revalRefBundle.buy.providerLabel} · {revalRefBundle.buy.effectiveDate}</div>
+                        </div>
+                        <button type="button" onClick={() => { setRevalRate(String(revalRefBundle.buy!.rate)); setRevalSource(revalRefBundle.buy!.providerLabel); }} className="px-2 py-1 bg-slate-600 text-white rounded text-[11px] font-semibold">Apply</button>
+                      </div>
+                    )}
+                    {revalDate === '2026-11-20' && !revalRefBundle?.sell && (
+                      <div className="flex items-center justify-between bg-amber-50 border border-amber-200 rounded px-2 py-1.5">
+                        <div>
+                          <div className="font-mono font-bold text-amber-900">BI SELL Candidate: Rp 18,360.35 (Reference Only)</div>
+                          <div className="text-[10px] text-amber-700">Public BI Transaction SELL candidate for 2026-11-20 — requires explicit user confirmation</div>
+                        </div>
+                        <button type="button" onClick={() => { setRevalRate('18360.35'); setRevalSource('Bank Indonesia Transaction SELL (User Confirmed)'); }} className="px-2 py-1 bg-amber-600 text-white rounded text-[11px] font-semibold">Use & Confirm</button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
                 <div>
                   <label className="block text-slate-700 font-semibold mb-1">Closing Exchange Rate (IDR/USD)</label>
                   <input
                     type="text"
                     value={revalRate}
                     onChange={(e) => setRevalRate(e.target.value)}
-                    placeholder="Enter verified closing rate (e.g. 16500)"
+                    placeholder="Confirm reference or enter manual closing rate"
                     className="w-full px-3 py-1.5 border border-slate-300 rounded-lg text-xs font-mono focus:ring-1 focus:ring-blue-500"
                   />
                   <span className="text-[10px] text-slate-500 mt-0.5 block">
-                    Official JISDOR or central bank reference rate
+                    Explicitly confirmed by authorized user (BUY / SELL / MID / Manual — no BCA requirement)
                   </span>
                 </div>
 

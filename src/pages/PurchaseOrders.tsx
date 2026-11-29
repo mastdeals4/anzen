@@ -17,6 +17,7 @@ import { FinanceActionButton } from '../components/finance/FinanceUI';
 import { FloatingField, FLOAT_INPUT, FLOAT_TEXTAREA } from '../components/finance/FloatingField';
 import { SapRow } from '../components/finance/SapLayout';
 import { useErpSyncListener, emitErpSync } from '../utils/erpSyncBus';
+import { useExchangeRatePrompt } from '../components/finance/ExchangeRatePromptModal';
 
 interface Supplier {
   id: string;
@@ -92,6 +93,7 @@ export default function PurchaseOrders() {
   const { t } = useLanguage();
   const { dateRange } = useFinance();
   const { setCurrentPage, setNavigationData } = useNavigation();
+  const { askForExchangeRate, exchangeRatePromptElement } = useExchangeRatePrompt();
   const [purchaseOrders, setPurchaseOrders] = useState<PurchaseOrder[]>([]);
   const [filteredPOs, setFilteredPOs] = useState<PurchaseOrder[]>([]);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
@@ -446,10 +448,26 @@ export default function PurchaseOrders() {
     }
 
     try {
+      let resolvedExchangeRate = formData.currency === 'IDR' ? 1 : Number(formData.exchange_rate || 0);
+      if (formData.currency !== 'IDR' && resolvedExchangeRate <= 1) {
+        const prompted = await askForExchangeRate({
+          fromCurrency: formData.currency,
+          toCurrency: 'IDR',
+          transactionDate: formData.po_date,
+          defaultRateType: 'SELL',
+          contextLabel: 'Purchase Order',
+          initialRate: null,
+        });
+        if (!prompted) return;
+        resolvedExchangeRate = prompted.rate;
+        setFormData(prev => ({ ...prev, exchange_rate: prompted.rate }));
+      }
+
       const { subtotal, tax, total } = calculateTotals();
 
       const poData = {
         ...formData,
+        exchange_rate: resolvedExchangeRate,
         subtotal,
         tax_amount: tax,
         total_amount: total,
@@ -1147,6 +1165,7 @@ export default function PurchaseOrders() {
             companyProfile={(selectedPO as any).company_snapshot ?? undefined}
           />
         )}
+        {exchangeRatePromptElement}
       </div>
     </Layout>
   );

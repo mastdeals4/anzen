@@ -23,6 +23,7 @@ import {
   unlinkBankTransaction,
 } from './bankTransactionLinking';
 import { FinanceDocumentAttachments, uploadFinanceDocuments } from './FinanceDocumentAttachments';
+import { useExchangeRatePrompt } from './ExchangeRatePromptModal';
 import { useFinance } from '../../contexts/FinanceContext';
 import { VoucherBankLinkIndicator } from './VoucherBankLinkIndicator';
 import { FloatingField, FLOAT_INPUT, FLOAT_TEXTAREA } from './FloatingField';
@@ -278,6 +279,7 @@ export function PaymentVoucherManager({
   embeddedModalOnly,
   onCloseEmbedded,
 }: PaymentVoucherManagerProps) {
+  const { askForExchangeRate, exchangeRatePromptElement } = useExchangeRatePrompt();
   const { profile } = useAuth();
   const { t } = useLanguage();
   const { dateRange } = useFinance();
@@ -1690,10 +1692,21 @@ export function PaymentVoucherManager({
       );
       return;
     }
-      if (isCrossCurrency && formData.exchange_rate <= 0) {
-        alert(`Cross-currency payment requires a positive exchange rate. Please enter the rate in the Currency Conversion panel.`);
-        return;
-      }
+    let promptedRate: number | null = null;
+    if (isCrossCurrency && formData.exchange_rate <= 0) {
+      const targetCcy = invoiceCurrency !== 'IDR' ? invoiceCurrency : (selectedBank?.currency || 'USD');
+      const res = await askForExchangeRate({
+        fromCurrency: targetCcy,
+        toCurrency: 'IDR',
+        transactionDate: formData.voucher_date,
+        defaultRateType: 'SELL',
+        contextLabel: 'Supplier Payment Voucher',
+        initialRate: null,
+      });
+      if (!res) return;
+      promptedRate = res.rate;
+      setFormData(prev => ({ ...prev, exchange_rate: res.rate }));
+    }
 
       // Validate discount reasons
       for (const alloc of allocations) {
@@ -1707,7 +1720,7 @@ export function PaymentVoucherManager({
     try {
       const { data: { user } } = await supabase.auth.getUser();
       if (!user) throw new Error('Not authenticated');
-      const effectiveExchangeRate = isCrossCurrency ? formData.exchange_rate : 1;
+      const effectiveExchangeRate = isCrossCurrency ? (promptedRate ?? formData.exchange_rate) : 1;
       const uploadedUrls = uploadingFiles.length > 0
         ? await uploadFinanceDocuments(uploadingFiles, `payments/${editingVoucher?.id || 'new'}`)
         : [];
@@ -3536,6 +3549,7 @@ export function PaymentVoucherManager({
       )}
         </>
       )}
+      {exchangeRatePromptElement}
     </>
   );
 }

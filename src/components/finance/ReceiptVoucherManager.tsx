@@ -28,6 +28,7 @@ import {
   unlinkBankTransaction,
 } from './bankTransactionLinking';
 import { useErpSyncListener, emitErpSync } from '../../utils/erpSyncBus';
+import { useExchangeRatePrompt } from './ExchangeRatePromptModal';
 import { useFinance } from '../../contexts/FinanceContext';
 import { VoucherBankLinkIndicator } from './VoucherBankLinkIndicator';
 import {
@@ -174,6 +175,7 @@ export function ReceiptVoucherManager({
   const { t } = useLanguage();
   const { profile } = useAuth();
   const { dateRange } = useFinance();
+  const { askForExchangeRate, exchangeRatePromptElement } = useExchangeRatePrompt();
   const isAdmin = profile?.role === 'admin';
   const [expandedVoucherIds, setExpandedVoucherIds] = useState<Set<string>>(new Set());
   const toggleExpandVoucher = (id: string) => {
@@ -1001,9 +1003,20 @@ export function ReceiptVoucherManager({
       }
 
       const currency = (bankAccounts.find(bank => bank.id === formData.bank_account_id)?.currency || 'IDR') as 'IDR' | 'USD';
-      const exchangeRate = currency === 'IDR'
-        ? 1
-        : (formData.exchange_rate > 1 ? formData.exchange_rate : await getReportingUsdRate());
+      let exchangeRate = currency === 'IDR' ? 1 : Number(formData.exchange_rate || 0);
+      if (currency !== 'IDR' && exchangeRate <= 1) {
+        const prompted = await askForExchangeRate({
+          fromCurrency: currency,
+          toCurrency: 'IDR',
+          transactionDate: formData.voucher_date,
+          defaultRateType: 'BUY',
+          contextLabel: 'Customer Receipt Voucher',
+          initialRate: null,
+        });
+        if (!prompted) return;
+        exchangeRate = prompted.rate;
+        setFormData(prev => ({ ...prev, exchange_rate: prompted.rate }));
+      }
       const savedVoucherId = await saveReceiptVoucher(
         editMode && selectedVoucher ? selectedVoucher.id : null,
         {
@@ -2954,6 +2967,7 @@ export function ReceiptVoucherManager({
       )}
         </>
       )}
+      {exchangeRatePromptElement}
     </div>
   );
 }

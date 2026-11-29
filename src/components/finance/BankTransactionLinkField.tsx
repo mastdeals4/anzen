@@ -98,18 +98,22 @@ export function BankTransactionLinkField({
 
   const filteredTransactions = useMemo(() => {
     const query = searchTerm.trim().toLowerCase();
+    const numericQuery = query.replace(/,/g, '');
     const candidates = candidateFilter ? rankedTransactions.filter(candidateFilter) : rankedTransactions;
-    // Keep the initial picker focused. A search deliberately operates over
-    // every available bank line, so older available history stays reachable.
-    if (!query) return documentOutstanding && documentOutstanding > 0 ? candidates : candidates.slice(0, 12);
+    if (!query) return candidates;
 
     return candidates.filter((line) => [
       line.transaction_date,
       line.description,
       line.reference,
       bankLabel(line),
-      String(line.debit_amount),
-    ].some((value) => value?.toLowerCase().includes(query)));
+      String(line.debit_amount ?? ''),
+      String(line.credit_amount ?? ''),
+      String(line.remainingAmount ?? ''),
+    ].some((value) => {
+      const normalized = value?.toLowerCase() || '';
+      return normalized.includes(query) || (numericQuery.length > 0 && normalized.replace(/,/g, '').includes(numericQuery));
+    }));
   }, [searchTerm, rankedTransactions, candidateFilter]);
 
   const loadTransactions = async (open = false) => {

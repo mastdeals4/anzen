@@ -240,3 +240,52 @@ export function selectApprovedBcaSellRate(
 
   return eligible[0] ?? null;
 }
+
+/**
+ * Dynamic date-effective valuation rate selector (no BCA dependency).
+ * Prefers confirmed/approved CLOSING or SELL/MID rates on or before `cutoffDate`,
+ * and never uses rejected rates or rates dated after `cutoffDate`.
+ */
+export function selectEffectiveValuationRate(
+  rates: FxExchangeRateEntry[],
+  cutoffDate: string,
+  fromCurrency = 'USD',
+  toCurrency = 'IDR'
+): FxExchangeRateEntry | null {
+  const cutoff = cutoffDate.slice(0, 10);
+  const statusRank = (status: string) => {
+    if (status === 'approved' || status === 'confirmed') return 3;
+    if (status === 'reference') return 2;
+    if (status === 'pending') return 1;
+    return 0;
+  };
+  const typeRank = (type: string) => {
+    const t = (type || '').toUpperCase();
+    if (t === 'CLOSING') return 4;
+    if (t.includes('SELL')) return 3;
+    if (t === 'MID') return 2;
+    if (t.includes('BUY')) return 1;
+    return 0;
+  };
+
+  const eligible = rates
+    .filter(
+      (r) =>
+        r.approval_status !== 'rejected' &&
+        r.approval_status !== 'historical_recorded' &&
+        (r.from_currency || '').toUpperCase() === fromCurrency.toUpperCase() &&
+        (r.to_currency || '').toUpperCase() === toCurrency.toUpperCase() &&
+        r.effective_date &&
+        r.effective_date.slice(0, 10) <= cutoff &&
+        Number(r.rate) > 0
+    )
+    .sort((a, b) => {
+      const dateCmp = b.effective_date.slice(0, 10).localeCompare(a.effective_date.slice(0, 10));
+      if (dateCmp !== 0) return dateCmp;
+      const sCmp = statusRank(b.approval_status) - statusRank(a.approval_status);
+      if (sCmp !== 0) return sCmp;
+      return typeRank(b.rate_type) - typeRank(a.rate_type);
+    });
+
+  return eligible[0] ?? null;
+}

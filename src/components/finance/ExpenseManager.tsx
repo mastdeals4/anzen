@@ -13,13 +13,13 @@ import { SapRow, SapField, SAP_INPUT } from './SapLayout';
 import { FloatingField } from './FloatingField';
 import { useExpenseCategories } from './useExpenseCategories';
 import { BankTransactionLinkField } from './BankTransactionLinkField';
+import { useExchangeRatePrompt } from './ExchangeRatePromptModal';
 import { DoProductExpenseAllocator } from './DoProductExpenseAllocator';
 import { validateExpenseAllocations, type DoProductAllocationLine } from '../../utils/expenseAllocation';
 import { validateExpenseMandatoryTaxLinkage } from '../../utils/expenseValidation';
 import {
   approveFinanceExpense,
   editApprovedFinanceExpense,
-  getReportingUsdRate,
   linkBankStatementLine,
   saveFinanceExpense,
   unlinkBankStatementAllocation,
@@ -557,6 +557,7 @@ export function ExpenseManager({
 }: ExpenseManagerProps) {
   const { profile } = useAuth();
   const { t, language } = useLanguage();
+  const { askForExchangeRate, exchangeRatePromptElement } = useExchangeRatePrompt();
   const isAdmin = profile?.role === 'admin';
   // The database Expense Category master is the selector and posting source.
   // A newly-created active master row is available here without a deploy.
@@ -1938,9 +1939,20 @@ export function ExpenseManager({
       const transactionCurrency = normalizeCurrency(
         formData.payment_method !== null ? selectedExpenseBank?.currency : formData.transaction_currency,
       ) as 'IDR' | 'USD';
-      const exchangeRate = transactionCurrency === 'IDR'
-        ? 1
-        : (formData.exchange_rate > 1 ? formData.exchange_rate : await getReportingUsdRate());
+      let exchangeRate = transactionCurrency === 'IDR' ? 1 : Number(formData.exchange_rate || 0);
+      if (transactionCurrency !== 'IDR' && exchangeRate <= 1) {
+        const prompted = await askForExchangeRate({
+          fromCurrency: transactionCurrency,
+          toCurrency: 'IDR',
+          transactionDate: formData.expense_date,
+          defaultRateType: 'SELL',
+          contextLabel: 'Expense Entry',
+          initialRate: null,
+        });
+        if (!prompted) return;
+        exchangeRate = prompted.rate;
+        setFormData(prev => ({ ...prev, exchange_rate: prompted.rate }));
+      }
       const expenseData = {
         expense_category: formData.expense_category,
         // finance_expenses.expense_type is the legacy transaction context,
@@ -6765,6 +6777,7 @@ export function ExpenseManager({
       )}
         </>
       )}
+      {exchangeRatePromptElement}
     </div>
   );
 }
