@@ -172,6 +172,30 @@ test('2. Live read-only FX closure audit: GL 7300/4930, REV-2610-0001, rate comp
       0
     );
     assert.equal(Number(indicativeAdj.toFixed(2)), 3390061.29);
+
+    // F. Dynamic FX GL date filtering across 1-20 Nov, Full Nov, and 1 Jan-20 Nov
+    for (const [s, e, exp7300, exp4930] of [
+      ['2026-11-01', '2026-11-20', 0, 111705.2],
+      ['2026-11-01', '2026-11-30', 0, 111705.2],
+      ['2026-01-01', '2026-11-20', 266131622.2, 21993637.2],
+    ]) {
+      const { rows: fxRange } = await client.query(`
+        SELECT jel.id, jel.journal_entry_id, je.entry_number, je.entry_date::text AS entry_date,
+               je.reference_number, coa.code AS account_code, coa.name AS account_name,
+               jel.debit, jel.credit, jel.description
+        FROM public.journal_entry_lines jel
+        JOIN public.journal_entries je ON je.id = jel.journal_entry_id
+        JOIN public.chart_of_accounts coa ON coa.id = jel.account_id
+        WHERE coa.code IN ('7300', '4930')
+          AND je.is_posted = true
+          AND COALESCE(je.is_reversed, false) = false
+          AND COALESCE(je.is_cancelled, false) = false
+          AND je.entry_date BETWEEN $1::date AND $2::date
+      `, [s, e]);
+      const sumRange = summarizePostedGlFx(fxRange, revalJeSet);
+      assert.equal(Number((sumRange.realizedLoss + sumRange.unrealizedLoss).toFixed(2)), exp7300, `${s}..${e} 7300`);
+      assert.equal(Number((sumRange.realizedGain + sumRange.unrealizedGain).toFixed(2)), exp4930, `${s}..${e} 4930`);
+    }
   } finally {
     await client.end();
   }

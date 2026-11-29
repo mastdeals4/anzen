@@ -38,6 +38,7 @@ export interface CompanyProfitabilitySummary {
   reconciled_product_cogs?: number;
   gl_5100_cogs?: number;
   gl_cogs_variance?: number;
+  inventory_1130_variance?: number;
   cancelled_invoices?: {
     count: number;
     total_amount: number;
@@ -177,6 +178,7 @@ export interface ReconciledSalesProfitabilityDataset {
     batches: BatchProfitabilityRow[];
   }>;
   batchOrdersMap: Map<string, OrderSaleRow[]>;
+  postCutoffGl5100Corrections?: PostCutoffGl5100Line[];
 }
 
 // ─── Concurrency Pool Helper ─────────────────────────────────────────────────
@@ -310,8 +312,8 @@ export async function fetchCanonicalSalesProfitability(options: {
 
   onProgress?.('Fetching sales profitability summary & inventory stock...', 10);
 
-  // 1. Fetch Profitability Summary & Canonical Stock
-  const [{ data: summaryRes, error: summaryErr }, { data: stockData, error: stockErr }] =
+  // 1. Fetch Profitability Summary, Canonical Stock & Post-Cutoff GL 5100 Corrections
+  const [{ data: summaryRes, error: summaryErr }, { data: stockData, error: stockErr }, postCutoffGl5100Corrections] =
     await Promise.all([
       supabase.rpc('get_sales_profitability_summary', {
         p_start_date: startDate,
@@ -320,6 +322,7 @@ export async function fetchCanonicalSalesProfitability(options: {
       supabase
         .from('inventory_v1_stock_summary')
         .select('product_id, total_current_stock, reserved_stock, available_quantity'),
+      fetchPostCutoffGl5100Corrections(endDate),
     ]);
 
   if (summaryErr) {
@@ -536,7 +539,99 @@ export async function fetchCanonicalSalesProfitability(options: {
     unitTotals,
     productsWithBatches,
     batchOrdersMap,
+    postCutoffGl5100Corrections,
   };
+}
+
+export interface PostCutoffGl5100Line {
+  entry_number: string;
+  entry_date: string;
+  net_amount: number; // debit - credit
+  description: string;
+}
+
+export interface Gl5100CutoffBridge {
+  reconciledCogs: number;
+  postedGl5100AtCutoff: number;
+  rawVariance: number;
+  postCutoffCorrections: PostCutoffGl5100Line[];
+  postCutoffCorrectionTotal: number;
+  gl5100AfterPostCutoffCorrection: number;
+  residualAfterCorrection: number;
+  isMaterialVariance: boolean;
+  inventory1130RoundingResidual: number;
+  isInventoryRoundingOnly: boolean;
+}
+
+/**
+ * Pure bridge separating sales-period FIFO COGS, GL 5100 posted by cutoff,
+ * later-posted correcting journals (e.g. JE2611-0509), and rounding residuals.
+ */
+export function computeGl5100CutoffBridge(
+  company: Pick<
+    CompanyProfitabilitySummary,
+    'reconciled_product_cogs' | 'net_product_cost' | 'gl_5100_cogs' | 'gl_cogs_variance' | 'inventory_1130_variance'
+  >,
+  postCutoffCorrections: PostCutoffGl5100Line[] = []
+): Gl5100CutoffBridge {
+  const reconciledCogs = Number(company.reconciled_product_cogs ?? company.net_product_cost ?? 0);
+  const postedGl5100AtCutoff = Number(company.gl_5100_cogs ?? reconciledCogs);
+  const rawVariance = Number(
+    company.gl_cogs_variance ?? Math.round((reconciledCogs - postedGl5100AtCutoff) * 100) / 100
+  );
+  const postCutoffCorrectionTotal =
+    Math.round(postCutoffCorrections.reduce((s, c) => s + Number(c.net_amount || 0), 0) * 100) / 100;
+  const gl5100AfterPostCutoffCorrection =
+    Math.round((postedGl5100AtCutoff + postCutoffCorrectionTotal) * 100) / 100;
+  const residualAfterCorrection =
+    Math.round((reconciledCogs - gl5100AfterPostCutoffCorrection) * 100) / 100;
+  const inventory1130RoundingResidual = Number(company.inventory_1130_variance ?? 0);
+
+  return {
+    reconciledCogs,
+    postedGl5100AtCutoff,
+    rawVariance,
+    postCutoffCorrections,
+    postCutoffCorrectionTotal,
+    gl5100AfterPostCutoffCorrection,
+    residualAfterCorrection,
+    isMaterialVariance: Math.abs(rawVariance) > 10,
+    inventory1130RoundingResidual,
+    isInventoryRoundingOnly: Math.abs(inventory1130RoundingResidual) <= 10,
+  };
+}
+
+/**
+ * Fetches posted, non-reversed, non-cancelled GL 5100 historical COGS correction
+ * journals (specifically JE2611-0509) posted strictly after `endDate`.
+ */
+export async function fetchPostCutoffGl5100Corrections(endDate: string): Promise<PostCutoffGl5100Line[]> {
+  try {
+    const { data: rows, error } = await supabase
+      .from('journal_entry_lines')
+      .select(
+        'debit, credit, description, chart_of_accounts!inner(code), journal_entries!inner(entry_number, entry_date, is_posted, is_reversed, is_cancelled)'
+      )
+      .eq('chart_of_accounts.code', '5100')
+      .eq('journal_entries.is_posted', true)
+      .eq('journal_entries.is_reversed', false)
+      .eq('journal_entries.is_cancelled', false)
+      .gt('journal_entries.entry_date', endDate)
+      .eq('journal_entries.entry_number', 'JE2611-0509');
+
+    if (error || !rows) return [];
+    return rows.map((r: any) => {
+      const je = Array.isArray(r.journal_entries) ? r.journal_entries[0] : r.journal_entries;
+      return {
+        entry_number: String(je?.entry_number || ''),
+        entry_date: String(je?.entry_date || '').slice(0, 10),
+        net_amount: Math.round((Number(r.debit || 0) - Number(r.credit || 0)) * 100) / 100,
+        description: String(r.description || ''),
+      };
+    });
+  } catch {
+    return [];
+  }
 }
 
 export {

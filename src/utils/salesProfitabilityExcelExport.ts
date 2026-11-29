@@ -1,6 +1,7 @@
 import ExcelJS from 'exceljs';
 import { computeCostPerKg, normalizeQtyToKg } from './expenseAllocation';
 import {
+  computeGl5100CutoffBridge,
   fetchCanonicalSalesProfitability,
   type ReconciledSalesProfitabilityDataset,
 } from '../services/salesProfitabilityEngine';
@@ -237,10 +238,9 @@ export function buildSalesProfitabilityWorkbook(
   const reconciledProductCogs = Number(
     company.reconciled_product_cogs ?? Math.round((netProductCost + currentPeriodReclass) * 100) / 100
   );
-  const gl5100Cogs = Number(company.gl_5100_cogs ?? reconciledProductCogs);
-  const glCogsVariance = Number(
-    company.gl_cogs_variance ?? Math.round((reconciledProductCogs - gl5100Cogs) * 100) / 100
-  );
+  const glBridge = computeGl5100CutoffBridge(company, dataset.postCutoffGl5100Corrections || []);
+  const gl5100Cogs = glBridge.postedGl5100AtCutoff;
+  const glCogsVariance = glBridge.rawVariance;
   const adjustedGrossProfit = Number(company.gross_profit || 0);
   const adjustedNetProfit = Number(company.profit_after_sales_expenses || 0);
   const marginRatio = netSales > 0 ? adjustedNetProfit / netSales : 0;
@@ -266,8 +266,39 @@ export function buildSalesProfitabilityWorkbook(
     ['Product Profit After Sales Expenses (IDR)', productNetProfit, 'Product Gross Profit minus Sales Expenses (matches Monthly Product Subtotal)', IDR_NUM_FMT],
     ['Current-Period GL 5100 Adjustments (IDR)', currentPeriodReclass, 'JE2611-0522 + JE2611-0524 (landed cost/petty cash) + JE2611-0534 (FCL1 FX)', IDR_NUM_FMT],
     ['GL-Reconciled COGS (IDR)', reconciledProductCogs, 'Net Product Cost plus Current-Period GL 5100 Adjustments', IDR_NUM_FMT],
-    ['Posted GL 5100 COGS (IDR)', gl5100Cogs, 'Authoritative posted GL 5100 balance', IDR_NUM_FMT],
-    ['GL 5100 Rounding Residual (IDR)', glCogsVariance, 'JE2611-0509 sub-rupiah layer rounding residual', IDR_NUM_FMT],
+    ['Posted GL 5100 COGS (IDR)', gl5100Cogs, 'Authoritative GL 5100 balance posted within selected period cutoff', IDR_NUM_FMT],
+    ...(glBridge.postCutoffCorrectionTotal !== 0
+      ? [
+          [
+            'Post-Cutoff GL 5100 Correction (IDR)',
+            glBridge.postCutoffCorrectionTotal,
+            `Later-posted COGS correction attributable to period sales (${glBridge.postCutoffCorrections.map((c) => `${c.entry_number} on ${c.entry_date}`).join(', ')})`,
+            IDR_NUM_FMT,
+          ] as [string, number, string, string],
+          [
+            'GL 5100 Including Post-Cutoff Correction (IDR)',
+            glBridge.gl5100AfterPostCutoffCorrection,
+            'Posted GL 5100 at cutoff plus later-posted period COGS correction',
+            IDR_NUM_FMT,
+          ] as [string, number, string, string],
+          [
+            'GL 5100 Rounding Residual (IDR)',
+            glBridge.residualAfterCorrection,
+            'Sub-rupiah layer rounding residual after post-cutoff JE2611-0509 bridge',
+            IDR_NUM_FMT,
+          ] as [string, number, string, string],
+        ]
+      : [
+          [
+            glBridge.isMaterialVariance ? 'GL 5100 Cutoff / Timing Variance (IDR)' : 'GL 5100 Rounding Residual (IDR)',
+            glCogsVariance,
+            glBridge.isMaterialVariance
+              ? 'Cross-period COGS journal timing difference between sales-period FIFO cost and GL 5100 posting dates'
+              : 'JE2611-0509 sub-rupiah layer rounding residual',
+            IDR_NUM_FMT,
+          ] as [string, number, string, string],
+        ]),
+    ['Inventory 1130 Rounding Residual (IDR)', glBridge.inventory1130RoundingResidual, 'Separate inventory GL 1130 vs supported valuation rounding residual', IDR_NUM_FMT],
     ['Adjusted Gross Profit (IDR)', adjustedGrossProfit, 'Net Sales minus GL-Reconciled COGS (GL-Adjusted Company Basis)', IDR_NUM_FMT],
     ['Adjusted Profit After Sales Expenses (IDR)', adjustedNetProfit, 'Adjusted Gross Profit minus Sales Expenses', IDR_NUM_FMT],
     ['Profit Margin (Adjusted)', marginRatio, 'Adjusted Profit After Sales Expenses / Net Sales', PCT_NUM_FMT],

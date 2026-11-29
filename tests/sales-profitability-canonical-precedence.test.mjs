@@ -42,7 +42,7 @@ execFileSync('npx', [
   '--outfile=node_modules/.cache/sp_async_test.mjs',
 ]);
 
-const { resolveAuthoritativeInvoiceItemCOGS } = await import('../node_modules/.cache/sp_engine_test.mjs');
+const { resolveAuthoritativeInvoiceItemCOGS, computeGl5100CutoffBridge } = await import('../node_modules/.cache/sp_engine_test.mjs');
 const { adaptProfitabilitySummaryResponse } = await import('../node_modules/.cache/sp_norm_test.mjs');
 const { buildSalesProfitabilityWorkbook } = await import('../node_modules/.cache/sp_export_test.mjs');
 const { SalesProfitAsyncGuard } = await import('../node_modules/.cache/sp_async_test.mjs');
@@ -437,4 +437,91 @@ test('L. Async guard (deferred promises): failed batch request is caught cleanly
 
   assert.equal(caughtMsg, 'RPC timeout');
   assert.equal(isLoading, false);
+});
+
+test('M. Dynamic date-range & 20 Nov 2026 cutoff bridge: 1-20 Nov, Full Nov, 1 Jan-20 Nov, and 2025-01-29..2026-11-20', async (t) => {
+  const dbUrl = process.env.SUPABASE_DB_URL;
+  if (!dbUrl) {
+    t.skip('SUPABASE_DB_URL not set');
+    return;
+  }
+  const client = new pg.Client({ connectionString: dbUrl });
+  await client.connect();
+  try {
+    // 1. Cutoff 2025-01-29..2026-11-20: JE2611-0509 (2026-11-26) bridges -6,721,476.50 to +1.63 rounding, Inv 1130 = 2.33
+    const { rows: [r20] } = await client.query(
+      "SELECT public.get_sales_profitability_summary('2025-01-29'::date, '2026-11-20'::date) AS s"
+    );
+    const c20 = adaptProfitabilitySummaryResponse(r20.s).company;
+    assert.equal(Number(c20.net_product_cost), 7079373434.71);
+    assert.equal(Number(c20.gl_5100_cogs), 7086094911.21);
+    assert.equal(Number(c20.gl_cogs_variance), -6721476.5);
+    assert.equal(Number(c20.sales_expenses), 71106021);
+    assert.equal(Number(c20.inventory_1130_variance), 2.33);
+
+    const { rows: post0509 } = await client.query(`
+      SELECT je.entry_number, je.entry_date::text AS entry_date,
+             ROUND((jel.debit - jel.credit)::numeric, 2) AS net_amount, jel.description
+      FROM public.journal_entry_lines jel
+      JOIN public.journal_entries je ON je.id = jel.journal_entry_id
+      JOIN public.chart_of_accounts coa ON coa.id = jel.account_id
+      WHERE coa.code = '5100'
+        AND je.is_posted = true
+        AND COALESCE(je.is_reversed, false) = false
+        AND COALESCE(je.is_cancelled, false) = false
+        AND je.entry_date > '2026-11-20'
+        AND je.entry_number = 'JE2611-0509'
+    `);
+    const bridge20 = computeGl5100CutoffBridge(
+      c20,
+      post0509.map((r) => ({ ...r, net_amount: Number(r.net_amount) }))
+    );
+    assert.equal(bridge20.postCutoffCorrectionTotal, -6721478.13);
+    assert.equal(bridge20.gl5100AfterPostCutoffCorrection, 7079373433.08);
+    assert.equal(bridge20.residualAfterCorrection, 1.63);
+    assert.equal(bridge20.inventory1130RoundingResidual, 2.33);
+    assert.equal(bridge20.isInventoryRoundingOnly, true);
+
+    const wb20 = buildSalesProfitabilityWorkbook(
+      {
+        company: c20,
+        products: adaptProfitabilitySummaryResponse(r20.s).products,
+        monthly: adaptProfitabilitySummaryResponse(r20.s).monthly,
+        unitTotals: [{ unit: 'kg', quantity: c20.total_qty_sold }],
+        productsWithBatches: [],
+        batchOrdersMap: new Map(),
+        postCutoffGl5100Corrections: post0509.map((r) => ({ ...r, net_amount: Number(r.net_amount) })),
+      },
+      { startDate: '2025-01-29', endDate: '2026-11-20', label: 'Cutoff 20 Nov 2026', exportFormat: 'consolidated' }
+    );
+    const sumNums20 = new Set();
+    wb20.getWorksheet('SUMMARY').eachRow((row) => {
+      row.eachCell((cell) => {
+        if (typeof cell.value === 'number') sumNums20.add(Number(cell.value.toFixed(2)));
+      });
+    });
+    assert.ok(sumNums20.has(7086094911.21));
+    assert.ok(sumNums20.has(-6721478.13));
+    assert.ok(sumNums20.has(7079373433.08));
+    assert.ok(sumNums20.has(1.63));
+    assert.ok(sumNums20.has(2.33));
+
+    // 2. Dynamic ranges: 1-20 Nov, Full Nov, 1 Jan-20 Nov
+    for (const [s, e, expSales, expCogs, expGl] of [
+      ['2026-11-01', '2026-11-20', 492107350, 468218941.65, 468291311.15],
+      ['2026-11-01', '2026-11-30', 492107350, 468218941.65, 471144010.4],
+      ['2026-01-01', '2026-11-20', 6972584423.75, 6411443922.61, 6414895620.55],
+    ]) {
+      const { rows: [rx] } = await client.query(
+        'SELECT public.get_sales_profitability_summary($1::date, $2::date) AS s',
+        [s, e]
+      );
+      const cx = adaptProfitabilitySummaryResponse(rx.s).company;
+      assert.equal(Number(cx.net_sales), expSales, `${s}..${e} net_sales`);
+      assert.equal(Number(cx.net_product_cost), expCogs, `${s}..${e} net_product_cost`);
+      assert.equal(Number(cx.gl_5100_cogs), expGl, `${s}..${e} gl_5100_cogs`);
+    }
+  } finally {
+    await client.end();
+  }
 });

@@ -29,6 +29,9 @@ import {
   adaptProductBatchesResponse,
   adaptBatchOrdersResponse,
   summarizeQuantitiesByUnit,
+  computeGl5100CutoffBridge,
+  fetchPostCutoffGl5100Corrections,
+  type PostCutoffGl5100Line,
 } from '../../services/salesProfitabilityEngine';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
@@ -299,6 +302,7 @@ export function CanonicalSalesProfitReport() {
   }, [financeDateRange?.startDate, financeDateRange?.endDate]);
 
   const [data, setData] = useState<ProfitabilitySummaryResponse | null>(null);
+  const [postCutoffGl5100, setPostCutoffGl5100] = useState<PostCutoffGl5100Line[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [search, setSearch] = useState('');
@@ -339,7 +343,7 @@ export function CanonicalSalesProfitReport() {
     setLoading(true);
     setError(null);
     try {
-      const [{ data: res, error: rpcErr }, { data: stockData, error: stockErr }, { data: custData }] = await Promise.all([
+      const [{ data: res, error: rpcErr }, { data: stockData, error: stockErr }, { data: custData }, postCutoffLines] = await Promise.all([
         supabase.rpc('get_sales_profitability_summary', {
           p_start_date: startDate,
           p_end_date: endDate,
@@ -351,6 +355,7 @@ export function CanonicalSalesProfitReport() {
           .from('customers')
           .select('id, company_name')
           .order('company_name'),
+        fetchPostCutoffGl5100Corrections(endDate),
       ]);
 
       if (!guard.isSummaryCurrent(reqId, periodKey)) {
@@ -377,6 +382,7 @@ export function CanonicalSalesProfitReport() {
         return;
       }
       setData(adapted as ProfitabilitySummaryResponse);
+      setPostCutoffGl5100(postCutoffLines);
     } catch (err: any) {
       if (guard.isSummaryCurrent(reqId, periodKey)) {
         console.error('Error loading sales profitability summary:', err);
@@ -780,12 +786,26 @@ export function CanonicalSalesProfitReport() {
       )}
 
       {/* ─── Certification & Unresolved Cost Diagnostics Banner ─── */}
-      {company && company.certification_status && (
+      {company && company.certification_status && (() => {
+        const bridge = computeGl5100CutoffBridge(company, postCutoffGl5100);
+        const hasUnresolvedCost = Boolean(
+          company.has_unreported_cost ||
+            (company.unresolved_return_cogs_count || 0) > 0 ||
+            (company.return_cogs_allocation_mismatch_count || 0) > 0 ||
+            (company.credit_note_item_subtotal_mismatch_count || 0) > 0
+        );
+        const explainedByPostCutoff =
+          bridge.postCutoffCorrectionTotal !== 0 && Math.abs(bridge.residualAfterCorrection) <= 10;
+        const isRoundingOrTimingOnly = !hasUnresolvedCost && (!bridge.isMaterialVariance || explainedByPostCutoff) && bridge.isInventoryRoundingOnly;
+
+        return (
         <div
           className={`rounded-lg px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2 border shadow-xs ${
             company.profitability_certified
               ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
-              : 'bg-red-50 border-red-300 text-red-900'
+              : isRoundingOrTimingOnly
+                ? 'bg-amber-50/80 border-amber-300 text-amber-900'
+                : 'bg-red-50 border-red-300 text-red-900'
           }`}
         >
           <div className="flex items-center gap-2 font-semibold">
@@ -793,20 +813,23 @@ export function CanonicalSalesProfitReport() {
               className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
                 company.profitability_certified
                   ? 'bg-emerald-600 text-white'
-                  : 'bg-red-600 text-white'
+                  : isRoundingOrTimingOnly
+                    ? 'bg-amber-600 text-white'
+                    : 'bg-red-600 text-white'
               }`}
             >
-              {company.certification_status}
+              {company.profitability_certified ? company.certification_status : isRoundingOrTimingOnly ? 'CUTOFF / ROUNDING BRIDGE' : company.certification_status}
             </span>
             <span>
               {company.profitability_certified
                 ? 'All invoice COGS snapshots and credit-note return reversals reconciled to GL 5100.'
-                : company.has_unreported_cost ||
-                    (company.unresolved_return_cogs_count || 0) > 0 ||
-                    (company.return_cogs_allocation_mismatch_count || 0) > 0 ||
-                    (company.credit_note_item_subtotal_mismatch_count || 0) > 0
+                : hasUnresolvedCost
                   ? 'Certification blocked: unresolved COGS or return allocation diagnostics detected.'
-                  : 'Certification pending: unapproved GL 5100 / Inventory 1130 rounding residual.'}
+                  : explainedByPostCutoff
+                    ? `Period COGS reconciled after post-cutoff ${bridge.postCutoffCorrections.map((c) => `${c.entry_number} (${c.entry_date})`).join(', ')} bridge; rounding residuals only.`
+                    : bridge.isMaterialVariance
+                      ? 'Cross-period GL 5100 cutoff timing difference detected; all invoice COGS lines are resolved.'
+                      : 'Rounding residual only: all invoice COGS lines and return reversals are resolved.'}
             </span>
           </div>
           {!company.profitability_certified && (
@@ -822,15 +845,22 @@ export function CanonicalSalesProfitReport() {
                 <span>CN Subtotal Mismatch: {company.credit_note_item_subtotal_mismatch_count}</span>
               )}
               {company.has_gl_cogs_mismatch && (
-                <span>GL 5100 Var: {formatCurrency(company.gl_cogs_variance || 0)}</span>
+                <span>
+                  {bridge.postCutoffCorrectionTotal !== 0
+                    ? `GL 5100 Residual (after ${bridge.postCutoffCorrections.map((c) => c.entry_number).join(', ')}): ${formatCurrency(bridge.residualAfterCorrection)}`
+                    : bridge.isMaterialVariance
+                      ? `GL 5100 Cutoff Timing Diff: ${formatCurrency(bridge.rawVariance)}`
+                      : `GL 5100 Rounding Residual: ${formatCurrency(bridge.rawVariance)}`}
+                </span>
               )}
               {company.has_inventory_1130_mismatch && (
-                <span>Inv 1130 Var: {formatCurrency(company.inventory_1130_variance || 0)}</span>
+                <span>Inv 1130 Rounding Residual: {formatCurrency(bridge.inventory1130RoundingResidual)}</span>
               )}
             </div>
           )}
         </div>
-      )}
+        );
+      })()}
 
       {/* ─── Return-Aware Financial Lineage Banner (if returns exist) ─── */}
       {Boolean(company?.sales_returns && company.sales_returns > 0) && (
@@ -953,15 +983,27 @@ export function CanonicalSalesProfitReport() {
       </div>
 
       {/* ─── GL 5100 & Profitability Reconciliation Bridge ─── */}
-      {company && company.gl_5100_cogs !== undefined && (
+      {company && company.gl_5100_cogs !== undefined && (() => {
+        const bridge = computeGl5100CutoffBridge(company, postCutoffGl5100);
+        return (
         <div className="bg-white border border-gray-200 rounded-xl px-4 py-2.5 shadow-sm text-xs">
           <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-gray-100">
             <span className="font-bold text-gray-800 uppercase tracking-wider text-[11px]">
               GL 5100 &amp; Profitability Reconciliation Bridge
             </span>
-            <span className="text-[11px] font-mono text-gray-500">
-              Posted GL 5100: <strong className="text-gray-900">{formatCurrency(company.gl_5100_cogs)}</strong>
-              {' · '}Rounding Diff: <strong className="text-emerald-700">{formatCurrency(company.gl_cogs_variance || 0)}</strong>
+            <span className="text-[11px] font-mono text-gray-500 flex flex-wrap gap-3">
+              <span>Posted GL 5100 ({endDate}): <strong className="text-gray-900">{formatCurrency(bridge.postedGl5100AtCutoff)}</strong></span>
+              <span>
+                {bridge.postCutoffCorrectionTotal !== 0
+                  ? 'Post-Bridge Rounding: '
+                  : bridge.isMaterialVariance
+                    ? 'Cutoff Timing Diff: '
+                    : 'Rounding Diff: '}
+                <strong className={Math.abs(bridge.postCutoffCorrectionTotal !== 0 ? bridge.residualAfterCorrection : bridge.rawVariance) <= 10 ? 'text-emerald-700' : 'text-amber-700'}>
+                  {formatCurrency(bridge.postCutoffCorrectionTotal !== 0 ? bridge.residualAfterCorrection : bridge.rawVariance)}
+                </strong>
+              </span>
+              <span>Inv 1130 Rounding: <strong className="text-slate-700">{formatCurrency(bridge.inventory1130RoundingResidual)}</strong></span>
             </span>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-2">
@@ -984,17 +1026,28 @@ export function CanonicalSalesProfitReport() {
             </div>
 
             <div className="bg-amber-50/50 rounded-lg px-3 py-2 border border-amber-200/70 space-y-1">
-              <div className="text-[10px] font-bold uppercase text-amber-800">2. Current-Period Adjustments (GL 5100)</div>
-              <div className="flex justify-between"><span>Net Landed-Cost &amp; FX Reclass:</span><span className="font-mono font-semibold text-amber-900">{formatCurrency(company.current_period_landed_cost_reclass || 0)}</span></div>
+              <div className="text-[10px] font-bold uppercase text-amber-800">2. Period &amp; Post-Cutoff GL 5100 Adjustments</div>
+              <div className="flex justify-between"><span>In-Period Landed-Cost &amp; FX Reclass:</span><span className="font-mono font-semibold text-amber-900">{formatCurrency(company.current_period_landed_cost_reclass || 0)}</span></div>
+              {bridge.postCutoffCorrectionTotal !== 0 && (
+                <div className="flex justify-between">
+                  <span>Post-Cutoff COGS Correction ({bridge.postCutoffCorrections.map((c) => c.entry_number).join(', ')}):</span>
+                  <span className="font-mono font-semibold text-amber-900">{formatCurrency(bridge.postCutoffCorrectionTotal)}</span>
+                </div>
+              )}
               <div className="text-[10px] text-amber-800/90 leading-snug pt-0.5">
-                Includes current-period landed-cost / petty-cash capitalizations (JE2611-0522, JE2611-0524) and 1st FCL source PI FX alignment (JE2611-0534).
+                {bridge.postCutoffCorrectionTotal !== 0
+                  ? `Later-posted ${bridge.postCutoffCorrections.map((c) => `${c.entry_number} (${c.entry_date})`).join(', ')} reduces earlier-period sales COGS; profitability includes it while GL at ${endDate} reflects postings up to cutoff.`
+                  : 'Includes in-period landed-cost / petty-cash capitalizations (JE2611-0522, JE2611-0524) and 1st FCL source PI FX alignment (JE2611-0534).'}
               </div>
             </div>
 
             <div className="bg-emerald-50/50 rounded-lg px-3 py-2 border border-emerald-200/70 space-y-1">
               <div className="text-[10px] font-bold uppercase text-emerald-800">3. GL-Adjusted Company Profitability</div>
-              <div className="flex justify-between"><span>GL-Reconciled COGS:</span><span className="font-mono font-semibold">{formatCurrency(company.reconciled_product_cogs || 0)}</span></div>
-              <div className="flex justify-between"><span>Posted GL 5100 COGS:</span><span className="font-mono font-semibold">{formatCurrency(company.gl_5100_cogs)}</span></div>
+              <div className="flex justify-between"><span>GL-Reconciled COGS:</span><span className="font-mono font-semibold">{formatCurrency(bridge.reconciledCogs)}</span></div>
+              <div className="flex justify-between"><span>Posted GL 5100 COGS (at {endDate}):</span><span className="font-mono font-semibold">{formatCurrency(bridge.postedGl5100AtCutoff)}</span></div>
+              {bridge.postCutoffCorrectionTotal !== 0 && (
+                <div className="flex justify-between"><span>GL 5100 After Post-Cutoff Correction:</span><span className="font-mono font-semibold">{formatCurrency(bridge.gl5100AfterPostCutoffCorrection)}</span></div>
+              )}
               <div className="flex justify-between border-t border-emerald-200 pt-1">
                 <span className="font-semibold">Adjusted Gross Profit:</span>
                 <span className="font-mono font-bold text-emerald-900">{formatCurrency(company.gross_profit)}</span>
@@ -1006,7 +1059,8 @@ export function CanonicalSalesProfitReport() {
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* ─── Main Product Profitability Table (9 columns + Product -> Invoice Details) ─── */}
       <div className="bg-white border border-gray-200 rounded-xl shadow-sm overflow-hidden">
