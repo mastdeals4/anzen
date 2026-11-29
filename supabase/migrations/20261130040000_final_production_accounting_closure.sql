@@ -1080,7 +1080,8 @@ AS $function$
   ), 0);
 $function$;
 
-CREATE OR REPLACE VIEW public.vw_canonical_tax_period_amounts AS
+CREATE OR REPLACE VIEW public.vw_canonical_tax_period_amounts
+WITH (security_invoker = true) AS
 WITH active_pph_expenses AS (
   SELECT fe.id,
          fe.pph_amount,
