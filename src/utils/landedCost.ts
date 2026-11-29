@@ -184,16 +184,9 @@ export function calculateExpenseLandedCostAmount(expense: LandedCostExpenseInput
   }
 
   if (expense.expense_category === 'pib_import') {
-    const expDate = (expense.expense_date || new Date().toISOString().slice(0, 10)).slice(0, 10);
-    if (expDate >= BPOM_LANDED_COST_CUTOVER_DATE && expense.include_in_landed_cost !== true) {
-      return {
-        amount: 0,
-        isCapitalizable: false,
-      };
-    }
     return {
-      amount: Number(expense.pib_bm_amount || 0),
-      isCapitalizable: true,
+      amount: 0,
+      isCapitalizable: false,
     };
   }
 
@@ -284,14 +277,9 @@ export function calculateContainerLandedCostPool(
       e.expense_category === 'pib_import' &&
       (e.approval_status == null || e.approval_status === 'approved'),
   );
-  const pibDutyTotal = pibExpenses.reduce((sum, e) => {
-    const expDate = (e.expense_date || new Date().toISOString().slice(0, 10)).slice(0, 10);
-    const isSelected =
-      expDate < BPOM_LANDED_COST_CUTOVER_DATE
-        ? (inclusionMap[e.id] ?? (e.include_in_landed_cost !== false))
-        : (inclusionMap[e.id] ?? (e.include_in_landed_cost === true));
-    return isSelected ? sum + Number(e.pib_bm_amount || 0) : sum;
-  }, 0);
+  // PIB Import (Bea Masuk, PPN, PPh 22) is tracked for reference in the PIB breakdown
+  // and is strictly excluded from the container landed-cost pool regardless of include_in_landed_cost.
+  const pibDutyTotal = pibExpenses.reduce((sum, e) => sum + Number(e.pib_bm_amount || 0), 0);
   const pibPpnTotal = pibExpenses.reduce((sum, e) => sum + Number(e.pib_ppn_amount || 0), 0);
   const pibPphTotal = pibExpenses.reduce((sum, e) => sum + Number(e.pib_pph_amount || 0), 0);
   const pibPaymentTotal = pibExpenses.reduce((sum, e) => sum + Number(e.amount || 0), 0);
@@ -303,7 +291,7 @@ export function calculateContainerLandedCostPool(
     : 0;
   const selectedLandedLinkedTotal = Math.round((selectedLandedExpensesTotal + selectedLandedPettyCashTotal) * 100) / 100;
 
-  const rawPool = selectedLandedLinkedTotal + pibDutyTotal + normalizedOtherImportCosts;
+  const rawPool = selectedLandedLinkedTotal + normalizedOtherImportCosts;
   const containerLandedCostPool = Math.round(rawPool * 100) / 100;
 
   return {
