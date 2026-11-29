@@ -588,9 +588,9 @@ export function PayablesManager({ canManage }: PayablesManagerProps) {
 
   const totalExpenseBillsPayable = outstandingExpenseBills.reduce((sum, b) => sum + b.balance_amount, 0);
   const totalPurchaseInvoicesPayable = outstandingPurchaseInvoices.reduce((sum, invoice) => {
-    const isUSD = (invoice.currency || 'IDR').toUpperCase() === 'USD';
-    const rate = Number(invoice.exchange_rate) || 1;
-    const functionalBal = isUSD ? Number(invoice.balance_amount || 0) * rate : Number(invoice.balance_amount || 0);
+    const curr = (invoice.currency || 'IDR').toUpperCase();
+    const rate = curr === 'IDR' ? 1 : Number(invoice.exchange_rate || 0);
+    const functionalBal = curr !== 'IDR' ? Number(invoice.balance_amount || 0) * rate : Number(invoice.balance_amount || 0);
     return sum + functionalBal;
   }, 0);
 
@@ -602,9 +602,9 @@ export function PayablesManager({ canManage }: PayablesManagerProps) {
   const exportPayables = () => {
     const rows = [
       ...outstandingPurchaseInvoices.map(i => {
-        const isUSD = (i.currency || 'IDR').toUpperCase() === 'USD';
-        const rate = Number(i.exchange_rate) || 1;
-        const functionalBal = isUSD ? Number(i.balance_amount || 0) * rate : Number(i.balance_amount || 0);
+        const curr = (i.currency || 'IDR').toUpperCase();
+        const rate = curr === 'IDR' ? 1 : Number(i.exchange_rate || 0);
+        const functionalBal = curr !== 'IDR' ? Number(i.balance_amount || 0) * rate : Number(i.balance_amount || 0);
         return {
           Supplier: i.suppliers?.company_name || '', 'Invoice / Expense No.': i.invoice_number,
           'Document Type': 'Purchase Invoice', 'Invoice Date': i.invoice_date, 'Due Date': i.due_date || '',
@@ -950,8 +950,9 @@ export function PayablesManager({ canManage }: PayablesManagerProps) {
                 </thead>
                 <tbody className="divide-y divide-gray-100">
                   {outstandingPurchaseInvoices.map(invoice => {
-                    const isUSD = (invoice.currency || 'IDR').toUpperCase() === 'USD';
-                    const rate = Number(invoice.exchange_rate) || 1;
+                    const curr = (invoice.currency || 'IDR').toUpperCase();
+                    const isUSD = curr !== 'IDR';
+                    const rate = curr === 'IDR' ? 1 : Number(invoice.exchange_rate || 0);
                     const functionalBal = isUSD ? Number(invoice.balance_amount || 0) * rate : Number(invoice.balance_amount || 0);
                     return (
                       <tr key={invoice.id} className="hover:bg-blue-50/40">

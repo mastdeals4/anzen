@@ -77,12 +77,13 @@ test('live DB: layer trail, exact JE2611-0509 & 1130 residuals, Nov timing bridg
     // 4. Explicit authorized residual approval (tested in rolled-back tx) certifies full history, NOT November
     await client.query('BEGIN');
     try {
+      const { rows: [u] } = await client.query(`SELECT id FROM auth.users LIMIT 1`);
       await client.query(`
-        INSERT INTO public.reconciliation_residual_approvals (reconciliation_type, period_start, period_end, journal_entry_number, residual_amount, reason)
+        INSERT INTO public.reconciliation_residual_approvals (reconciliation_type, period_start, period_end, journal_entry_number, residual_amount, reason, approved_by)
         VALUES
-          ('gl_5100_cogs', '2025-01-01', '2026-11-28', 'JE2611-0509', 1.63, 'Sub-rupiah layer rounding residual'),
-          ('gl_1130_inventory', NULL, NULL, NULL, 2.359, 'Sub-rupiah layer rounding residual')
-      `);
+          ('gl_5100_cogs', '2025-01-01', '2026-11-28', 'JE2611-0509', 1.63, 'Sub-rupiah layer rounding residual', $1),
+          ('gl_1130_inventory', NULL, NULL, NULL, 2.359, 'Sub-rupiah layer rounding residual', $1)
+      `, [u.id]);
       const { rows: approvedRows } = await client.query(`
         SELECT public.get_sales_profitability_summary('2025-01-01', '2026-11-28') AS full_s,
                public.get_sales_profitability_summary('2026-11-01', '2026-11-30') AS nov_s
