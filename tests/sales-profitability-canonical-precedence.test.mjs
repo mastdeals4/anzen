@@ -33,10 +33,19 @@ execFileSync('npx', [
   '--external:@supabase/supabase-js',
   '--outfile=node_modules/.cache/sp_export_test.mjs',
 ]);
+execFileSync('npx', [
+  'esbuild',
+  'src/utils/salesProfitReportAsyncState.ts',
+  '--bundle',
+  '--platform=node',
+  '--format=esm',
+  '--outfile=node_modules/.cache/sp_async_test.mjs',
+]);
 
 const { resolveAuthoritativeInvoiceItemCOGS } = await import('../node_modules/.cache/sp_engine_test.mjs');
 const { adaptProfitabilitySummaryResponse } = await import('../node_modules/.cache/sp_norm_test.mjs');
 const { buildSalesProfitabilityWorkbook } = await import('../node_modules/.cache/sp_export_test.mjs');
+const { SalesProfitAsyncGuard } = await import('../node_modules/.cache/sp_async_test.mjs');
 
 test('A. Canonical COGS precedence: RPC line_cost (95,000) overrides old snapshot (100,000)', () => {
   const res = resolveAuthoritativeInvoiceItemCOGS(
@@ -117,9 +126,14 @@ test('B. Unresolved cost: NULL canonical RPC cost stays NULL even when old snaps
 
 test('C & G. Date-range stability & redundant snapshot fetch removal in CanonicalSalesProfitReport', () => {
   const src = fs.readFileSync('src/pages/reports/CanonicalSalesProfitReport.tsx', 'utf8');
-  assert.match(src, /summaryReqIdRef/);
-  assert.match(src, /activePeriodKeyRef/);
-  assert.match(src, /cacheGenRef/);
+  const guardSrc = fs.readFileSync('src/utils/salesProfitReportAsyncState.ts', 'utf8');
+  assert.match(src, /asyncGuardRef/);
+  assert.match(src, /SalesProfitAsyncGuard/);
+  assert.match(guardSrc, /summaryReqId/);
+  assert.match(guardSrc, /activePeriodKey/);
+  assert.match(guardSrc, /cacheGen/);
+  assert.match(guardSrc, /modalReqId/);
+  assert.match(guardSrc, /selectedProductId/);
   assert.match(src, /inFlightBatchesRef/);
   assert.match(src, /inFlightOrdersRef/);
   assert.doesNotMatch(src, /\.select\(['"]id,\s*quantity,\s*unit_price,\s*cogs_unit_cost/);
@@ -143,6 +157,16 @@ test('D, E, F & H. Live read-only audit: all 26 products, all 115 lines, returns
       assert.equal(p.has_unreported_cost, false, `${p.product_name} must have resolved cost`);
       assert.equal(p.product_name, p.product_name.trim(), `${p.product_name} must be trimmed`);
       assert.ok(p.product_cost != null && Number.isFinite(p.product_cost));
+      assert.equal(
+        Number((p.gross_sales - p.product_cost).toFixed(2)),
+        Number(p.gross_profit.toFixed(2)),
+        `${p.product_name}: gross_sales - product_cost must equal gross_profit`
+      );
+      assert.equal(
+        Number((p.gross_profit - p.sales_expense).toFixed(2)),
+        Number(p.profit_after_sales_expense.toFixed(2)),
+        `${p.product_name}: gross_profit - sales_expense must equal profit_after_sales_expense`
+      );
     }
     const lossNames = [
       'Ferrous Fumarate USP',
@@ -237,9 +261,180 @@ test('D, E, F & H. Live read-only audit: all 26 products, all 115 lines, returns
 
     const wsDetail = wb.getWorksheet('SALES DETAIL');
     const detailText = [];
-    wsDetail.eachRow((row) => detailText.push(String(row.getCell(1).value || '')));
+    const detailNums = new Set();
+    wsDetail.eachRow((row) => {
+      detailText.push(String(row.getCell(1).value || ''));
+      row.eachCell((c) => {
+        if (typeof c.value === 'number') detailNums.add(Number(c.value.toFixed(2)));
+      });
+    });
     assert.ok(!detailText.includes('JE2611-0509'), 'SALES DETAIL must NOT double-count JE2611-0509 when canonical line costs are used');
+    assert.ok(detailNums.has(7611916673.75), 'SALES DETAIL must reconcile to Net Sales 7,611,916,673.75');
+    assert.ok(detailNums.has(7079373434.71), 'SALES DETAIL must reconcile to Net Product COGS 7,079,373,434.71');
+    assert.ok(detailNums.has(7088947612.09), 'SALES DETAIL must include GL-Reconciled COGS 7,088,947,612.09');
+
+    const wsSummary = wb.getWorksheet('SUMMARY');
+    const summaryNums = new Set();
+    const summaryStrings = [];
+    wsSummary.eachRow((row) => {
+      row.eachCell((c) => {
+        if (typeof c.value === 'string') summaryStrings.push(c.value);
+        if (typeof c.value === 'number') summaryNums.add(Number(c.value.toFixed(2)));
+      });
+    });
+    assert.ok(
+      summaryStrings.some((s) => s.includes('Canonical sales-line FIFO COGS (includes allocated JE2611-0509 adjustment)')),
+      'SUMMARY must show clarified Product COGS (IDR) note'
+    );
+    for (const expected of [
+      7611916673.75,
+      7079373434.71,
+      532543239.04,
+      461437218.04,
+      9574177.38,
+      7088947612.09,
+      7088947610.46,
+      522969061.66,
+      451863040.66,
+    ]) {
+      assert.ok(summaryNums.has(expected), `SUMMARY must contain ${expected}`);
+    }
+
+    const wsProd = wb.getWorksheet('PRODUCT PROFITABILITY');
+    const prodNums = new Set();
+    wsProd.eachRow((row) => {
+      row.eachCell((c) => {
+        if (typeof c.value === 'number') prodNums.add(Number(c.value.toFixed(2)));
+      });
+    });
+    assert.ok(prodNums.has(7611916673.75), 'PRODUCT PROFITABILITY must reconcile Net Sales');
+    assert.ok(prodNums.has(7079373434.71), 'PRODUCT PROFITABILITY must reconcile Net Product COGS');
+    assert.ok(prodNums.has(7088947612.09), 'PRODUCT PROFITABILITY must reconcile GL-Reconciled COGS');
   } finally {
     await client.end();
   }
+});
+
+function createDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+test('I. Async guard (deferred promises): stale date-range request ignored after date-range change', async () => {
+  const guard = new SalesProfitAsyncGuard('2025-01-29', '2026-11-29');
+  const dOldSummary = createDeferred();
+  const dOldBatch = createDeferred();
+  const dNewSummary = createDeferred();
+
+  const oldSum = guard.beginSummary('2025-01-29', '2026-11-29');
+  const oldBatch = guard.beginKeyOp('batch', 'prod-1');
+  const oldModal = guard.beginModal('prod-1');
+
+  guard.invalidateCaches('2026-01-01', '2026-11-29');
+  const newSum = guard.beginSummary('2026-01-01', '2026-11-29');
+
+  let appliedSummary = null;
+  let appliedBatch = null;
+  let appliedModal = null;
+
+  dNewSummary.resolve('new-summary');
+  dOldSummary.resolve('old-summary');
+  dOldBatch.resolve(['old-batch']);
+
+  const [ns, os, ob] = await Promise.all([dNewSummary.promise, dOldSummary.promise, dOldBatch.promise]);
+  if (guard.isSummaryCurrent(newSum.reqId, newSum.periodKey)) appliedSummary = ns;
+  if (guard.isSummaryCurrent(oldSum.reqId, oldSum.periodKey)) appliedSummary = os;
+  if (guard.isKeyCacheCurrent(oldBatch)) appliedBatch = ob;
+  if (guard.isModalCurrent(oldModal)) appliedModal = ob;
+
+  assert.equal(appliedSummary, 'new-summary');
+  assert.equal(appliedBatch, null);
+  assert.equal(appliedModal, null);
+});
+
+test('J. Async guard (deferred promises): Product A finishing after Product B or modal close is ignored', async () => {
+  const guard = new SalesProfitAsyncGuard('2025-01-29', '2026-11-29');
+  const dA = createDeferred();
+  const dB = createDeferred();
+
+  const tokenA = guard.beginModal('prod-A');
+  const tokenB = guard.beginModal('prod-B');
+
+  let modalRows = [];
+  dB.resolve(['batch-B']);
+  await dB.promise.then((rows) => {
+    if (guard.isModalCurrent(tokenB)) modalRows = rows;
+  });
+  dA.resolve(['batch-A']);
+  await dA.promise.then((rows) => {
+    if (guard.isModalCurrent(tokenA)) modalRows = rows;
+  });
+
+  assert.deepEqual(modalRows, ['batch-B']);
+
+  const tokenC = guard.beginModal('prod-C');
+  const dC = createDeferred();
+  guard.closeModal();
+  dC.resolve(['batch-C']);
+  await dC.promise.then((rows) => {
+    if (guard.isModalCurrent(tokenC)) modalRows = rows;
+  });
+  assert.deepEqual(modalRows, ['batch-B']);
+});
+
+test('K. Async guard (deferred promises): older loading request does not clear loading while newer is active', async () => {
+  const guard = new SalesProfitAsyncGuard('2025-01-29', '2026-11-29');
+  const d1 = createDeferred();
+  const d2 = createDeferred();
+
+  let isLoading = true;
+  const op1 = guard.beginKeyOp('batch', 'prod-1');
+  const op2 = guard.beginKeyOp('batch', 'prod-1');
+
+  d1.resolve(['stale']);
+  await d1.promise.finally(() => {
+    if (guard.isKeyLoadingOwner(op1)) isLoading = false;
+  });
+  assert.equal(isLoading, true, 'Old request finally must NOT clear loading while newer request is active');
+
+  d2.resolve(['fresh']);
+  await d2.promise.finally(() => {
+    if (guard.isKeyLoadingOwner(op2)) isLoading = false;
+  });
+  assert.equal(isLoading, false, 'Newest request finally MUST clear loading');
+
+  let orderLoading = true;
+  const ord1 = guard.beginKeyOp('order', 'batch-1');
+  const ord2 = guard.beginKeyOp('order', 'batch-1');
+  assert.equal(guard.isKeyLoadingOwner(ord1), false);
+  assert.equal(guard.isKeyLoadingOwner(ord2), true);
+  orderLoading = !guard.isKeyLoadingOwner(ord2);
+  assert.equal(orderLoading, false);
+});
+
+test('L. Async guard (deferred promises): failed batch request is caught cleanly and resets loading owner', async () => {
+  const guard = new SalesProfitAsyncGuard('2025-01-29', '2026-11-29');
+  const dFail = createDeferred();
+  let isLoading = true;
+  let caughtMsg = null;
+
+  const op = guard.beginKeyOp('batch', 'prod-err');
+  const run = dFail.promise
+    .catch((err) => {
+      caughtMsg = err instanceof Error ? err.message : String(err);
+    })
+    .finally(() => {
+      if (guard.isKeyLoadingOwner(op)) isLoading = false;
+    });
+
+  dFail.reject(new Error('RPC timeout'));
+  await run;
+
+  assert.equal(caughtMsg, 'RPC timeout');
+  assert.equal(isLoading, false);
 });

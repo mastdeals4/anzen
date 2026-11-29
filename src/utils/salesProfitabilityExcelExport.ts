@@ -257,7 +257,7 @@ export function buildSalesProfitabilityWorkbook(
     ...(detailRows.length > 0 && Math.abs(je0509Trueup) > 0.005
       ? [['JE2611-0509 Unallocated True-Up Delta (IDR)', je0509Trueup, 'Residual historical container true-up not in line detail', IDR_NUM_FMT] as [string, number, string, string]]
       : []),
-    ['Product COGS (IDR)', productCogs, 'Sales-line FIFO COGS net of JE2611-0509', IDR_NUM_FMT],
+    ['Product COGS (IDR)', productCogs, 'Canonical sales-line FIFO COGS (includes allocated JE2611-0509 adjustment)', IDR_NUM_FMT],
     ['Return COGS Reversal (IDR)', -returnCogs, 'Restocked COGS from approved credit notes', IDR_NUM_FMT],
     ['Net Product Cost (IDR)', netProductCost, 'Product COGS minus Return COGS', IDR_NUM_FMT],
     ['Product Gross Profit (IDR)', productGrossProfit, 'Net Sales minus Net Product Cost (FIFO Product Basis)', IDR_NUM_FMT],

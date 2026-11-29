@@ -22,6 +22,7 @@ import { useFinance } from '../../contexts/FinanceContext';
 import { formatCurrency, formatNumber } from '../../utils/currency';
 import { ExportSalesProfitModal } from '../../components/ExportSalesProfitModal';
 import { useErpSyncListener } from '../../utils/erpSyncBus';
+import { SalesProfitAsyncGuard } from '../../utils/salesProfitReportAsyncState';
 import {
   resolveAuthoritativeInvoiceItemCOGS,
   adaptProfitabilitySummaryResponse,
@@ -321,10 +322,11 @@ export function CanonicalSalesProfitReport() {
   // Excel Export Modal state
   const [showExportModal, setShowExportModal] = useState(false);
 
-  // Stale-response & duplicate-request protection refs
-  const summaryReqIdRef = useRef(0);
-  const activePeriodKeyRef = useRef(`${startDate}::${endDate}`);
-  const cacheGenRef = useRef(0);
+  // Stale-response & duplicate-request protection
+  const asyncGuardRef = useRef<SalesProfitAsyncGuard | null>(null);
+  if (!asyncGuardRef.current) {
+    asyncGuardRef.current = new SalesProfitAsyncGuard(startDate, endDate);
+  }
   const batchesCacheRef = useRef<Record<string, BatchProfitabilityRow[]>>({});
   const ordersCacheRef = useRef<Record<string, OrderSaleRow[]>>({});
   const inFlightBatchesRef = useRef<Map<string, Promise<BatchProfitabilityRow[]>>>(new Map());
@@ -332,9 +334,8 @@ export function CanonicalSalesProfitReport() {
 
   // Load summary data
   const loadSummary = useCallback(async () => {
-    const reqId = ++summaryReqIdRef.current;
-    const reqPeriod = `${startDate}::${endDate}`;
-    activePeriodKeyRef.current = reqPeriod;
+    const guard = asyncGuardRef.current!;
+    const { reqId, periodKey } = guard.beginSummary(startDate, endDate);
     setLoading(true);
     setError(null);
     try {
@@ -352,7 +353,7 @@ export function CanonicalSalesProfitReport() {
           .order('company_name'),
       ]);
 
-      if (reqId !== summaryReqIdRef.current || activePeriodKeyRef.current !== reqPeriod) {
+      if (!guard.isSummaryCurrent(reqId, periodKey)) {
         return;
       }
 
@@ -372,17 +373,17 @@ export function CanonicalSalesProfitReport() {
       });
 
       const adapted = adaptProfitabilitySummaryResponse(res, stockMap);
-      if (reqId !== summaryReqIdRef.current || activePeriodKeyRef.current !== reqPeriod) {
+      if (!guard.isSummaryCurrent(reqId, periodKey)) {
         return;
       }
       setData(adapted as ProfitabilitySummaryResponse);
     } catch (err: any) {
-      if (reqId === summaryReqIdRef.current && activePeriodKeyRef.current === reqPeriod) {
+      if (guard.isSummaryCurrent(reqId, periodKey)) {
         console.error('Error loading sales profitability summary:', err);
         setError(err.message || 'Failed to load profitability summary');
       }
     } finally {
-      if (reqId === summaryReqIdRef.current) {
+      if (guard.summaryReqId === reqId) {
         setLoading(false);
       }
     }
@@ -392,14 +393,19 @@ export function CanonicalSalesProfitReport() {
     void loadSummary();
   }, [loadSummary]);
 
-  const invalidateDetailCaches = useCallback(() => {
-    cacheGenRef.current += 1;
+  const invalidateDetailCaches = useCallback((nextStart?: string, nextEnd?: string) => {
+    asyncGuardRef.current?.invalidateCaches(nextStart, nextEnd);
     batchesCacheRef.current = {};
     ordersCacheRef.current = {};
     inFlightBatchesRef.current.clear();
     inFlightOrdersRef.current.clear();
     setBatchesCache({});
     setOrdersCache({});
+    setLoadingBatchesMap({});
+    setLoadingOrdersMap({});
+    setSelectedProduct(null);
+    setModalProductBatches([]);
+    setLoadingModalBatches(false);
   }, []);
 
   useErpSyncListener(
@@ -412,8 +418,7 @@ export function CanonicalSalesProfitReport() {
 
   // Reset caches on date range change
   useEffect(() => {
-    activePeriodKeyRef.current = `${startDate}::${endDate}`;
-    invalidateDetailCaches();
+    invalidateDetailCaches(startDate, endDate);
     setExpandedProductIds(new Set());
     setExpandedBatchIds(new Set());
   }, [startDate, endDate, invalidateDetailCaches]);
@@ -430,15 +435,16 @@ export function CanonicalSalesProfitReport() {
   };
 
   const fetchProductBatches = useCallback(async (productId: string) => {
+    const guard = asyncGuardRef.current!;
     const reqPeriod = `${startDate}::${endDate}`;
-    const reqGen = cacheGenRef.current;
-    if (batchesCacheRef.current[productId] && activePeriodKeyRef.current === reqPeriod) {
+    if (batchesCacheRef.current[productId] && guard.activePeriodKey === reqPeriod) {
       return batchesCacheRef.current[productId];
     }
-    const flightKey = `${reqPeriod}::${reqGen}::${productId}`;
+    const flightKey = `${reqPeriod}::${guard.cacheGen}::${productId}`;
     const existing = inFlightBatchesRef.current.get(flightKey);
     if (existing) return existing;
 
+    const token = guard.beginKeyOp('batch', productId);
     const promise = (async () => {
       setLoadingBatchesMap(prev => ({ ...prev, [productId]: true }));
       try {
@@ -449,20 +455,22 @@ export function CanonicalSalesProfitReport() {
         });
         if (rpcErr) throw rpcErr;
         const bList = adaptProductBatchesResponse(res, productId) as BatchProfitabilityRow[];
-        if (activePeriodKeyRef.current === reqPeriod && cacheGenRef.current === reqGen) {
+        if (guard.isKeyCacheCurrent(token)) {
           batchesCacheRef.current[productId] = bList;
           setBatchesCache(prev => ({ ...prev, [productId]: bList }));
         }
         return bList;
       } catch (err: any) {
-        if (activePeriodKeyRef.current === reqPeriod && cacheGenRef.current === reqGen) {
+        if (guard.isKeyCacheCurrent(token)) {
           console.error('Error loading product batches:', err);
           setError(err?.message || 'Failed to load product batch breakdown');
         }
         throw err;
       } finally {
         inFlightBatchesRef.current.delete(flightKey);
-        setLoadingBatchesMap(prev => ({ ...prev, [productId]: false }));
+        if (guard.isKeyLoadingOwner(token)) {
+          setLoadingBatchesMap(prev => ({ ...prev, [productId]: false }));
+        }
       }
     })();
 
@@ -472,15 +480,16 @@ export function CanonicalSalesProfitReport() {
 
   const fetchBatchOrders = useCallback(async (batchId: string) => {
     if (!batchId) return [];
+    const guard = asyncGuardRef.current!;
     const reqPeriod = `${startDate}::${endDate}`;
-    const reqGen = cacheGenRef.current;
-    if (ordersCacheRef.current[batchId] && activePeriodKeyRef.current === reqPeriod) {
+    if (ordersCacheRef.current[batchId] && guard.activePeriodKey === reqPeriod) {
       return ordersCacheRef.current[batchId];
     }
-    const flightKey = `${reqPeriod}::${reqGen}::${batchId}`;
+    const flightKey = `${reqPeriod}::${guard.cacheGen}::${batchId}`;
     const existing = inFlightOrdersRef.current.get(flightKey);
     if (existing) return existing;
 
+    const token = guard.beginKeyOp('order', batchId);
     const promise = (async () => {
       setLoadingOrdersMap(prev => ({ ...prev, [batchId]: true }));
       try {
@@ -542,20 +551,22 @@ export function CanonicalSalesProfitReport() {
           };
         });
 
-        if (activePeriodKeyRef.current === reqPeriod && cacheGenRef.current === reqGen) {
+        if (guard.isKeyCacheCurrent(token)) {
           ordersCacheRef.current[batchId] = oList;
           setOrdersCache(prev => ({ ...prev, [batchId]: oList }));
         }
         return oList;
       } catch (err: any) {
-        if (activePeriodKeyRef.current === reqPeriod && cacheGenRef.current === reqGen) {
+        if (guard.isKeyCacheCurrent(token)) {
           console.error('Error loading batch orders:', err);
           setError(err?.message || 'Failed to load batch invoice order details');
         }
         throw err;
       } finally {
         inFlightOrdersRef.current.delete(flightKey);
-        setLoadingOrdersMap(prev => ({ ...prev, [batchId]: false }));
+        if (guard.isKeyLoadingOwner(token)) {
+          setLoadingOrdersMap(prev => ({ ...prev, [batchId]: false }));
+        }
       }
     })();
 
@@ -570,11 +581,19 @@ export function CanonicalSalesProfitReport() {
         next.delete(productId);
       } else {
         next.add(productId);
-        void fetchProductBatches(productId).then((batches) => {
-          batches.forEach((b) => {
-            if (b.batch_id) void fetchBatchOrders(b.batch_id);
+        void fetchProductBatches(productId)
+          .then((batches) => {
+            batches.forEach((b) => {
+              if (b.batch_id) {
+                void fetchBatchOrders(b.batch_id).catch((err) => {
+                  console.error('Error loading expanded batch orders:', err);
+                });
+              }
+            });
+          })
+          .catch((err) => {
+            console.error('Error expanding product batches:', err);
           });
-        });
       }
       return next;
     });
@@ -587,7 +606,9 @@ export function CanonicalSalesProfitReport() {
         next.delete(batchId);
       } else {
         next.add(batchId);
-        void fetchBatchOrders(batchId);
+        void fetchBatchOrders(batchId).catch((err) => {
+          console.error('Error expanding batch orders:', err);
+        });
       }
       return next;
     });
@@ -595,25 +616,45 @@ export function CanonicalSalesProfitReport() {
 
   // Open Product Drilldown Modal
   const handleOpenProduct = async (prod: ProductProfitabilityRow) => {
+    const guard = asyncGuardRef.current!;
+    const modalToken = guard.beginModal(prod.product_id);
     setSelectedProduct(prod);
     setModalExpandedBatchId(null);
+    setModalProductBatches([]);
     setLoadingModalBatches(true);
     try {
       const bList = await fetchProductBatches(prod.product_id);
-      setModalProductBatches(bList);
+      if (guard.isModalCurrent(modalToken)) {
+        setModalProductBatches(bList);
+      }
     } catch (err: any) {
-      console.error('Error loading product batches:', err);
+      if (guard.isModalCurrent(modalToken)) {
+        console.error('Error loading product batches:', err);
+      }
     } finally {
-      setLoadingModalBatches(false);
+      if (guard.modalReqId === modalToken.reqId) {
+        setLoadingModalBatches(false);
+      }
     }
   };
+
+  const closeProductModal = useCallback(() => {
+    asyncGuardRef.current?.closeModal();
+    setSelectedProduct(null);
+    setModalProductBatches([]);
+    setLoadingModalBatches(false);
+  }, []);
 
   const toggleModalBatchExpand = async (batchKey: string, batchId: string | null) => {
     if (modalExpandedBatchId === batchKey) {
       setModalExpandedBatchId(null);
     } else {
       setModalExpandedBatchId(batchKey);
-      if (batchId) void fetchBatchOrders(batchId);
+      if (batchId) {
+        void fetchBatchOrders(batchId).catch((err) => {
+          console.error('Error loading modal batch orders:', err);
+        });
+      }
     }
   };
 
@@ -1321,7 +1362,7 @@ export function CanonicalSalesProfitReport() {
                 <p className="text-xs text-gray-500">{selectedProduct.product_code || 'No Product Code'}</p>
               </div>
               <button
-                onClick={() => setSelectedProduct(null)}
+                onClick={closeProductModal}
                 className="p-1.5 rounded-lg hover:bg-gray-200 text-gray-500 transition"
               >
                 <X className="w-5 h-5" />
