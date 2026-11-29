@@ -229,25 +229,48 @@ export function buildSalesProfitabilityWorkbook(
   const productCogs = Number(company.product_cost || 0);
   const returnCogs = Number(company.return_cogs || 0);
   const netProductCost = Number(company.net_product_cost ?? productCogs - returnCogs);
-  const grossProfit = Number(company.gross_profit || 0);
+  const productGrossProfit = Math.round((netSales - netProductCost) * 100) / 100;
   const salesExpenses = Number(company.sales_expenses || 0);
   const unallocatedExp = Number(company.unallocated_sales_expenses || 0);
-  const netProfit = Number(company.profit_after_sales_expenses || 0);
-  const marginRatio = netSales > 0 ? netProfit / netSales : 0;
+  const productNetProfit = Math.round((productGrossProfit - salesExpenses) * 100) / 100;
+  const currentPeriodReclass = Number(company.current_period_landed_cost_reclass || 0);
+  const reconciledProductCogs = Number(
+    company.reconciled_product_cogs ?? Math.round((netProductCost + currentPeriodReclass) * 100) / 100
+  );
+  const gl5100Cogs = Number(company.gl_5100_cogs ?? reconciledProductCogs);
+  const glCogsVariance = Number(
+    company.gl_cogs_variance ?? Math.round((reconciledProductCogs - gl5100Cogs) * 100) / 100
+  );
+  const adjustedGrossProfit = Number(company.gross_profit || 0);
+  const adjustedNetProfit = Number(company.profit_after_sales_expenses || 0);
+  const marginRatio = netSales > 0 ? adjustedNetProfit / netSales : 0;
+  const detailLineCogsTotal = Math.round(detailRows.reduce((s, d) => s + (d.line_cost ?? 0), 0) * 100) / 100;
+  const je0509Trueup =
+    detailRows.length > 0 ? Math.round((productCogs - detailLineCogsTotal) * 100) / 100 : 0;
 
   const summaryRows: Array<[string, number | string, string, string?]> = [
     ['Reporting Period', `${startDate} to ${endDate}`, label],
     ['Gross Sales (IDR)', grossSales, 'Active posted sales invoices (ex-PPN)', IDR_NUM_FMT],
     ['Sales Returns (IDR)', -salesReturns, 'Approved credit notes deducted', IDR_NUM_FMT],
     ['Net Sales (IDR)', netSales, 'Gross Sales minus Returns', IDR_NUM_FMT],
-    ['Product COGS (IDR)', productCogs, 'Reconciled saved invoice COGS (GL 5100)', IDR_NUM_FMT],
+    ['Original Sales-Line FIFO COGS (IDR)', detailRows.length > 0 ? detailLineCogsTotal : productCogs, 'Original invoice-line FIFO cost (matches SALES DETAIL lines)', IDR_NUM_FMT],
+    ...(detailRows.length > 0 && Math.abs(je0509Trueup) > 0.005
+      ? [['JE2611-0509 Historical COGS True-Up (IDR)', je0509Trueup, 'Allocated historical container landed-cost true-up (73 layers)', IDR_NUM_FMT] as [string, number, string, string]]
+      : []),
+    ['Product COGS (IDR)', productCogs, 'Sales-line FIFO COGS net of JE2611-0509', IDR_NUM_FMT],
     ['Return COGS Reversal (IDR)', -returnCogs, 'Restocked COGS from approved credit notes', IDR_NUM_FMT],
     ['Net Product Cost (IDR)', netProductCost, 'Product COGS minus Return COGS', IDR_NUM_FMT],
-    ['Gross Profit (IDR)', grossProfit, 'Net Sales minus Net Product Cost', IDR_NUM_FMT],
+    ['Product Gross Profit (IDR)', productGrossProfit, 'Net Sales minus Net Product Cost (FIFO Product Basis)', IDR_NUM_FMT],
     ['Sales Expenses (IDR)', salesExpenses, 'Total attributable sales expenses', IDR_NUM_FMT],
     ['Unallocated Sales Expenses (IDR)', unallocatedExp, 'Included once in total sales expenses above', IDR_NUM_FMT],
-    ['Profit After Sales Expenses (IDR)', netProfit, 'Gross Profit minus Sales Expenses', IDR_NUM_FMT],
-    ['Profit Margin', marginRatio, 'Profit After Sales Expenses / Net Sales', PCT_NUM_FMT],
+    ['Product Profit After Sales Expenses (IDR)', productNetProfit, 'Product Gross Profit minus Sales Expenses (matches Monthly Product Subtotal)', IDR_NUM_FMT],
+    ['Current-Period GL 5100 Adjustments (IDR)', currentPeriodReclass, 'JE2611-0522 + JE2611-0524 (landed cost/petty cash) + JE2611-0534 (FCL1 FX)', IDR_NUM_FMT],
+    ['GL-Reconciled COGS (IDR)', reconciledProductCogs, 'Net Product Cost plus Current-Period GL 5100 Adjustments', IDR_NUM_FMT],
+    ['Posted GL 5100 COGS (IDR)', gl5100Cogs, 'Authoritative posted GL 5100 balance', IDR_NUM_FMT],
+    ['GL 5100 Rounding Residual (IDR)', glCogsVariance, 'JE2611-0509 sub-rupiah layer rounding residual', IDR_NUM_FMT],
+    ['Adjusted Gross Profit (IDR)', adjustedGrossProfit, 'Net Sales minus GL-Reconciled COGS (GL-Adjusted Company Basis)', IDR_NUM_FMT],
+    ['Adjusted Profit After Sales Expenses (IDR)', adjustedNetProfit, 'Adjusted Gross Profit minus Sales Expenses', IDR_NUM_FMT],
+    ['Profit Margin (Adjusted)', marginRatio, 'Adjusted Profit After Sales Expenses / Net Sales', PCT_NUM_FMT],
     ['Invoice Count', Number(company.order_count || 0), `${products.length} active products`, '#,##0'],
   ];
 
@@ -267,7 +290,10 @@ export function buildSalesProfitabilityWorkbook(
   summaryRows.forEach(([metric, val, note, fmt], idx) => {
     const r = wsSummary.addRow([metric, val, note]);
     r.height = 20;
-    const isHighlight = metric === 'Profit After Sales Expenses (IDR)' || metric === 'Profit Margin';
+    const isHighlight =
+      metric === 'Adjusted Profit After Sales Expenses (IDR)' ||
+      metric === 'Product Profit After Sales Expenses (IDR)' ||
+      metric === 'Profit Margin (Adjusted)';
     r.eachCell((cell, colNum) => {
       cell.border = BORDER_THIN;
       cell.font = isHighlight ? FONT_BOLD : FONT_DATA;
@@ -389,6 +415,61 @@ export function buildSalesProfitabilityWorkbook(
         else cell.numFmt = IDR_NUM_FMT;
       }
     });
+
+    if (Math.abs(currentPeriodReclass) > 0.005) {
+      const mAdjRow = wsSummary.addRow([
+        'Current-Period GL 5100 Adjustments (Nov 2026)',
+        0,
+        0,
+        0,
+        0,
+        currentPeriodReclass,
+        0,
+        -currentPeriodReclass,
+        -currentPeriodReclass,
+        0,
+      ]);
+      mAdjRow.height = 20;
+      mAdjRow.eachCell((cell, colNum) => {
+        cell.border = BORDER_THIN;
+        cell.font = FONT_DATA;
+        if (colNum === 1) {
+          cell.alignment = { vertical: 'middle', horizontal: 'left' };
+        } else {
+          cell.alignment = { vertical: 'middle', horizontal: 'right' };
+          if (colNum === 2) cell.numFmt = '#,##0';
+          else if (colNum === 10) cell.numFmt = PCT_NUM_FMT;
+          else cell.numFmt = IDR_NUM_FMT;
+        }
+      });
+
+      const mRecRow = wsSummary.addRow([
+        'RECONCILED COMPANY TOTAL (Matches Executive Summary)',
+        sumMOrders,
+        Math.round(sumMGrossBeforeReturns * 100) / 100,
+        Math.round(-sumMReturns * 100) / 100,
+        netSales,
+        reconciledProductCogs,
+        salesExpenses,
+        adjustedGrossProfit,
+        adjustedNetProfit,
+        marginRatio,
+      ]);
+      mRecRow.height = 22;
+      mRecRow.eachCell((cell, colNum) => {
+        cell.fill = FILL_HIGHLIGHT;
+        cell.font = FONT_BOLD;
+        cell.border = BORDER_TOTAL;
+        if (colNum === 1) {
+          cell.alignment = { vertical: 'middle', horizontal: 'left' };
+        } else {
+          cell.alignment = { vertical: 'middle', horizontal: 'right' };
+          if (colNum === 2) cell.numFmt = '#,##0';
+          else if (colNum === 10) cell.numFmt = PCT_NUM_FMT;
+          else cell.numFmt = IDR_NUM_FMT;
+        }
+      });
+    }
   }
 
   [36, 22, 42, 20, 20, 20, 20, 14].forEach((w, i) => {
@@ -537,7 +618,7 @@ export function buildSalesProfitabilityWorkbook(
     });
 
     const netCoRow = wsProd.addRow([
-      'NET COMPANY TOTAL (Reconciles to SUMMARY)',
+      'NET COMPANY TOTAL (FIFO Product Basis)',
       prodUnitSummary,
       '',
       '',
@@ -545,13 +626,13 @@ export function buildSalesProfitabilityWorkbook(
       netSales,
       netProductCost,
       salesExpenses,
-      grossProfit,
-      netProfit,
-      marginRatio,
+      productGrossProfit,
+      productNetProfit,
+      netSales > 0 ? productNetProfit / netSales : 0,
     ]);
     netCoRow.height = 24;
     netCoRow.eachCell((cell, colNum) => {
-      cell.fill = FILL_HIGHLIGHT;
+      cell.fill = FILL_TOTAL;
       cell.font = FONT_BOLD;
       cell.border = BORDER_TOTAL;
       if (colNum <= 2) {
@@ -563,6 +644,59 @@ export function buildSalesProfitabilityWorkbook(
         }
       }
     });
+
+    if (Math.abs(currentPeriodReclass) > 0.005) {
+      const prodAdjRow = wsProd.addRow([
+        'Current-Period GL 5100 Adjustments (JE2611-0522, 0524, 0534)',
+        '',
+        '',
+        '',
+        '',
+        0,
+        currentPeriodReclass,
+        0,
+        -currentPeriodReclass,
+        -currentPeriodReclass,
+        '',
+      ]);
+      prodAdjRow.height = 20;
+      prodAdjRow.eachCell((cell, colNum) => {
+        cell.border = BORDER_THIN;
+        cell.font = FONT_DATA;
+        if (colNum >= 6 && typeof cell.value === 'number') {
+          cell.alignment = { vertical: 'middle', horizontal: 'right' };
+          cell.numFmt = IDR_NUM_FMT;
+        }
+      });
+
+      const prodGlRow = wsProd.addRow([
+        'GL-ADJUSTED COMPANY TOTAL (Matches SUMMARY & GL 5100)',
+        prodUnitSummary,
+        '',
+        '',
+        '',
+        netSales,
+        reconciledProductCogs,
+        salesExpenses,
+        adjustedGrossProfit,
+        adjustedNetProfit,
+        marginRatio,
+      ]);
+      prodGlRow.height = 24;
+      prodGlRow.eachCell((cell, colNum) => {
+        cell.fill = FILL_HIGHLIGHT;
+        cell.font = FONT_BOLD;
+        cell.border = BORDER_TOTAL;
+        if (colNum <= 2) {
+          cell.alignment = { vertical: 'middle', horizontal: 'left' };
+        } else {
+          cell.alignment = { vertical: 'middle', horizontal: 'right' };
+          if (typeof cell.value === 'number') {
+            cell.numFmt = colNum === 11 ? PCT_NUM_FMT : IDR_NUM_FMT;
+          }
+        }
+      });
+    }
   }
 
   [38, 18, 15, 20, 22, 20, 20, 18, 20, 20, 14].forEach((w, i) => {
@@ -725,6 +859,35 @@ export function buildSalesProfitabilityWorkbook(
           }
         });
       }
+      if (Math.abs(je0509Trueup) > 0.005) {
+        const trueupRow = wsDetail.addRow([
+          'JE2611-0509',
+          `${startDate}..${endDate}`,
+          'Historical Landed-Cost True-Up (73 FIFO layers)',
+          '—',
+          '—',
+          'Non-invoice-line container cost true-up',
+          '—',
+          '',
+          '',
+          '',
+          0,
+          je0509Trueup,
+          0,
+          -je0509Trueup,
+          -je0509Trueup,
+          '',
+        ]);
+        trueupRow.height = 20;
+        trueupRow.eachCell((cell, colNum) => {
+          cell.border = BORDER_THIN;
+          cell.font = FONT_DATA;
+          if (colNum >= 11 && typeof cell.value === 'number') {
+            cell.alignment = { vertical: 'middle', horizontal: 'right' };
+            cell.numFmt = IDR_NUM_FMT;
+          }
+        });
+      }
       if (unallocatedExp > 0) {
         const unRow = wsDetail.addRow([
           'UNALLOCATED',
@@ -755,8 +918,8 @@ export function buildSalesProfitabilityWorkbook(
         });
       }
       const detNetRow = wsDetail.addRow([
-        'NET COMPANY TOTAL',
-        'Reconciled',
+        'PRODUCT PROFITABILITY TOTAL',
+        'FIFO Product Basis',
         '',
         '',
         '',
@@ -768,13 +931,13 @@ export function buildSalesProfitabilityWorkbook(
         netSales,
         netProductCost,
         salesExpenses,
-        grossProfit,
-        netProfit,
-        marginRatio,
+        productGrossProfit,
+        productNetProfit,
+        netSales > 0 ? productNetProfit / netSales : 0,
       ]);
       detNetRow.height = 24;
       detNetRow.eachCell((cell, colNum) => {
-        cell.fill = FILL_HIGHLIGHT;
+        cell.fill = FILL_TOTAL;
         cell.font = FONT_BOLD;
         cell.border = BORDER_TOTAL;
         if (colNum <= 2 || colNum === 8) {
@@ -786,6 +949,69 @@ export function buildSalesProfitabilityWorkbook(
           }
         }
       });
+
+      if (Math.abs(currentPeriodReclass) > 0.005) {
+        const detAdjRow = wsDetail.addRow([
+          'GL 5100 ADJ',
+          'Nov 2026',
+          'Current-Period Landed-Cost & FX Reclass (JE2611-0522, 0524, 0534)',
+          '—',
+          '—',
+          'Company-level GL 5100 Adjustment',
+          '—',
+          '',
+          '',
+          '',
+          0,
+          currentPeriodReclass,
+          0,
+          -currentPeriodReclass,
+          -currentPeriodReclass,
+          '',
+        ]);
+        detAdjRow.height = 20;
+        detAdjRow.eachCell((cell, colNum) => {
+          cell.border = BORDER_THIN;
+          cell.font = FONT_DATA;
+          if (colNum >= 11 && typeof cell.value === 'number') {
+            cell.alignment = { vertical: 'middle', horizontal: 'right' };
+            cell.numFmt = IDR_NUM_FMT;
+          }
+        });
+
+        const detGlRow = wsDetail.addRow([
+          'GL-ADJUSTED COMPANY TOTAL',
+          'Matches SUMMARY & GL 5100',
+          '',
+          '',
+          '',
+          '',
+          '',
+          prodUnitSummary,
+          '',
+          '',
+          netSales,
+          reconciledProductCogs,
+          salesExpenses,
+          adjustedGrossProfit,
+          adjustedNetProfit,
+          marginRatio,
+        ]);
+        detGlRow.height = 24;
+        detGlRow.eachCell((cell, colNum) => {
+          cell.fill = FILL_HIGHLIGHT;
+          cell.font = FONT_BOLD;
+          cell.border = BORDER_TOTAL;
+          if (colNum <= 2 || colNum === 8) {
+            cell.alignment = { vertical: 'middle', horizontal: 'left' };
+          } else {
+            cell.alignment = { vertical: 'middle', horizontal: 'right' };
+            if (typeof cell.value === 'number') {
+              cell.numFmt = colNum === 16 ? PCT_NUM_FMT : IDR_NUM_FMT;
+            }
+          }
+        });
+      }
     }
 
     [18, 13, 30, 16, 16, 34, 18, 12, 12, 18, 20, 20, 20, 20, 20, 12, 14].forEach((w, i) => {

@@ -34,6 +34,10 @@ export interface CompanyProfitabilitySummary {
   has_credit_note_item_subtotal_mismatch?: boolean;
   profitability_certified?: boolean;
   certification_status?: string;
+  current_period_landed_cost_reclass?: number;
+  reconciled_product_cogs?: number;
+  gl_5100_cogs?: number;
+  gl_cogs_variance?: number;
   cancelled_invoices?: {
     count: number;
     total_amount: number;
