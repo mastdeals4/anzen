@@ -274,7 +274,7 @@ export function Layout({ children }: LayoutProps) {
     setLanguage(language === 'en' ? 'id' : 'en');
   };
 
-  const showDateRange = !['dashboard', 'crm', 'command-center', 'settings'].includes(currentPage);
+  const showDateRange = !['dashboard', 'crm', 'command-center', 'settings', 'reports'].includes(currentPage);
 
   const navigate = (id: string) => {
     setCurrentPage(id);

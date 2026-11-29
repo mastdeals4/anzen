@@ -66,7 +66,7 @@ function useReport<T>(name: string, dateRange: DateRange) {
 function Toolbar({ onRefresh }: { onRefresh: () => void }) { return <div className="flex justify-end"><button onClick={onRefresh} className="inline-flex items-center gap-1.5 px-3 py-2 text-xs text-gray-600 bg-white border border-gray-200 rounded-lg hover:bg-gray-50"><RefreshCw className="w-3.5 h-3.5" />Refresh</button></div>; }
 
 function SalesProfitTab({ dateRange: _dateRange }: { dateRange: DateRange }) {
-  return <CanonicalSalesProfitReport />;
+  return <CanonicalSalesProfitReport embeddedInReports />;
 }
 
 function MonthlySalesTab({ dateRange }: { dateRange: DateRange }) {
@@ -92,10 +92,40 @@ function ExpenseVsProfitTab({ dateRange }: { dateRange: DateRange }) {
   return <section className="space-y-4"><p className="text-sm text-blue-800 bg-blue-50 border border-blue-100 rounded-lg p-3">Operational management view — Finance P&amp;L is available in Finance Reports. This is not Finance Net Profit.</p><div className="grid grid-cols-2 lg:grid-cols-4 gap-4"><StatCard label="Revenue ex-PPN" value={formatCurrency(data.total_sales)} /><StatCard label="Gross Profit" value={formatCurrency(data.gross_profit)} sub={`${data.costed_lines} / ${data.total_lines} lines costed`} /><StatCard label="Outbound Delivery" value={formatCurrency(data.outbound_delivery)} /><StatCard label="Operational Operating Profit" value={formatCurrency(data.operational_profit)} /></div><Toolbar onRefresh={load} /><div className="bg-white border border-gray-200 rounded-xl overflow-hidden"><table className="w-full text-sm"><tbody>{values.map(([label, value]) => <tr key={label} className={`border-t ${label.includes('Profit') ? 'bg-gray-50 font-semibold' : ''}`}><td className="p-4 text-gray-700">{label}</td><td className="p-4 text-right">{label.includes('COGS') || label.includes('Expenses') || label.includes('Outbound') ? `(${formatCurrency(value)})` : formatCurrency(value)}</td></tr>)}</tbody></table></div></section>;
 }
 
+function getReportsPresetRange(preset: string): DateRange {
+  const now = new Date();
+  const year = now.getFullYear();
+  const month = now.getMonth();
+  const toYMD = (d: Date) => {
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  };
+  switch (preset) {
+    case 'this_month':
+      return { startDate: toYMD(new Date(year, month, 1)), endDate: toYMD(new Date(year, month + 1, 0)) };
+    case 'last_month':
+      return { startDate: toYMD(new Date(year, month - 1, 1)), endDate: toYMD(new Date(year, month, 0)) };
+    case 'this_quarter': {
+      const q = Math.floor(month / 3) * 3;
+      return { startDate: toYMD(new Date(year, q, 1)), endDate: toYMD(new Date(year, q + 3, 0)) };
+    }
+    case 'this_year':
+      return { startDate: `${year}-01-01`, endDate: `${year}-12-31` };
+    case 'last_year':
+      return { startDate: `${year - 1}-01-01`, endDate: `${year - 1}-12-31` };
+    case 'all_time':
+    default:
+      return { startDate: '2025-01-29', endDate: toYMD(now) };
+  }
+}
+
 export function Reports() {
-  const { dateRange } = useFinance();
+  const { dateRange, setDateRange } = useFinance();
   const { t } = useLanguage();
   const [activeTab, setActiveTab] = useState<Tab>('sales-profit');
+  const [datePreset, setDatePreset] = useState<string>('custom');
 
   const tabs: { id: Tab; label: string; icon: typeof TrendingUp }[] = [
     { id: 'sales-profit', label: t('operationalReports.salesProfit'), icon: TrendingUp },
@@ -107,37 +137,100 @@ export function Reports() {
 
   return (
     <Layout>
-      <div className="space-y-3">
-        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 bg-white border border-gray-200 rounded-xl px-4 py-2.5 shadow-sm">
-          <div className="flex items-center gap-2.5">
-            <div className="p-1.5 bg-blue-50 text-blue-600 rounded-lg">
-              <BarChart2 className="w-4 h-4" />
+      <div className="space-y-2.5 min-w-0">
+        {/* Compact Unified Reports Navigation & Single Date Control */}
+        <div className="bg-white border border-gray-200 rounded-xl px-3.5 py-2.5 shadow-sm space-y-2">
+          <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <div className="p-1.5 bg-blue-50 text-blue-600 rounded-lg shrink-0">
+                <BarChart2 className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <h1 className="text-sm font-bold text-gray-900 leading-tight truncate">{t('operationalReports.title')}</h1>
+                <p className="text-[11px] text-gray-500 truncate">{t('operationalReports.subtitle')}</p>
+              </div>
             </div>
-            <div>
-              <h1 className="text-sm font-bold text-gray-900 leading-tight">{t('operationalReports.title')}</h1>
-              <p className="text-[11px] text-gray-400">{t('operationalReports.subtitle')}</p>
+
+            <div className="flex gap-1 bg-gray-100 p-0.5 rounded-lg overflow-x-auto max-w-full">
+              {tabs.map((tab) => {
+                const Icon = tab.icon;
+                return (
+                  <button
+                    key={tab.id}
+                    onClick={() => setActiveTab(tab.id)}
+                    className={`flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium whitespace-nowrap transition ${
+                      activeTab === tab.id
+                        ? 'bg-white text-gray-900 shadow-sm font-semibold'
+                        : 'text-gray-500 hover:text-gray-700'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5" />
+                    {tab.label}
+                  </button>
+                );
+              })}
             </div>
           </div>
-          <div className="flex gap-1 bg-gray-100 p-0.5 rounded-lg overflow-x-auto max-w-full">
-            {tabs.map((tab) => {
-              const Icon = tab.icon;
-              return (
+
+          {/* Single Date-Range Control for Reports */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-gray-100">
+            <div className="flex flex-wrap items-center gap-1 bg-gray-100 p-0.5 rounded-lg text-xs font-medium text-gray-600">
+              {[
+                { id: 'this_month', label: 'This Month' },
+                { id: 'last_month', label: 'Last Month' },
+                { id: 'this_quarter', label: 'Quarter' },
+                { id: 'this_year', label: 'Year (2026)' },
+                { id: 'last_year', label: '2025' },
+                { id: 'all_time', label: 'All Time' },
+                { id: 'custom', label: 'Custom' },
+              ].map((p) => (
                 <button
-                  key={tab.id}
-                  onClick={() => setActiveTab(tab.id)}
-                  className={`flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-medium whitespace-nowrap transition ${
-                    activeTab === tab.id
-                      ? 'bg-white text-gray-900 shadow-sm font-semibold'
-                      : 'text-gray-500 hover:text-gray-700'
+                  key={p.id}
+                  type="button"
+                  onClick={() => {
+                    setDatePreset(p.id);
+                    if (p.id !== 'custom') setDateRange(getReportsPresetRange(p.id));
+                  }}
+                  className={`px-2 py-0.5 rounded-md transition text-[11px] ${
+                    datePreset === p.id ? 'bg-white text-gray-900 shadow-sm font-semibold' : 'hover:text-gray-900'
                   }`}
                 >
-                  <Icon className="w-3.5 h-3.5" />
-                  {tab.label}
+                  {p.label}
                 </button>
-              );
-            })}
+              ))}
+            </div>
+
+            <div className="flex items-center gap-1.5 text-xs bg-gray-50 border border-gray-200 px-2 py-1 rounded-md">
+              <Calendar className="w-3.5 h-3.5 text-gray-400 shrink-0" />
+              <input
+                name="start_date"
+                aria-label="Start Date"
+                type="date"
+                value={dateRange.startDate}
+                onChange={(e) => {
+                  const nextStart = e.target.value;
+                  setDatePreset('custom');
+                  if (nextStart) setDateRange({ startDate: nextStart, endDate: dateRange.endDate });
+                }}
+                className="bg-transparent border-0 p-0 text-xs text-gray-700 w-[108px] focus:ring-0 font-mono"
+              />
+              <span className="text-gray-400 text-[10px]">—</span>
+              <input
+                name="end_date"
+                aria-label="End Date"
+                type="date"
+                value={dateRange.endDate}
+                onChange={(e) => {
+                  const nextEnd = e.target.value;
+                  setDatePreset('custom');
+                  if (nextEnd) setDateRange({ startDate: dateRange.startDate, endDate: nextEnd });
+                }}
+                className="bg-transparent border-0 p-0 text-xs text-gray-700 w-[108px] focus:ring-0 font-mono"
+              />
+            </div>
           </div>
         </div>
+
         {activeTab === 'sales-profit' && <SalesProfitTab dateRange={dateRange} />}
         {activeTab === 'monthly' && <MonthlySalesTab dateRange={dateRange} />}
         {activeTab === 'product-perf' && <ProductPerformanceTab dateRange={dateRange} />}

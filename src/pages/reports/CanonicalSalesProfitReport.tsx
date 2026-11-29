@@ -288,11 +288,13 @@ function getDatePreset(preset: string): { start: string; end: string } {
 
 // ─── Main Component ──────────────────────────────────────────────────────────
 
-export function CanonicalSalesProfitReport() {
+export function CanonicalSalesProfitReport({ embeddedInReports = false }: { embeddedInReports?: boolean } = {}) {
   const { dateRange: financeDateRange, setDateRange: setFinanceDateRange } = useFinance();
   const [datePreset, setDatePreset] = useState<string>('custom');
   const [startDate, setStartDate] = useState<string>(financeDateRange?.startDate || '2026-01-01');
   const [endDate, setEndDate] = useState<string>(financeDateRange?.endDate || '2026-12-31');
+  const [showReportNotes, setShowReportNotes] = useState(false);
+  const [showReconciliation, setShowReconciliation] = useState(false);
 
   useEffect(() => {
     if (financeDateRange?.startDate && financeDateRange?.endDate) {
@@ -683,8 +685,47 @@ export function CanonicalSalesProfitReport() {
     : '0 units';
 
   return (
-    <div className="space-y-3">
-      {/* ─── Compact Header & Date Filter Bar ─── */}
+    <div className="space-y-2.5 min-w-0">
+      {/* ─── Compact Header & Actions (Date controls hidden when embedded in Reports.tsx) ─── */}
+      {embeddedInReports ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 bg-white border border-gray-200 rounded-xl px-3.5 py-2 shadow-sm">
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <span className="text-xs font-semibold text-gray-800">
+              Product-level sales margin (ex-PPN, net of credit notes)
+            </span>
+            {company?.certification_status && (
+              <span
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
+                  company.profitability_certified
+                    ? 'bg-emerald-100 text-emerald-800'
+                    : 'bg-amber-100 text-amber-800'
+                }`}
+              >
+                <span className={`w-1.5 h-1.5 rounded-full ${company.profitability_certified ? 'bg-emerald-600' : 'bg-amber-600'}`} />
+                {company.certification_status}
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              onClick={() => setShowExportModal(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-300 rounded-lg hover:bg-emerald-100 shadow-sm transition"
+              title="Export Sales Profitability Report to Excel"
+            >
+              <Download className="w-3.5 h-3.5 text-emerald-700" />
+              Export to Excel
+            </button>
+            <button
+              onClick={loadSummary}
+              disabled={loading}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50 shadow-sm transition disabled:opacity-50"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+              Refresh
+            </button>
+          </div>
+        </div>
+      ) : (
       <div className="bg-white border border-gray-200 rounded-xl px-4 py-2.5 shadow-sm flex flex-col md:flex-row md:items-center justify-between gap-2.5">
         <div className="flex flex-wrap items-center gap-2.5">
           <div>
@@ -768,6 +809,7 @@ export function CanonicalSalesProfitReport() {
           </button>
         </div>
       </div>
+      )}
 
       {error && (
         <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-red-800 text-xs flex items-center justify-between gap-2">
@@ -785,308 +827,242 @@ export function CanonicalSalesProfitReport() {
         </div>
       )}
 
-      {/* ─── Certification & Unresolved Cost Diagnostics Banner ─── */}
-      {company && company.certification_status && (() => {
+      {/* ─── Compact Reconciliation Status Line + 6-Card KPI Grid + Expandable Notes & Reconciliation ─── */}
+      {company && (() => {
         const bridge = computeGl5100CutoffBridge(company, postCutoffGl5100);
-        const hasUnresolvedCost = Boolean(
-          company.has_unreported_cost ||
-            (company.unresolved_return_cogs_count || 0) > 0 ||
-            (company.return_cogs_allocation_mismatch_count || 0) > 0 ||
-            (company.credit_note_item_subtotal_mismatch_count || 0) > 0
-        );
-        const explainedByPostCutoff =
-          bridge.postCutoffCorrectionTotal !== 0 && Math.abs(bridge.residualAfterCorrection) <= 10;
-        const isRoundingOrTimingOnly = !hasUnresolvedCost && (!bridge.isMaterialVariance || explainedByPostCutoff) && bridge.isInventoryRoundingOnly;
+        const hasReturns = Boolean(company.sales_returns && company.sales_returns > 0);
+        const hasCancelled = Boolean(company.cancelled_invoices && company.cancelled_invoices.count > 0);
+        const netSalesVal = company.net_sales ?? (company.gross_sales - (company.sales_returns || 0));
+        const netCogsVal = company.net_product_cost ?? (company.product_cost - (company.return_cogs || 0));
 
         return (
-        <div
-          className={`rounded-lg px-3 py-2 text-xs flex flex-wrap items-center justify-between gap-2 border shadow-xs ${
-            company.profitability_certified
-              ? 'bg-emerald-50/70 border-emerald-200 text-emerald-900'
-              : isRoundingOrTimingOnly
-                ? 'bg-amber-50/80 border-amber-300 text-amber-900'
-                : 'bg-red-50 border-red-300 text-red-900'
-          }`}
-        >
-          <div className="flex items-center gap-2 font-semibold">
-            <span
-              className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase ${
-                company.profitability_certified
-                  ? 'bg-emerald-600 text-white'
-                  : isRoundingOrTimingOnly
-                    ? 'bg-amber-600 text-white'
-                    : 'bg-red-600 text-white'
-              }`}
-            >
-              {company.profitability_certified ? company.certification_status : isRoundingOrTimingOnly ? 'CUTOFF / ROUNDING BRIDGE' : company.certification_status}
-            </span>
-            <span>
-              {company.profitability_certified
-                ? 'All invoice COGS snapshots and credit-note return reversals reconciled to GL 5100.'
-                : hasUnresolvedCost
-                  ? 'Certification blocked: unresolved COGS or return allocation diagnostics detected.'
-                  : explainedByPostCutoff
-                    ? `Period COGS reconciled after post-cutoff ${bridge.postCutoffCorrections.map((c) => `${c.entry_number} (${c.entry_date})`).join(', ')} bridge; rounding residuals only.`
-                    : bridge.isMaterialVariance
-                      ? 'Cross-period GL 5100 cutoff timing difference detected; all invoice COGS lines are resolved.'
-                      : 'Rounding residual only: all invoice COGS lines and return reversals are resolved.'}
-            </span>
-          </div>
-          {!company.profitability_certified && (
-            <div className="text-[11px] font-mono flex flex-wrap gap-3">
-              {company.has_unreported_cost && <span>Unresolved Sales Cost</span>}
-              {(company.unresolved_return_cogs_count || 0) > 0 && (
-                <span>Unresolved Return COGS: {company.unresolved_return_cogs_count}</span>
-              )}
-              {(company.return_cogs_allocation_mismatch_count || 0) > 0 && (
-                <span>Return COGS Mismatch: {company.return_cogs_allocation_mismatch_count}</span>
-              )}
-              {(company.credit_note_item_subtotal_mismatch_count || 0) > 0 && (
-                <span>CN Subtotal Mismatch: {company.credit_note_item_subtotal_mismatch_count}</span>
-              )}
-              {company.has_gl_cogs_mismatch && (
-                <span>
-                  {bridge.postCutoffCorrectionTotal !== 0
-                    ? `GL 5100 Residual (after ${bridge.postCutoffCorrections.map((c) => c.entry_number).join(', ')}): ${formatCurrency(bridge.residualAfterCorrection)}`
-                    : bridge.isMaterialVariance
-                      ? `GL 5100 Cutoff Timing Diff: ${formatCurrency(bridge.rawVariance)}`
-                      : `GL 5100 Rounding Residual: ${formatCurrency(bridge.rawVariance)}`}
-                </span>
-              )}
-              {company.has_inventory_1130_mismatch && (
-                <span>Inv 1130 Rounding Residual: {formatCurrency(bridge.inventory1130RoundingResidual)}</span>
-              )}
-            </div>
-          )}
-        </div>
-        );
-      })()}
-
-      {/* ─── Return-Aware Financial Lineage Banner (if returns exist) ─── */}
-      {Boolean(company?.sales_returns && company.sales_returns > 0) && (
-        <div className="bg-amber-50 border border-amber-200 rounded-lg px-3 py-2 text-xs text-amber-900 flex flex-wrap items-center justify-between gap-2 shadow-sm">
-          <div className="flex items-center gap-1.5 font-medium">
-            <span className="inline-block w-2 h-2 rounded-full bg-amber-500"></span>
-            <span>Sales Returns Deducted:</span>
-            <span className="font-bold text-amber-950">-{formatCurrency(company?.sales_returns || 0)}</span>
-            <span className="text-amber-700">from revenue</span>
-            {Boolean(company?.return_cogs && company.return_cogs > 0) && (
-              <>
-                <span className="text-amber-300">|</span>
-                <span>Restocked COGS Credit:</span>
-                <span className="font-bold text-emerald-800">-{formatCurrency(company?.return_cogs || 0)}</span>
-                <span className="text-emerald-700">from product cost</span>
-              </>
+          <div className="space-y-2">
+            {/* Slim single-line status (only highlighted red if truly unresolved) */}
+            {!company.profitability_certified && (
+              <div className="rounded-lg px-3 py-1.5 text-xs flex flex-wrap items-center justify-between gap-2 border bg-red-50 border-red-200 text-red-900">
+                <div className="flex items-center gap-2 font-medium">
+                  <span className="px-1.5 py-0.5 rounded text-[10px] font-bold uppercase bg-red-600 text-white">
+                    {company.certification_status}
+                  </span>
+                  <span>Unresolved COGS or reconciliation diagnostics detected.</span>
+                </div>
+                <div className="text-[11px] font-mono flex flex-wrap gap-3">
+                  {company.has_unreported_cost && <span>Unresolved Sales Cost</span>}
+                  {(company.unresolved_return_cogs_count || 0) > 0 && (
+                    <span>Unresolved Return COGS: {company.unresolved_return_cogs_count}</span>
+                  )}
+                  {company.has_gl_cogs_mismatch && (
+                    <span>GL 5100 Var: {formatCurrency(bridge.rawVariance)}</span>
+                  )}
+                  {company.has_inventory_1130_mismatch && (
+                    <span>Inv 1130 Var: {formatCurrency(bridge.inventory1130RoundingResidual)}</span>
+                  )}
+                </div>
+              </div>
             )}
-          </div>
-          <div className="text-[11px] text-amber-800 bg-amber-100/70 px-2 py-0.5 rounded font-mono">
-            Net Sales: {formatCurrency(company?.net_sales || (company?.gross_sales || 0) - (company?.sales_returns || 0))} &minus; Net Cost: {formatCurrency(company?.net_product_cost || (company?.product_cost || 0) - (company?.return_cogs || 0))} = Product GP: {formatCurrency((company?.net_sales ?? ((company?.gross_sales || 0) - (company?.sales_returns || 0))) - (company?.net_product_cost ?? ((company?.product_cost || 0) - (company?.return_cogs || 0))))}
-          </div>
-        </div>
-      )}
 
-      {/* ─── Cancelled Sales Invoices Audit Disclosure Banner ─── */}
-      {Boolean(company?.cancelled_invoices && company.cancelled_invoices.count > 0) && (
-        <div className="bg-slate-50 border border-slate-200 rounded-lg px-3 py-2 text-xs text-slate-800 flex flex-wrap items-center justify-between gap-2 shadow-sm">
-          <div className="flex items-center gap-1.5 font-medium">
-            <span className="inline-block w-2 h-2 rounded-full bg-slate-400"></span>
-            <span>Excluded Cancelled Invoices:</span>
-            <span className="font-bold text-slate-900">{company?.cancelled_invoices?.count} invoice(s)</span>
-            <span className="text-slate-600">({formatCurrency(company?.cancelled_invoices?.total_amount || 0)})</span>
-            <span className="text-slate-500 font-normal">&bull; segregated from active sales revenue, inventory COGS, and profit</span>
-          </div>
-          <div className="text-[11px] text-slate-600 bg-slate-200/70 px-2 py-0.5 rounded font-mono">
-            Qty: {formatNumber(company?.cancelled_invoices?.total_qty || 0, 2)} units
-          </div>
-        </div>
-      )}
-
-      {/* ─── Executive Summary KPIs (8 clean metrics) ─── */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-8 gap-2">
-        {/* 1. Gross Sales */}
-        <div className="bg-white border border-gray-200 rounded-lg px-3 py-2 shadow-sm">
-          <p className="text-[11px] text-gray-500 font-medium flex items-center justify-between">
-            <span>Gross Sales</span>
-            <span className="text-[10px] text-gray-400">{company?.order_count || 0} inv</span>
-          </p>
-          <p className="text-sm font-bold text-gray-900 mt-0.5 tabular-nums">
-            {formatCurrency(company?.gross_sales || 0)}
-          </p>
-        </div>
-
-        {/* 2. Sales Returns */}
-        <div className="bg-white border border-gray-200 rounded-lg px-3 py-2 shadow-sm">
-          <p className="text-[11px] text-gray-500 font-medium">Sales Returns</p>
-          <p className="text-sm font-bold text-amber-700 mt-0.5 tabular-nums">
-            {formatCurrency(company?.sales_returns || 0)}
-          </p>
-        </div>
-
-        {/* 3. Net Sales */}
-        <div className="bg-white border border-gray-200 rounded-lg px-3 py-2 shadow-sm">
-          <p className="text-[11px] text-gray-500 font-medium">Net Sales</p>
-          <p className="text-sm font-bold text-gray-900 mt-0.5 tabular-nums">
-            {formatCurrency(company?.net_sales ?? ((company?.gross_sales || 0) - (company?.sales_returns || 0)))}
-          </p>
-        </div>
-
-        {/* 4. Product COGS */}
-        <div className="bg-white border border-gray-200 rounded-lg px-3 py-2 shadow-sm">
-          <p className="text-[11px] text-gray-500 font-medium flex items-center justify-between">
-            <span>Product COGS</span>
-            <span className="text-[10px] text-gray-400">GL 5100</span>
-          </p>
-          <p className="text-sm font-bold text-gray-800 mt-0.5 tabular-nums">
-            {formatCurrency(company?.product_cost || 0)}
-          </p>
-          {Boolean(company?.return_cogs && company.return_cogs > 0) && (
-            <p className="text-[10px] text-emerald-700 font-medium mt-0.5 truncate">
-              Net: {formatCurrency(company?.net_product_cost ?? ((company?.product_cost || 0) - (company?.return_cogs || 0)))}
-            </p>
-          )}
-        </div>
-
-        {/* 5. Gross Profit */}
-        <div className="bg-white border border-gray-200 rounded-lg px-3 py-2 shadow-sm">
-          <p className="text-[11px] text-gray-500 font-medium">Gross Profit</p>
-          <p className={`text-sm font-bold mt-0.5 tabular-nums ${(company?.gross_profit || 0) >= 0 ? 'text-emerald-700' : 'text-red-600'}`}>
-            {formatCurrency(company?.gross_profit || 0)}
-          </p>
-        </div>
-
-        {/* 6. Sales Expenses */}
-        <div className="bg-white border border-gray-200 rounded-lg px-3 py-2 shadow-sm">
-          <p className="text-[11px] text-gray-500 font-medium">Sales Expenses</p>
-          <p className="text-sm font-bold text-amber-700 mt-0.5 tabular-nums">
-            {formatCurrency(company?.sales_expenses || 0)}
-          </p>
-        </div>
-
-        {/* 7. Profit After Sales Expenses */}
-        <div className="bg-emerald-50/70 border border-emerald-400 rounded-lg px-3 py-2 shadow-sm">
-          <p className="text-[11px] font-semibold text-emerald-900">Profit After Expenses</p>
-          <p className={`text-sm font-extrabold mt-0.5 tabular-nums ${(company?.profit_after_sales_expenses || 0) >= 0 ? 'text-emerald-800' : 'text-red-600'}`}>
-            {formatCurrency(company?.profit_after_sales_expenses || 0)}
-          </p>
-        </div>
-
-        {/* 8. Profit Margin */}
-        <div className="bg-white border border-gray-200 rounded-lg px-3 py-2 shadow-sm flex items-center justify-between gap-2">
-          <div className="min-w-0">
-            <p className="text-[11px] text-gray-500 font-medium">Profit Margin</p>
-            <p className="text-[10px] text-gray-400 mt-0.5 truncate" title={unitTotalsLabel}>
-              {unitTotalsLabel}
-            </p>
-          </div>
-          <MarginBadge pct={company?.profit_margin_pct ?? null} />
-        </div>
-      </div>
-
-      {/* ─── GL 5100 & Profitability Reconciliation Bridge ─── */}
-      {company && company.gl_5100_cogs !== undefined && (() => {
-        const bridge = computeGl5100CutoffBridge(company, postCutoffGl5100);
-        return (
-        <div className="bg-white border border-gray-200 rounded-xl px-4 py-2.5 shadow-sm text-xs">
-          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-gray-100">
-            <span className="font-bold text-gray-800 uppercase tracking-wider text-[11px]">
-              GL 5100 &amp; Profitability Reconciliation Bridge
-            </span>
-            <span className="text-[11px] font-mono text-gray-500 flex flex-wrap gap-3">
-              <span>Posted GL 5100 ({endDate}): <strong className="text-gray-900">{formatCurrency(bridge.postedGl5100AtCutoff)}</strong></span>
-              <span>
-                {bridge.postCutoffCorrectionTotal !== 0
-                  ? 'Post-Bridge Rounding: '
-                  : bridge.isMaterialVariance
-                    ? 'Cutoff Timing Diff: '
-                    : 'Rounding Diff: '}
-                <strong className={Math.abs(bridge.postCutoffCorrectionTotal !== 0 ? bridge.residualAfterCorrection : bridge.rawVariance) <= 10 ? 'text-emerald-700' : 'text-amber-700'}>
-                  {formatCurrency(bridge.postCutoffCorrectionTotal !== 0 ? bridge.residualAfterCorrection : bridge.rawVariance)}
-                </strong>
-              </span>
-              <span>Inv 1130 Rounding: <strong className="text-slate-700">{formatCurrency(bridge.inventory1130RoundingResidual)}</strong></span>
-            </span>
-          </div>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-2">
-            <div className="bg-slate-50/70 rounded-lg px-3 py-2 border border-slate-200/70 space-y-1">
-              <div className="text-[10px] font-bold uppercase text-slate-500">1. Product-Level FIFO Profitability</div>
-              <div className="flex justify-between"><span>Net Sales:</span><span className="font-mono font-semibold">{formatCurrency(company.net_sales ?? (company.gross_sales - (company.sales_returns || 0)))}</span></div>
-              <div className="flex justify-between"><span>Net Product Cost:</span><span className="font-mono font-semibold">{formatCurrency(company.net_product_cost ?? (company.product_cost - (company.return_cogs || 0)))}</span></div>
-              <div className="flex justify-between border-t border-slate-200 pt-1">
-                <span className="font-semibold">Product Gross Profit:</span>
-                <span className="font-mono font-bold text-slate-900">
-                  {formatCurrency((company.net_sales ?? (company.gross_sales - (company.sales_returns || 0))) - (company.net_product_cost ?? (company.product_cost - (company.return_cogs || 0))))}
-                </span>
+            {/* ─── 6-Card Executive KPI Grid (2 cols mobile, 4 cols tablet/laptop, 6 cols wide desktop) ─── */}
+            <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-6 gap-2.5">
+              {/* 1. Net Sales */}
+              <div className="bg-white border border-gray-200 rounded-xl px-3.5 py-2.5 shadow-sm min-w-0">
+                <p className="text-[11px] text-gray-500 font-medium flex items-center justify-between gap-1">
+                  <span>Net Sales</span>
+                  <span className="text-[10px] text-gray-400 tabular-nums">{company.order_count || 0} inv</span>
+                </p>
+                <p className="text-sm sm:text-base font-bold text-gray-900 mt-0.5 tabular-nums truncate">
+                  {formatCurrency(netSalesVal)}
+                </p>
+                <p className="text-[10px] text-gray-500 mt-0.5 truncate tabular-nums">
+                  Gross: {formatCurrency(company.gross_sales || 0)}
+                </p>
               </div>
-              <div className="flex justify-between">
-                <span>Product Profit After Expenses:</span>
-                <span className="font-mono font-semibold">
-                  {formatCurrency((company.net_sales ?? (company.gross_sales - (company.sales_returns || 0))) - (company.net_product_cost ?? (company.product_cost - (company.return_cogs || 0))) - (company.sales_expenses || 0))}
-                </span>
+
+              {/* 2. Net Product COGS (clearly distinguished from Original Product COGS) */}
+              <div className="bg-white border border-gray-200 rounded-xl px-3.5 py-2.5 shadow-sm min-w-0">
+                <p className="text-[11px] text-gray-500 font-medium flex items-center justify-between gap-1">
+                  <span>Net Product COGS</span>
+                  <span className="text-[10px] text-gray-400">GL 5100</span>
+                </p>
+                <p className="text-sm sm:text-base font-bold text-gray-900 mt-0.5 tabular-nums truncate">
+                  {formatCurrency(netCogsVal)}
+                </p>
+                <p className="text-[10px] text-gray-500 mt-0.5 truncate tabular-nums">
+                  Orig COGS: {formatCurrency(company.product_cost || 0)}
+                </p>
+              </div>
+
+              {/* 3. Gross Profit */}
+              <div className="bg-white border border-gray-200 rounded-xl px-3.5 py-2.5 shadow-sm min-w-0">
+                <p className="text-[11px] text-gray-500 font-medium">Gross Profit</p>
+                <p className={`text-sm sm:text-base font-bold mt-0.5 tabular-nums truncate ${(company.gross_profit || 0) >= 0 ? 'text-emerald-700' : 'text-red-600'}`}>
+                  {formatCurrency(company.gross_profit || 0)}
+                </p>
+                <p className="text-[10px] text-gray-500 mt-0.5 truncate">
+                  Ex-PPN, net of returns
+                </p>
+              </div>
+
+              {/* 4. Sales Expenses */}
+              <div className="bg-white border border-gray-200 rounded-xl px-3.5 py-2.5 shadow-sm min-w-0">
+                <p className="text-[11px] text-gray-500 font-medium">Sales Expenses</p>
+                <p className="text-sm sm:text-base font-bold text-amber-700 mt-0.5 tabular-nums truncate">
+                  {formatCurrency(company.sales_expenses || 0)}
+                </p>
+                <p className="text-[10px] text-gray-500 mt-0.5 truncate tabular-nums">
+                  Unalloc: {formatCurrency(company.unallocated_sales_expenses || 0)}
+                </p>
+              </div>
+
+              {/* 5. Profit After Expenses */}
+              <div className="bg-emerald-50/70 border border-emerald-300 rounded-xl px-3.5 py-2.5 shadow-sm min-w-0">
+                <p className="text-[11px] font-semibold text-emerald-900">Profit After Expenses</p>
+                <p className={`text-sm sm:text-base font-extrabold mt-0.5 tabular-nums ${(company.profit_after_sales_expenses || 0) >= 0 ? 'text-emerald-800' : 'text-red-600'} truncate`}>
+                  {formatCurrency(company.profit_after_sales_expenses || 0)}
+                </p>
+                <p className="text-[10px] text-emerald-800/80 mt-0.5 truncate">
+                  After all sales expenses
+                </p>
+              </div>
+
+              {/* 6. Profit Margin */}
+              <div className="bg-white border border-gray-200 rounded-xl px-3.5 py-2.5 shadow-sm flex items-center justify-between gap-2 min-w-0">
+                <div className="min-w-0">
+                  <p className="text-[11px] text-gray-500 font-medium">Profit Margin</p>
+                  <p className="text-[10px] text-gray-500 mt-0.5 truncate" title={unitTotalsLabel}>
+                    {unitTotalsLabel}
+                  </p>
+                </div>
+                <MarginBadge pct={company.profit_margin_pct ?? null} />
               </div>
             </div>
 
-            <div className="bg-amber-50/50 rounded-lg px-3 py-2 border border-amber-200/70 space-y-1">
-              <div className="text-[10px] font-bold uppercase text-amber-800">2. Period &amp; Post-Cutoff GL 5100 Adjustments</div>
-              <div className="flex justify-between"><span>In-Period Landed-Cost &amp; FX Reclass:</span><span className="font-mono font-semibold text-amber-900">{formatCurrency(company.current_period_landed_cost_reclass || 0)}</span></div>
-              {bridge.postCutoffCorrectionTotal !== 0 && (
-                <>
-                  <div className="flex justify-between">
-                    <span>Period-Attributable Correction ({bridge.postCutoffCorrections.map((c) => `${c.entry_number}, ${c.allocation_count} allocs`).join('; ')}):</span>
-                    <span className="font-mono font-semibold text-amber-900">{formatCurrency(bridge.postCutoffCorrectionTotal)}</span>
-                  </div>
-                  <div className="flex justify-between text-[11px] text-amber-800">
-                    <span>Full Journal Posting (Posted {bridge.postCutoffCorrections.map((c) => c.entry_date).join(', ')}):</span>
-                    <span className="font-mono">{formatCurrency(bridge.postCutoffFullJournalTotal)}</span>
-                  </div>
-                  {bridge.fullJournalRoundingResidual !== 0 && (
-                    <div className="flex justify-between text-[11px] text-amber-800">
-                      <span>Full-Journal vs Allocation Rounding:</span>
-                      <span className="font-mono">{formatCurrency(bridge.fullJournalRoundingResidual)}</span>
+            {/* ─── Compact Expandable Sections: Report Notes & Accounting Reconciliation ─── */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-2">
+              {(hasReturns || hasCancelled) && (
+                <div className="bg-white border border-gray-200 rounded-xl overflow-hidden shadow-xs">
+                  <button
+                    type="button"
+                    onClick={() => setShowReportNotes(v => !v)}
+                    className="w-full px-3.5 py-2 flex items-center justify-between text-xs font-semibold text-gray-700 hover:bg-gray-50 transition-colors"
+                  >
+                    <span className="flex items-center gap-1.5">
+                      {showReportNotes ? <ChevronDown className="w-3.5 h-3.5 text-gray-500" /> : <ChevronRight className="w-3.5 h-3.5 text-gray-500" />}
+                      <span>Report Notes</span>
+                      <span className="text-[11px] font-normal text-gray-500">
+                        ({[hasReturns ? 'Sales Returns' : null, hasCancelled ? 'Excluded Cancelled' : null].filter(Boolean).join(' · ')})
+                      </span>
+                    </span>
+                    <span className="text-[11px] font-mono text-gray-500">
+                      {showReportNotes ? 'Hide' : 'Details'}
+                    </span>
+                  </button>
+                  {showReportNotes && (
+                    <div className="px-3.5 py-2.5 border-t border-gray-100 bg-gray-50/50 text-xs space-y-2">
+                      {hasReturns && (
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-gray-700">
+                            <strong>Sales Returns Deducted:</strong> {formatCurrency(company.sales_returns || 0)}
+                            {Boolean(company.return_cogs && company.return_cogs > 0) && (
+                              <span className="text-emerald-700 ml-2">
+                                (Restocked COGS Credit: {formatCurrency(company.return_cogs || 0)})
+                              </span>
+                            )}
+                          </span>
+                          <span className="text-[11px] font-mono text-gray-500">
+                            Net Sales {formatCurrency(netSalesVal)} − Net COGS {formatCurrency(netCogsVal)}
+                          </span>
+                        </div>
+                      )}
+                      {hasCancelled && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-gray-600">
+                          <span>
+                            <strong>Excluded Cancelled Invoices:</strong> {company.cancelled_invoices?.count} invoice(s) ({formatCurrency(company.cancelled_invoices?.total_amount || 0)})
+                          </span>
+                          <span className="text-[11px] font-mono text-gray-500">
+                            Qty: {formatNumber(company.cancelled_invoices?.total_qty || 0, 2)} units
+                          </span>
+                        </div>
+                      )}
                     </div>
                   )}
-                </>
+                </div>
               )}
-              <div className="text-[10px] text-amber-800/90 leading-snug pt-0.5">
-                {bridge.postCutoffCorrectionTotal !== 0
-                  ? `Later-posted ${bridge.postCutoffCorrections.map((c) => `${c.entry_number} (${c.entry_date})`).join(', ')} reduces earlier-period sales COGS; profitability includes it while GL at ${endDate} reflects postings up to cutoff.`
-                  : 'Includes in-period landed-cost / petty-cash capitalizations (JE2611-0522, JE2611-0524) and 1st FCL source PI FX alignment (JE2611-0534).'}
-              </div>
-            </div>
 
-            <div className="bg-emerald-50/50 rounded-lg px-3 py-2 border border-emerald-200/70 space-y-1">
-              <div className="text-[10px] font-bold uppercase text-emerald-800">3. GL-Adjusted Company Profitability</div>
-              <div className="flex justify-between"><span>GL-Reconciled COGS:</span><span className="font-mono font-semibold">{formatCurrency(bridge.reconciledCogs)}</span></div>
-              <div className="flex justify-between"><span>Posted GL 5100 COGS (at {endDate}):</span><span className="font-mono font-semibold">{formatCurrency(bridge.postedGl5100AtCutoff)}</span></div>
-              {bridge.postCutoffCorrectionTotal !== 0 && (
-                <div className="flex justify-between"><span>GL 5100 After Post-Cutoff Correction:</span><span className="font-mono font-semibold">{formatCurrency(bridge.gl5100AfterPostCutoffCorrection)}</span></div>
+              {company.gl_5100_cogs !== undefined && (
+                <div className={`bg-white border border-gray-200 rounded-xl overflow-hidden shadow-xs ${!(hasReturns || hasCancelled) ? 'lg:col-span-2' : ''}`}>
+                  <button
+                    type="button"
+                    onClick={() => setShowReconciliation(v => !v)}
+                    className="w-full px-3.5 py-2 flex items-center justify-between text-xs font-semibold text-gray-800 hover:bg-gray-50 transition-colors"
+                  >
+                    <span className="flex items-center gap-1.5">
+                      {showReconciliation ? <ChevronDown className="w-3.5 h-3.5 text-gray-500" /> : <ChevronRight className="w-3.5 h-3.5 text-gray-500" />}
+                      <span>Accounting Reconciliation — {company.certification_status || 'RECONCILED'}</span>
+                    </span>
+                    <span className="text-[11px] font-mono text-gray-500">
+                      {showReconciliation ? 'Hide' : 'Details'}
+                    </span>
+                  </button>
+                  {showReconciliation && (
+                    <div className="px-3.5 py-2.5 border-t border-gray-100 bg-gray-50/50 text-xs space-y-1.5 font-mono">
+                      <div className="flex justify-between gap-2">
+                        <span className="font-sans text-gray-600">GL 5100 posted balance at cutoff ({endDate}):</span>
+                        <span className="font-semibold text-gray-900">{formatCurrency(bridge.postedGl5100AtCutoff)}</span>
+                      </div>
+                      {bridge.postCutoffCorrectionTotal !== 0 && (
+                        <>
+                          <div className="flex justify-between gap-2">
+                            <span className="font-sans text-gray-600">
+                              Selected-period post-cutoff COGS allocation ({bridge.postCutoffCorrections.map((c) => `${c.entry_number}, ${c.allocation_count} allocs`).join('; ')}):
+                            </span>
+                            <span className="font-semibold text-amber-800">{formatCurrency(bridge.postCutoffCorrectionTotal)}</span>
+                          </div>
+                          <div className="flex justify-between gap-2">
+                            <span className="font-sans text-gray-600">
+                              Full journal posting ({bridge.postCutoffCorrections.map((c) => c.entry_date).join(', ')}) &amp; rounding diff:
+                            </span>
+                            <span className="text-gray-700">
+                              {formatCurrency(bridge.postCutoffFullJournalTotal)} (Rounding: {formatCurrency(bridge.fullJournalRoundingResidual)})
+                            </span>
+                          </div>
+                        </>
+                      )}
+                      {(company.current_period_landed_cost_reclass || 0) !== 0 && (
+                        <div className="flex justify-between gap-2">
+                          <span className="font-sans text-gray-600">In-period GL 5100 landed-cost &amp; FX reclass:</span>
+                          <span className="font-semibold text-amber-800">{formatCurrency(company.current_period_landed_cost_reclass || 0)}</span>
+                        </div>
+                      )}
+                      <div className="flex justify-between gap-2 border-t border-gray-200 pt-1">
+                        <span className="font-sans font-semibold text-gray-800">Comparable GL 5100 balance:</span>
+                        <span className="font-bold text-emerald-800">{formatCurrency(bridge.gl5100AfterPostCutoffCorrection)}</span>
+                      </div>
+                      <div className="flex justify-between gap-2">
+                        <span className="font-sans text-gray-600">Approved inventory GL 1130 rounding residual:</span>
+                        <span className="text-gray-800">{formatCurrency(bridge.inventory1130RoundingResidual)}</span>
+                      </div>
+                    </div>
+                  )}
+                </div>
               )}
-              <div className="flex justify-between border-t border-emerald-200 pt-1">
-                <span className="font-semibold">Adjusted Gross Profit:</span>
-                <span className="font-mono font-bold text-emerald-900">{formatCurrency(company.gross_profit)}</span>
-              </div>
-              <div className="flex justify-between">
-                <span className="font-semibold">Adjusted Profit After Expenses:</span>
-                <span className="font-mono font-bold text-emerald-900">{formatCurrency(company.profit_after_sales_expenses)}</span>
-              </div>
             </div>
           </div>
-        </div>
         );
       })()}
 
-      {/* ─── Main Product Profitability Table (9 columns + Product -> Invoice Details) ─── */}
-      <div className="bg-white border border-gray-200 rounded-xl shadow-sm overflow-hidden">
-        <div className="px-4 py-2 border-b border-gray-200 flex flex-wrap items-center justify-between gap-2 bg-gray-50/70">
+      {/* ─── Main Product Profitability Table (Desktop/Tablet sticky Product + Mobile Cards) ─── */}
+      <div className="bg-white border border-gray-200 rounded-xl shadow-sm overflow-hidden min-w-0">
+        <div className="px-3.5 py-2 border-b border-gray-200 flex flex-wrap items-center justify-between gap-2 bg-gray-50/70">
           <div className="flex items-center gap-2">
             <h2 className="text-xs font-bold text-gray-800 uppercase tracking-wider">Product Profitability</h2>
             <span className="text-[11px] text-gray-400 font-normal">({filteredProducts.length} items)</span>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
             <select
               aria-label="Filter by customer"
               value={customerFilter}
               onChange={(e) => setCustomerFilter(e.target.value)}
-              className="border border-gray-300 rounded-md px-2.5 py-1 text-xs bg-white text-gray-700 focus:ring-1 focus:ring-blue-500"
+              className="border border-gray-300 rounded-md px-2.5 py-1 text-xs bg-white text-gray-700 focus:ring-1 focus:ring-blue-500 flex-1 sm:flex-none min-w-0"
             >
               <option value="all">All Customers</option>
               {customerOptions.map((c) => (
@@ -1095,7 +1071,7 @@ export function CanonicalSalesProfitReport() {
                 </option>
               ))}
             </select>
-            <div className="relative w-52">
+            <div className="relative flex-1 sm:w-52 sm:flex-none min-w-0">
               <Search className="w-3.5 h-3.5 text-gray-400 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input name="search" aria-label="Search product..."
                 type="text"
@@ -1109,11 +1085,105 @@ export function CanonicalSalesProfitReport() {
           </div>
         </div>
 
-        <div className="overflow-x-auto">
+        {/* Mobile Compact Cards (< md) */}
+        <div className="md:hidden divide-y divide-gray-100">
+          {loading && !data ? (
+            <div className="py-10 text-center text-xs text-gray-400">
+              <RefreshCw className="w-5 h-5 animate-spin mx-auto mb-2 text-blue-500" />
+              Loading profitability data...
+            </div>
+          ) : filteredProducts.length === 0 ? (
+            <div className="py-10 text-center text-xs text-gray-400">
+              <Package className="w-8 h-8 mx-auto mb-2 opacity-30" />
+              No product sales found for the selected date range.
+            </div>
+          ) : (
+            filteredProducts.map((p) => {
+              const isExpanded = expandedProductIds.has(p.product_id);
+              const isPositive = (p.profit_after_sales_expense ?? 0) >= 0;
+              const pBatches = batchesCache[p.product_id] || [];
+              const isBatchesLoading = !!loadingBatchesMap[p.product_id];
+              const isAnyOrdersLoading = pBatches.some(b => Boolean(b.batch_id && loadingOrdersMap[b.batch_id]));
+              const flattenedOrders = pBatches.flatMap((b) =>
+                (b.batch_id ? (ordersCache[b.batch_id] || []) : [])
+                  .filter((ord) => customerFilter === 'all' || ord.customer_id === customerFilter)
+                  .map((ord) => ({ batchNumber: b.batch_number, ord }))
+              );
+
+              return (
+                <div key={p.product_id} className="p-3 space-y-2">
+                  <div
+                    onClick={() => toggleProductExpand(p.product_id)}
+                    className="flex items-start justify-between gap-2 cursor-pointer"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1 font-semibold text-xs text-blue-900">
+                        {isExpanded ? <ChevronDown className="w-3.5 h-3.5 shrink-0 text-blue-600" /> : <ChevronRight className="w-3.5 h-3.5 shrink-0 text-gray-400" />}
+                        <span className="truncate">{p.product_name}</span>
+                      </div>
+                      <div className="text-[11px] text-gray-500 pl-4">
+                        {p.product_code ? `${p.product_code} · ` : ''}{formatNumber(p.sold_qty, 0)} {p.product_unit}
+                      </div>
+                    </div>
+                    <MarginBadge pct={p.profit_margin_pct ?? null} />
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-x-3 gap-y-1 text-[11px] pl-4">
+                    <div className="flex justify-between gap-1"><span className="text-gray-500">Sales:</span><span className="font-medium tabular-nums">{formatCurrency(p.gross_sales)}</span></div>
+                    <div className="flex justify-between gap-1"><span className="text-gray-500">COGS:</span><span className="font-medium tabular-nums">{p.product_cost != null ? formatCurrency(p.product_cost) : 'Unresolved'}</span></div>
+                    <div className="flex justify-between gap-1"><span className="text-gray-500">Exp:</span><span className="text-amber-700 tabular-nums">{p.sales_expense > 0 ? formatCurrency(p.sales_expense) : '—'}</span></div>
+                    <div className="flex justify-between gap-1"><span className="text-gray-500">Net:</span><span className={`font-bold tabular-nums ${isPositive ? 'text-emerald-700' : 'text-red-600'}`}>{p.profit_after_sales_expense != null ? formatCurrency(p.profit_after_sales_expense) : '—'}</span></div>
+                  </div>
+
+                  {isExpanded && (
+                    <div className="mt-2 pt-2 border-t border-gray-100 space-y-2">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-semibold text-gray-700">Invoice Details ({flattenedOrders.length})</span>
+                        <button
+                          type="button"
+                          onClick={(e) => { e.stopPropagation(); handleOpenProduct(p); }}
+                          className="text-[11px] text-blue-600 font-medium hover:underline"
+                        >
+                          Batches ({pBatches.length})
+                        </button>
+                      </div>
+                      {isBatchesLoading || isAnyOrdersLoading ? (
+                        <p className="text-[11px] text-gray-500">Loading invoice details...</p>
+                      ) : flattenedOrders.length === 0 ? (
+                        <p className="text-[11px] text-gray-400">No invoice lines found.</p>
+                      ) : (
+                        <div className="space-y-1.5">
+                          {flattenedOrders.map(({ batchNumber, ord }) => (
+                            <div key={ord.line_id} className="bg-gray-50 rounded-lg p-2 text-[11px] border border-gray-200/70 space-y-0.5">
+                              <div className="flex justify-between font-semibold text-blue-900">
+                                <span className="font-mono">{ord.invoice_number}</span>
+                                <span className="tabular-nums">{formatNumber(ord.quantity, 0)} {p.product_unit}</span>
+                              </div>
+                              <div className="text-gray-600 truncate">{ord.customer_name} · {batchNumber}</div>
+                              <div className="flex justify-between text-gray-700 tabular-nums">
+                                <span>Sales: {formatCurrency(ord.gross_sales)}</span>
+                                <span className={`font-bold ${(ord.profit ?? 0) >= 0 ? 'text-emerald-700' : 'text-red-600'}`}>
+                                  Net: {ord.profit != null ? formatCurrency(ord.profit) : '—'}
+                                </span>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
+
+        {/* Desktop / Tablet Table (>= md) with sticky Product column */}
+        <div className="hidden md:block overflow-x-auto">
           <table className="w-full text-xs text-left">
             <thead className="bg-gray-50 text-gray-600 font-semibold border-b border-gray-200 select-none">
               <tr>
-                <th className="px-4 py-2.5 min-w-[200px]">Product</th>
+                <th className="px-4 py-2.5 min-w-[200px] sticky left-0 z-10 bg-gray-50 border-r border-gray-200/80">Product</th>
                 <th className="px-3 py-2.5 text-center">Unit</th>
                 <th className="px-3 py-2.5 text-right">Sold Qty</th>
                 <th className="px-3 py-2.5 text-right">Net Sales</th>
@@ -1160,7 +1230,7 @@ export function CanonicalSalesProfitReport() {
                         onClick={() => toggleProductExpand(p.product_id)}
                         className={`hover:bg-blue-50/40 cursor-pointer transition-colors group ${isExpanded ? 'bg-blue-50/25' : ''}`}
                       >
-                        <td className="px-4 py-2.5 font-medium text-gray-900">
+                        <td className="px-4 py-2.5 font-medium text-gray-900 sticky left-0 z-10 bg-white group-hover:bg-blue-50/40 border-r border-gray-200/80">
                           <div className="flex items-center gap-1.5 font-semibold text-blue-900 group-hover:text-blue-600 transition-colors">
                             {isExpanded ? (
                               <ChevronDown className="w-4 h-4 text-blue-600 shrink-0" />
@@ -1306,7 +1376,7 @@ export function CanonicalSalesProfitReport() {
             {data && data.products.length > 0 && (
               <tfoot className="bg-gray-100/80 font-bold text-gray-900 border-t-2 border-gray-300">
                 <tr>
-                  <td className="px-4 py-3">TOTAL ({filteredProducts.length} products)</td>
+                  <td className="px-4 py-3 sticky left-0 z-10 bg-gray-100 border-r border-gray-200/80">TOTAL ({filteredProducts.length} products)</td>
                   <td className="px-3 py-3 text-center text-[11px] font-medium text-gray-600">
                     {summarizeQuantitiesByUnit(filteredProducts.map(p => ({ unit: p.product_unit, quantity: p.sold_qty })))
                       .map(u => `${formatNumber(u.quantity, 0)} ${u.unit}`)
