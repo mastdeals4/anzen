@@ -1,3 +1,34 @@
+CREATE OR REPLACE FUNCTION public.trg_batches_propagate_cost_change()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'public', 'pg_temp'
+AS $function$
+DECLARE
+  v_old_cost numeric;
+  v_new_cost numeric;
+BEGIN
+  IF pg_trigger_depth() > 3 THEN
+    RETURN NEW;
+  END IF;
+
+  IF current_setting('app.in_cogs_propagation', true) = 'on'
+     OR current_setting('app.defer_cogs_propagation', true) = 'on'
+     OR current_setting('app.finance_metadata_repair', true) = 'on' THEN
+    RETURN NEW;
+  END IF;
+
+  v_old_cost := public.calculate_batch_authoritative_cost(OLD);
+  v_new_cost := public.calculate_batch_authoritative_cost(NEW);
+
+  IF v_old_cost IS DISTINCT FROM v_new_cost AND v_new_cost > 0 THEN
+    PERFORM public.propagate_batch_cost_change(NEW.id);
+  END IF;
+
+  RETURN NEW;
+END;
+$function$;
+
 -- Fix Part B & Part C:
 -- 1. Defer row-level COGS propagation during bulk container reallocation so multi-batch
 --    invoices (e.g. SAPJ-26-076 across 5 batches) do not oscillate against partially updated layers.
@@ -510,6 +541,11 @@ BEGIN
     ), 0);
 
     v_inv_delta := ROUND(v_target_total - v_posted_gl, 2);
+    IF jsonb_array_length(v_inv_item_changes) > 0 THEN
+      SELECT ROUND(COALESCE(SUM((elem->>'delta')::numeric), 0), 2)
+        INTO v_inv_delta
+        FROM jsonb_array_elements(v_inv_item_changes) elem;
+    END IF;
 
     IF ABS(v_inv_delta) >= 0.01 THEN
       SELECT ap.id, ap.status INTO v_period_id, v_period_status
@@ -1204,31 +1240,11 @@ BEGIN
       LIMIT 1
     ), 0) AS approved_amount
   ),
-  inv_1130_asof_gl AS (
-    SELECT COALESCE(SUM(jel.debit - jel.credit), 0) AS gl_1130_asof
-    FROM public.journal_entry_lines jel
-    JOIN public.journal_entries je ON je.id = jel.journal_entry_id
-    JOIN public.chart_of_accounts coa ON coa.id = jel.account_id
-    WHERE coa.code = '1130'
-      AND je.is_posted = true
-      AND NOT COALESCE(je.is_reversed, false)
-      AND NOT COALESCE(je.is_cancelled, false)
-      AND je.entry_date <= p_end_date
-  ),
   inv_1130 AS (
-    SELECT CASE
-             WHEN p_end_date < CURRENT_DATE THEN (SELECT gl_1130_asof FROM inv_1130_asof_gl)
-             ELSE COALESCE(r.inventory_gl, 0)
-           END AS inventory_gl_1130,
-           CASE
-             WHEN p_end_date < CURRENT_DATE THEN (SELECT gl_1130_asof FROM inv_1130_asof_gl)
-             ELSE COALESCE(r.total_supported_valuation, 0)
-           END AS inventory_supported_valuation,
-           CASE
-             WHEN p_end_date < CURRENT_DATE THEN 0::numeric
-             ELSE COALESCE(r.remaining_historical_variance, 0)
-           END AS inventory_1130_variance
-    FROM public.inventory_gl_valuation_reconciliation r
+    SELECT COALESCE(gl_1130_as_of, 0) AS inventory_gl_1130,
+           COALESCE(total_supported_valuation_as_of, 0) AS inventory_supported_valuation,
+           COALESCE(as_of_variance, 0) AS inventory_1130_variance
+    FROM public.get_inventory_valuation_as_of(p_end_date)
     LIMIT 1
   ),
   gl_check AS (

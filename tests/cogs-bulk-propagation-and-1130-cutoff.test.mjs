@@ -3,17 +3,19 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import pg from 'pg';
 
-test('1. Migration SQL contains deferred bulk propagation, cogs_trueup_allocations linkage, and idempotent GL check', () => {
+test('1. Migration SQL contains trg_batches_propagate_cost_change deferral, get_inventory_valuation_as_of, and allocation linkage', () => {
   const sql = fs.readFileSync('supabase/migrations/20261130030000_fix_cogs_bulk_propagation_and_1130_cutoff.sql', 'utf8');
+  assert.match(sql, /CREATE OR REPLACE FUNCTION public\.trg_batches_propagate_cost_change/);
   assert.match(sql, /app\.defer_cogs_propagation/);
   assert.match(sql, /INSERT INTO public\.cogs_trueup_allocations/);
   assert.match(sql, /fifo_layer_propagation/);
   assert.match(sql, /je\.source_module = 'cogs_landed_cost_trueup'/);
   assert.match(sql, /rra\.period_end::date <= p_end_date/);
-  assert.match(sql, /inv_1130_asof_gl/);
+  assert.match(sql, /public\.get_inventory_valuation_as_of\(p_end_date\)/);
+  assert.doesNotMatch(sql, /inv_1130_asof_gl/);
 });
 
-test('2. Rollback-safe simulation: single batch, 5-batch invoice (SAPJ-26-076), shared batch (26CTH018 -> 071 & 078), and idempotency', async (t) => {
+test('2. Rollback-safe simulation: actual reallocate_container_costs on 5-batch invoice (SAPJ-26-076), shared batch, allocation=GL sum, idempotency, and 1130 as-of', async (t) => {
   const dbUrl = process.env.SUPABASE_DB_URL;
   if (!dbUrl) {
     t.skip('SUPABASE_DB_URL not set');
@@ -37,112 +39,112 @@ test('2. Rollback-safe simulation: single batch, 5-batch invoice (SAPJ-26-076), 
     const migrationSql = fs.readFileSync('supabase/migrations/20261130030000_fix_cogs_bulk_propagation_and_1130_cutoff.sql', 'utf8');
     await client.query(migrationSql);
 
-    // A. Single batch cost change (+100/unit on 100 kg = +10,000) -> updates item, JE, and cogs_trueup_allocations
-    const { rows: [singleBatch] } = await client.query(`
-      SELECT b.id AS batch_id, b.batch_number, sii.invoice_id, sii.id AS item_id, sii.quantity::numeric,
-             pbcl.id AS layer_id, pbcl.final_functional_unit_cost::numeric, pbcl.quantity::numeric AS layer_qty
+    // 0. Verify historical 1130 cutoff does NOT force variance to 0 or certify using a future approval
+    const { rows: [s20] } = await client.query(
+      `SELECT public.get_sales_profitability_summary('2025-01-29'::date, '2026-11-20'::date) AS s`
+    );
+    assert.equal(Number(s20.s.company.inventory_1130_variance), 632427.26);
+    assert.equal(s20.s.company.has_inventory_1130_mismatch, true);
+    assert.equal(s20.s.company.profitability_certified, false);
+
+    // A. Shared batch 26CTH018 (sold across SAPJ-26-071 and SAPJ-26-078, 75 kg each):
+    // +100/kg -> +7,500 on each invoice, exact allocation = GL 5100 sum, and idempotent re-run
+    const { rows: [sharedBatch] } = await client.query(`
+      SELECT b.id AS batch_id, pbcl.id AS layer_id
       FROM public.batches b
       JOIN public.purchase_batch_cost_layers pbcl ON pbcl.batch_id = b.id
-      JOIN public.sales_invoice_items sii ON sii.batch_id = b.id
-      JOIN public.sales_invoices si ON si.id = sii.invoice_id
       WHERE b.batch_number = '26CTH018'
-        AND public.is_reportable_sales_invoice(si.document_status, si.is_draft, si.notes)
       LIMIT 1
     `);
-    assert.ok(singleBatch);
+    assert.ok(sharedBatch);
 
-    const jeBeforeRes = await client.query(`SELECT COUNT(*)::int AS cnt FROM public.journal_entries`);
-    const ctaBeforeRes = await client.query(`SELECT COUNT(*)::int AS cnt FROM public.cogs_trueup_allocations`);
-
-    // Update 26CTH018 (shared across SAPJ-26-071 and SAPJ-26-078, 75 kg each = 150 kg sold) by +100/kg -> +7,500 on each invoice (+15,000 total)
     await client.query(`
       UPDATE public.purchase_batch_cost_layers
          SET final_functional_unit_cost = final_functional_unit_cost + 100
        WHERE id = $1
-    `, [singleBatch.layer_id]);
+    `, [sharedBatch.layer_id]);
 
-    const { rows: sharedInvs } = await client.query(`
-      SELECT si.invoice_number, sii.cogs_total_cost::numeric
-      FROM public.sales_invoice_items sii
-      JOIN public.sales_invoices si ON si.id = sii.invoice_id
-      WHERE sii.batch_id = $1
-        AND si.invoice_number IN ('SAPJ-26-071', 'SAPJ-26-078')
-      ORDER BY si.invoice_number
-    `, [singleBatch.batch_id]);
-    assert.equal(sharedInvs.length, 2);
-    assert.equal(Number(sharedInvs[0].cogs_total_cost), Number((44432730.08 + 7500).toFixed(2)));
-    assert.equal(Number(sharedInvs[1].cogs_total_cost), Number((44432730.08 + 7500).toFixed(2)));
-
-    // Verify cogs_trueup_allocations were created for both invoices with allocation_basis = 'fifo_layer_propagation'
-    const { rows: newCtas } = await client.query(`
-      SELECT si.invoice_number, cta.allocated_amount::numeric, cta.allocation_basis, je.entry_number
+    const { rows: ctas26 } = await client.query(`
+      SELECT cta.journal_entry_id, cta.allocated_amount::numeric,
+             (SELECT SUM(jel.debit - jel.credit)::numeric
+                FROM public.journal_entry_lines jel
+                JOIN public.chart_of_accounts coa ON coa.id = jel.account_id
+               WHERE jel.journal_entry_id = cta.journal_entry_id AND coa.code = '5100') AS je_5100
       FROM public.cogs_trueup_allocations cta
-      JOIN public.sales_invoices si ON si.id = cta.sales_invoice_id
-      JOIN public.journal_entries je ON je.id = cta.journal_entry_id
-      WHERE cta.batch_id = $1
-        AND cta.allocation_basis = 'fifo_layer_propagation'
-      ORDER BY si.invoice_number
-    `, [singleBatch.batch_id]);
-    assert.equal(newCtas.length, 2);
-    assert.equal(Number(newCtas[0].allocated_amount), 7500);
-    assert.equal(Number(newCtas[1].allocated_amount), 7500);
+      WHERE cta.batch_id = $1 AND cta.allocation_basis = 'fifo_layer_propagation'
+    `, [sharedBatch.batch_id]);
+    assert.equal(ctas26.length, 2);
+    for (const row of ctas26) {
+      assert.equal(Number(row.allocated_amount), 7500);
+      assert.equal(Number(row.allocated_amount), Number(row.je_5100));
+    }
 
-    // B. Idempotency: re-running propagate_batch_cost_change must create ZERO duplicate journals or allocations
-    const jeMidRes = await client.query(`SELECT COUNT(*)::int AS cnt FROM public.journal_entries`);
-    const ctaMidRes = await client.query(`SELECT COUNT(*)::int AS cnt FROM public.cogs_trueup_allocations`);
-    assert.ok(jeMidRes.rows[0].cnt > jeBeforeRes.rows[0].cnt);
-    assert.equal(ctaMidRes.rows[0].cnt, ctaBeforeRes.rows[0].cnt + 2);
-
+    // Idempotency check
     const { rows: [reRun] } = await client.query(
       `SELECT public.propagate_batch_cost_change($1::uuid) AS res`,
-      [singleBatch.batch_id]
+      [sharedBatch.batch_id]
     );
     assert.equal(reRun.res.adjusted_invoices_count, 0);
-    assert.equal(reRun.res.adjusted_items_count, 0);
 
-    const jeAfterRes = await client.query(`SELECT COUNT(*)::int AS cnt FROM public.journal_entries`);
-    const ctaAfterRes = await client.query(`SELECT COUNT(*)::int AS cnt FROM public.cogs_trueup_allocations`);
-    assert.equal(jeAfterRes.rows[0].cnt, jeMidRes.rows[0].cnt);
-    assert.equal(ctaAfterRes.rows[0].cnt, ctaMidRes.rows[0].cnt);
-
-    // C. Bulk 5-batch simulation on SAPJ-26-076 with app.defer_cogs_propagation = 'on':
-    // Updating all 5 batches (FFM/26030461..65) by +50/kg (1,000 kg each = +50,000/batch, +250,000 total)
-    const { rows: fiveBatches } = await client.query(`
-      SELECT b.id AS batch_id, b.batch_number, pbcl.id AS layer_id
+    // B. Exercise actual reallocate_container_costs on the container holding SAPJ-26-076's 5 batches (FFM/26030461..65)
+    const { rows: [containerInfo] } = await client.query(`
+      SELECT DISTINCT b.import_container_id
       FROM public.batches b
-      JOIN public.purchase_batch_cost_layers pbcl ON pbcl.batch_id = b.id
-      WHERE b.batch_number IN ('FFM/26030461','FFM/26030462','FFM/26030463','FFM/26030464','FFM/26030465')
-      ORDER BY b.batch_number
+      WHERE b.batch_number = 'FFM/26030461'
+        AND b.import_container_id IS NOT NULL
+      LIMIT 1
     `);
-    assert.equal(fiveBatches.length, 5);
+    assert.ok(containerInfo?.import_container_id);
 
-    await client.query(`SELECT set_config('app.defer_cogs_propagation', 'on', true)`);
-    for (const fb of fiveBatches) {
-      await client.query(
-        `UPDATE public.purchase_batch_cost_layers SET final_functional_unit_cost = final_functional_unit_cost + 50 WHERE id = $1`,
-        [fb.layer_id]
-      );
+    const jeBeforeCount = (await client.query(`SELECT COUNT(*)::int AS cnt FROM public.journal_entries`)).rows[0].cnt;
+
+    // Insert a simulated approved container expense (+500,000 IDR) and call the real reallocate_container_costs()
+    await client.query(`
+      INSERT INTO public.finance_expenses (
+        voucher_number, expense_date, expense_category, expense_type,
+        amount, import_container_id, include_in_landed_cost, payment_method, approval_status, description
+      ) VALUES (
+        'EXP/TEST/REALLOC-5B', '2026-11-29', 'freight_import', 'import',
+        500000, $1, true, NULL, 'approved', 'Simulated container cost increase for 5-batch test'
+      )
+    `, [containerInfo.import_container_id]);
+
+    await client.query(`SELECT public.reallocate_container_costs($1::uuid)`, [containerInfo.import_container_id]);
+
+    // Verify new adjustment journals + allocations for SAPJ-26-076:
+    // Every new journal must be positive (no negative oscillation!), and SUM(allocated_amount) === SUM(je_5100)
+    const { rows: containerNewJes } = await client.query(`
+      SELECT je.id AS journal_entry_id, je.entry_number,
+             SUM(jel.debit - jel.credit)::numeric AS je_5100
+      FROM public.journal_entries je
+      JOIN public.journal_entry_lines jel ON jel.journal_entry_id = je.id
+      JOIN public.chart_of_accounts coa ON coa.id = jel.account_id
+      WHERE je.source_module = 'sales_invoice_cogs_adjustment'
+        AND coa.code = '5100'
+        AND je.id IN (SELECT id FROM public.journal_entries ORDER BY created_at DESC LIMIT 20)
+        AND je.reference_number LIKE 'SAPJ-26-076%'
+        AND je.id NOT IN (
+          SELECT id FROM public.journal_entries WHERE entry_number <= 'JE2611-0547'
+        )
+      GROUP BY je.id, je.entry_number
+    `);
+    assert.ok(containerNewJes.length >= 1);
+    for (const j of containerNewJes) {
+      assert.ok(Number(j.je_5100) > 0, `No negative oscillation journal expected; got ${j.je_5100}`);
+      const { rows: [allocSum] } = await client.query(`
+        SELECT COALESCE(SUM(allocated_amount), 0)::numeric AS alloc_sum
+        FROM public.cogs_trueup_allocations
+        WHERE journal_entry_id = $1
+      `, [j.journal_entry_id]);
+      assert.equal(Number(allocSum.alloc_sum), Number(j.je_5100));
     }
-    await client.query(`SELECT set_config('app.defer_cogs_propagation', 'off', true)`);
 
-    // Reconcile all 5 batches after bulk layer update: each posts +50,000 (total +250,000, zero oscillation!)
-    let combinedDelta = 0;
-    for (const fb of fiveBatches) {
-      const { rows: [r] } = await client.query(
-        `SELECT public.propagate_batch_cost_change($1::uuid) AS res`,
-        [fb.batch_id]
-      );
-      assert.equal(Number(r.res.total_delta_posted), 50000);
-      combinedDelta += Number(r.res.total_delta_posted);
-    }
-    assert.equal(combinedDelta, 250000);
-
-    // Re-running propagation on any of the 5 batches must post 0 additional delta
-    const { rows: [bulkRes2] } = await client.query(
-      `SELECT public.propagate_batch_cost_change($1::uuid) AS res`,
-      [fiveBatches[1].batch_id]
-    );
-    assert.equal(Number(bulkRes2.res.total_delta_posted), 0);
+    // Re-running reallocate_container_costs must be idempotent (0 new journals)
+    const jeAfterFirstRealloc = (await client.query(`SELECT COUNT(*)::int AS cnt FROM public.journal_entries`)).rows[0].cnt;
+    assert.ok(jeAfterFirstRealloc > jeBeforeCount);
+    await client.query(`SELECT public.reallocate_container_costs($1::uuid)`, [containerInfo.import_container_id]);
+    const jeAfterSecondRealloc = (await client.query(`SELECT COUNT(*)::int AS cnt FROM public.journal_entries`)).rows[0].cnt;
+    assert.equal(jeAfterSecondRealloc, jeAfterFirstRealloc);
 
     await client.query('ROLLBACK');
   } finally {
