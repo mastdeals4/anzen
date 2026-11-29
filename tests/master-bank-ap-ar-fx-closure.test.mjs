@@ -86,6 +86,7 @@ test('live DB: Part 2 bank settlements, Part 4/5 AP/AR, Part 6 1st FCL FX, and P
     const r = reconRows[0].r;
     assert.equal(Number(r.trial_balance.difference), 0);
     assert.equal(Number(r.balance_sheet.difference), 0);
+    assert.equal(Number(r.accounts_receivable_1120.difference), 0);
     assert.ok(Math.abs(Number(r.inventory_1130.as_of_variance)) <= 5.0);
     assert.equal(Number(r.petty_cash_1102.gl_1102), Number(r.petty_cash_1102.book_balance));
     assert.ok(Number(r.accounts_payable_2110.exp_unpaid_idr) >= 0);
