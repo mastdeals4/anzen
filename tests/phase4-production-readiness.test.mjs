@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import pg from 'pg';
 
 const dbUrl = process.env.SUPABASE_DB_URL;
@@ -53,11 +54,38 @@ test('Phase 4 Production Readiness: BCA_SELL enforcement, maker-checker FX, dupl
         SELECT id FROM public.user_profiles WHERE is_active = true AND role IN ('admin', 'accounts', 'auditor_ca') LIMIT 1
       `);
 
-      // Older as-of date (2026-10-31) has a different as-of GL 1130 variance than 2026-11-28
+      // Older as-of date (2026-10-31) genuinely reconstructs historical valuation (not today's valuation)
       const { rows: [vOct] } = await client.query(`SELECT public.get_inventory_1130_as_of_variance('2026-10-31') AS v`);
       const { rows: [vNov] } = await client.query(`SELECT public.get_inventory_1130_as_of_variance('2026-11-28') AS v`);
+      const { rows: [vNov29] } = await client.query(`SELECT public.get_inventory_1130_as_of_variance('2026-11-29') AS v`);
       assert.equal(Number(vNov.v), 2.359);
+      assert.equal(Number(vNov29.v), 2.359);
+      assert.ok(Math.abs(Number(vOct.v)) < 100000, `Expected genuine Oct 31 reconstructed variance < 100k, got ${vOct.v}`);
       assert.notEqual(Number(vOct.v), Number(vNov.v));
+
+      // Unrelated GL 5100 journal source (non-cogs_landed_cost_trueup) must be rejected
+      const { rows: [unrelatedJe] } = await client.query(`
+        SELECT je.entry_number
+        FROM public.journal_entries je
+        JOIN public.journal_entry_lines jel ON jel.journal_entry_id = je.id
+        JOIN public.chart_of_accounts coa ON coa.id = jel.account_id AND coa.code = '5100'
+        WHERE je.is_posted = true
+          AND NOT COALESCE(je.is_reversed, false)
+          AND NOT COALESCE(je.is_cancelled, false)
+          AND je.source_module IS DISTINCT FROM 'cogs_landed_cost_trueup'
+          AND je.entry_date BETWEEN '2025-01-01' AND '2026-11-28'
+        LIMIT 1
+      `);
+      assert.ok(unrelatedJe);
+      await client.query('SAVEPOINT sp_unrelated_5100');
+      await assert.rejects(
+        () => client.query(`
+          INSERT INTO public.reconciliation_residual_approvals (reconciliation_type, period_start, period_end, journal_entry_number, residual_amount, reason, approved_by)
+          VALUES ('gl_5100_cogs', '2025-01-01', '2026-11-28', $1, 1.63, 'Unrelated source test', $2)
+        `, [unrelatedJe.entry_number, adminUser.id]),
+        /only cogs_landed_cost_trueup entries with allocation records may back GL 5100 residual approvals/
+      );
+      await client.query('ROLLBACK TO SAVEPOINT sp_unrelated_5100');
 
       // Submitting current 2.359 labelled as 2026-10-31 must be rejected
       await client.query('SAVEPOINT sp_asof');
@@ -91,4 +119,11 @@ test('Phase 4 Production Readiness: BCA_SELL enforcement, maker-checker FX, dupl
   } finally {
     await client.end();
   }
+});
+
+test('PurchaseInvoiceManager enforces approved BCA_SELL FX lookup and surfaces missing-rate warning', () => {
+  const src = fs.readFileSync('src/components/finance/PurchaseInvoiceManager.tsx', 'utf8');
+  assert.match(src, /eq\('rate_type', 'BCA_SELL'\)/);
+  assert.match(src, /eq\('approval_status', 'approved'\)/);
+  assert.match(src, /Missing approved BCA_SELL FX rate/);
 });

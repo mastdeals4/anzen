@@ -160,6 +160,8 @@ export function PurchaseInvoiceManager({ canManage, onPayInvoice, initialViewInv
   const [searchTerm, setSearchTerm] = useState('');
   const [uploading, setUploading] = useState(false);
   const [editingInvoice, setEditingInvoice] = useState<PurchaseInvoice | null>(null);
+  const [approvedFxRate, setApprovedFxRate] = useState<{ id: string; rate: number; effective_date: string } | null>(null);
+  const [fxRateStatus, setFxRateStatus] = useState<'idle' | 'loading' | 'found' | 'missing'>('idle');
   const [deleting, setDeleting] = useState(false);
   const [receivingOpen, setReceivingOpen] = useState(false);
   const [receivingItem, setReceivingItem] = useState<PurchaseInvoiceItem | null>(null);
@@ -224,6 +226,40 @@ export function PurchaseInvoiceManager({ canManage, onPayInvoice, initialViewInv
   useEffect(() => {
     loadInvoices();
   }, [dateRange.startDate, dateRange.endDate]);
+
+  useEffect(() => {
+    if (!modalOpen || editingInvoice || formData.currency === 'IDR' || !formData.invoice_date) {
+      setApprovedFxRate(null);
+      setFxRateStatus('idle');
+      return;
+    }
+    let cancelled = false;
+    setFxRateStatus('loading');
+    supabase
+      .from('fx_exchange_rates')
+      .select('id, rate, effective_date')
+      .eq('from_currency', formData.currency.toUpperCase())
+      .eq('to_currency', 'IDR')
+      .eq('rate_type', 'BCA_SELL')
+      .eq('approval_status', 'approved')
+      .lte('effective_date', formData.invoice_date)
+      .order('effective_date', { ascending: false })
+      .order('approved_at', { ascending: false })
+      .limit(1)
+      .then(({ data, error }) => {
+        if (cancelled) return;
+        const row = !error && data && data[0] ? data[0] : null;
+        if (row && Number(row.rate) > 0) {
+          setApprovedFxRate({ id: row.id, rate: Number(row.rate), effective_date: row.effective_date });
+          setFxRateStatus('found');
+          setFormData(prev => ({ ...prev, exchange_rate: Number(row.rate) }));
+        } else {
+          setApprovedFxRate(null);
+          setFxRateStatus('missing');
+        }
+      });
+    return () => { cancelled = true; };
+  }, [modalOpen, editingInvoice, formData.currency, formData.invoice_date]);
 
   // A PO creates only an invoice draft. Receiving, batches and stock remain
   // explicit later actions in the existing receiving workflow.
@@ -922,10 +958,20 @@ export function PurchaseInvoiceManager({ canManage, onPayInvoice, initialViewInv
       return;
     }
 
-    // Validate exchange rate for USD
-    if (formData.currency === 'USD' && formData.exchange_rate <= 1) {
-      showToast({ type: 'error', title: 'Error', message: 'Please enter a valid exchange rate for USD' });
-      return;
+    // Validate exchange rate for foreign currency
+    if (formData.currency !== 'IDR') {
+      if (!editingInvoice && fxRateStatus === 'missing') {
+        showToast({
+          type: 'error',
+          title: 'Missing Approved BCA_SELL FX Rate',
+          message: `Missing approved BCA_SELL FX rate for ${formData.currency} on or before ${formData.invoice_date}. Please add and approve one in FX Exchange Rates before posting.`,
+        });
+        return;
+      }
+      if (formData.exchange_rate <= 1) {
+        showToast({ type: 'error', title: 'Error', message: `Please enter a valid exchange rate for ${formData.currency}` });
+        return;
+      }
     }
 
     // Validate required fields per item type
@@ -1636,8 +1682,21 @@ export function PurchaseInvoiceManager({ canManage, onPayInvoice, initialViewInv
                   <input name="exchange_rate" aria-label="15750" type="number" value={formData.exchange_rate}
                     onChange={(e) => setFormData({ ...formData, exchange_rate: parseFloat(e.target.value) || 1 })}
                     min="1" step="0.01" required placeholder="15750"
+                    readOnly={!editingInvoice && fxRateStatus === 'found'}
                     className={FLOAT_INPUT + ' !text-right !font-mono'} />
                 </FloatingField>
+              )}
+
+              {!editingInvoice && formData.currency !== 'IDR' && fxRateStatus === 'found' && approvedFxRate && (
+                <div className="col-span-12 rounded-md border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs text-emerald-800">
+                  Using approved <strong>BCA_SELL</strong> FX rate: Rp {approvedFxRate.rate.toLocaleString('id-ID')} (effective {approvedFxRate.effective_date}).
+                </div>
+              )}
+
+              {!editingInvoice && formData.currency !== 'IDR' && fxRateStatus === 'missing' && (
+                <div className="col-span-12 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800">
+                  <strong>Missing approved BCA_SELL FX rate</strong> for {formData.currency} on or before {formData.invoice_date}. Unapproved manual rates are not permitted — please submit and approve a rate in FX Exchange Rates first.
+                </div>
               )}
 
               {selectedSupplier?.pkp_status && (
