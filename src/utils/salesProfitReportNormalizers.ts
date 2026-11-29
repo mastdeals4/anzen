@@ -331,6 +331,15 @@ export function adaptProfitabilitySummaryResponse(
     has_credit_note_item_subtotal_mismatch?: boolean;
     profitability_certified?: boolean;
     certification_status?: string;
+    current_period_landed_cost_reclass?: number;
+    reconciled_product_cogs?: number;
+    gl_5100_cogs?: number;
+    gl_cogs_variance?: number;
+    has_gl_cogs_mismatch?: boolean;
+    inventory_gl_1130?: number;
+    inventory_supported_valuation?: number;
+    inventory_1130_variance?: number;
+    has_inventory_1130_mismatch?: boolean;
     cancelled_invoices?: {
       count: number;
       total_amount: number;
@@ -450,6 +459,15 @@ export function adaptProfitabilitySummaryResponse(
       has_credit_note_item_subtotal_mismatch: Boolean(c.has_credit_note_item_subtotal_mismatch),
       profitability_certified: c.profitability_certified !== undefined ? Boolean(c.profitability_certified) : undefined,
       certification_status: c.certification_status ? String(c.certification_status) : undefined,
+      current_period_landed_cost_reclass: c.current_period_landed_cost_reclass != null ? Number(c.current_period_landed_cost_reclass) : undefined,
+      reconciled_product_cogs: c.reconciled_product_cogs != null ? Number(c.reconciled_product_cogs) : undefined,
+      gl_5100_cogs: c.gl_5100_cogs != null ? Number(c.gl_5100_cogs) : undefined,
+      gl_cogs_variance: c.gl_cogs_variance != null ? Number(c.gl_cogs_variance) : undefined,
+      has_gl_cogs_mismatch: c.has_gl_cogs_mismatch !== undefined ? Boolean(c.has_gl_cogs_mismatch) : undefined,
+      inventory_gl_1130: c.inventory_gl_1130 != null ? Number(c.inventory_gl_1130) : undefined,
+      inventory_supported_valuation: c.inventory_supported_valuation != null ? Number(c.inventory_supported_valuation) : undefined,
+      inventory_1130_variance: c.inventory_1130_variance != null ? Number(c.inventory_1130_variance) : undefined,
+      has_inventory_1130_mismatch: c.has_inventory_1130_mismatch !== undefined ? Boolean(c.has_inventory_1130_mismatch) : undefined,
       cancelled_invoices: c.cancelled_invoices as any,
     },
     products,
