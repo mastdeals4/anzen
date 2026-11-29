@@ -87,6 +87,34 @@ test('Phase 4 Production Readiness: BCA_SELL enforcement, maker-checker FX, dupl
       );
       await client.query('ROLLBACK TO SAVEPOINT sp_unrelated_5100');
 
+      // 3. BPOM/SKI +250k recalculation simulation yields exact Rp 328.95 inventory delta (rolled back)
+      await client.query('SAVEPOINT sp_bpom_sim');
+      const { rows: [invBefore] } = await client.query(`
+        SELECT SUM(b.current_stock * COALESCE(b.landed_cost_per_unit, b.cost_per_unit, b.import_price, 0)) AS phys_val
+        FROM public.batches b WHERE COALESCE(b.is_active, true)
+      `);
+      const { rows: cIds } = await client.query(`
+        SELECT id FROM public.import_containers
+        WHERE container_ref IN (
+          '3rd FCL corn starch',
+          'E0000041/2627 -LCL - CEFIXIME',
+          'E0000117/2627 - Air - Pregabalin',
+          'E0000120/2627 - Jul26 Everest Corn Starch',
+          'E0000167/2627 - LCL CEFIXIME'
+        )
+      `);
+      for (const row of cIds) {
+        await client.query(`UPDATE public.batches SET cost_locked = false WHERE import_container_id = $1`, [row.id]);
+        await client.query(`SELECT public.reallocate_container_costs($1)`, [row.id]);
+      }
+      const { rows: [invAfter] } = await client.query(`
+        SELECT SUM(b.current_stock * COALESCE(b.landed_cost_per_unit, b.cost_per_unit, b.import_price, 0)) AS phys_val
+        FROM public.batches b WHERE COALESCE(b.is_active, true)
+      `);
+      const invDelta = Number((Number(invAfter.phys_val) - Number(invBefore.phys_val)).toFixed(2));
+      assert.equal(invDelta, 328.95);
+      await client.query('ROLLBACK TO SAVEPOINT sp_bpom_sim');
+
       // Submitting current 2.359 labelled as 2026-10-31 must be rejected
       await client.query('SAVEPOINT sp_asof');
       await assert.rejects(
