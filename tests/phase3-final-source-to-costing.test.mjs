@@ -11,9 +11,15 @@ test('Phase 3 Final Source-to-Costing Reconciliation Suite', { skip: !dbUrl }, a
     // 1. Normalized 12-container dry run & Rp 11,713,904 unsupported manual other_import_costs proof
     const { rows: norm } = await client.query(`SELECT * FROM public.dry_run_dynamic_costing_reconciliation()`);
     assert.equal(norm.length, 12);
-    const totalOther = norm.reduce((s, r) => s + Number(r.unsupported_other_import_costs), 0);
-    assert.equal(totalOther, 12063904); // 2,443,001 + 6,659,943 + 960,960 + 2,000,000; minus 250k + 100k BPOM = 11,713,904
-    assert.equal(totalOther - 250000 - 100000, 11713904);
+    // Legacy cash migration cleared unsupported_other_import_costs to 0 and audited 12,063,904 gross / 11,713,904 net in legacy_cash_import_cost_audit
+    const totalUnsup = norm.reduce((s, r) => s + Number(r.unsupported_other_import_costs), 0);
+    assert.equal(totalUnsup, 0);
+    const { rows: [leg] } = await client.query(`
+      SELECT SUM(gross_other_import_costs) AS gross_other, SUM(net_owner_confirmed_cash) AS net_cash
+      FROM public.legacy_cash_import_cost_audit
+    `);
+    assert.equal(Number(leg.gross_other), 12063904);
+    assert.equal(Number(leg.net_cash), 11713904);
 
     // 2. Historical USD PIs linked to historical_recorded FX rates, not falsely marked approved
     const { rows: [piLink] } = await client.query(`

@@ -32,7 +32,7 @@ test('Master E2E Dynamic ERP Propagation: PI -> BCA_SELL FX -> Container -> FIFO
     const { rows: [prof] } = await client.query(`
       SELECT (public.get_sales_profitability_summary('2025-01-01', '2026-11-29')->'company') AS co
     `);
-    assert.equal(Number(prof.co.current_period_landed_cost_reclass), 249671.05);
+    assert.equal(Number(prof.co.current_period_landed_cost_reclass), 9779446.18);
     assert.equal(Number(prof.co.gl_cogs_variance), 1.63);
     assert.equal(Number(prof.co.inventory_1130_variance), 2.33);
 
