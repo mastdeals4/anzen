@@ -46,10 +46,13 @@ test('live DB: FX guard, dynamic reallocation, P&L/FX reconciliation, approval s
 
     await client.query('BEGIN');
     try {
-      await client.query(`
-        INSERT INTO public.fx_exchange_rates (from_currency, to_currency, effective_date, rate_type, rate_source, rate, approval_status, approved_at)
-        VALUES ('USD', 'IDR', '2026-11-28', 'BCA_SELL', 'BCA USD SELL', 16250.00, 'approved', now())
+      const { rows: [approver] } = await client.query(`
+        SELECT id FROM public.user_profiles WHERE is_active = true AND role IN ('admin', 'accounts', 'auditor_ca') LIMIT 1
       `);
+      await client.query(`
+        INSERT INTO public.fx_exchange_rates (from_currency, to_currency, effective_date, rate_type, rate_source, rate, approval_status, approved_by, approved_at, created_by)
+        VALUES ('USD', 'IDR', '2026-11-28', 'BCA_SELL', 'BCA USD SELL', 16250.00, 'approved', $1, now(), $1)
+      `, [approver.id]);
       const { rows: usdRate } = await client.query(`SELECT public.get_approved_fx_rate('USD', '2026-11-28') AS r`);
       assert.equal(Number(usdRate[0].r), 16250);
     } finally {
@@ -95,7 +98,9 @@ test('live DB: FX guard, dynamic reallocation, P&L/FX reconciliation, approval s
     // 5. Residual approval security enforcement (rolled back)
     await client.query('BEGIN');
     try {
-      const { rows: [u] } = await client.query(`SELECT id FROM auth.users LIMIT 1`);
+      const { rows: [u] } = await client.query(`
+        SELECT id FROM public.user_profiles WHERE is_active = true AND role IN ('admin', 'accounts', 'auditor_ca') LIMIT 1
+      `);
       const expectReject = async (fn, regex) => {
         await client.query('SAVEPOINT sp_sec');
         try {
@@ -121,12 +126,12 @@ test('live DB: FX guard, dynamic reallocation, P&L/FX reconciliation, approval s
       );
       await expectReject(
         () => client.query(`
-          INSERT INTO public.reconciliation_residual_approvals (reconciliation_type, period_start, period_end, residual_amount, reason, approved_by)
-          VALUES ('gl_5100_cogs', '2025-01-01', '2026-11-28', 999.99, 'test', $1)
+          INSERT INTO public.reconciliation_residual_approvals (reconciliation_type, period_start, period_end, journal_entry_number, residual_amount, reason, approved_by)
+          VALUES ('gl_5100_cogs', '2025-01-01', '2026-11-28', 'JE2611-0509', 999.99, 'test', $1)
         `, [u.id]),
         /does not match live calculated GL 5100 variance/
       );
-      // Valid insert succeeds, and subsequent UPDATE/DELETE is blocked (immutable audit trail)
+      // Valid insert succeeds (with journal_entry_number), and subsequent UPDATE/DELETE is blocked (immutable audit trail)
       const { rows: [inserted] } = await client.query(`
         INSERT INTO public.reconciliation_residual_approvals (reconciliation_type, period_start, period_end, journal_entry_number, residual_amount, reason, approved_by)
         VALUES ('gl_5100_cogs', '2025-01-01', '2026-11-28', 'JE2611-0509', 1.63, 'Exact rounding residual', $1)
