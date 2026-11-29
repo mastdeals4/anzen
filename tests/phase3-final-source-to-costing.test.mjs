@@ -41,16 +41,16 @@ test('Phase 3 Final Source-to-Costing Reconciliation Suite', { skip: !dbUrl }, a
           INSERT INTO public.purchase_invoices (invoice_number, supplier_id, invoice_date, currency, exchange_rate, subtotal, tax_amount, total_amount, status, created_by)
           VALUES ('PI-INR-UNAPPROVED', $1, '2026-11-29', 'INR', 200, 1000, 0, 1000, 'unpaid', $2)
         `, [sup.id, adminUser.id]),
-        /Missing approved FX rate/
+        /Missing approved.*FX rate/
       );
       await client.query('ROLLBACK TO SAVEPOINT sp_inr');
 
-      // Insert & approve USD & INR rates, reject mismatched manual rate, accept matching rate
+      // Insert & approve USD & INR rates (maker-checker: created_by NULL or distinct), reject mismatched manual rate, accept matching rate
       await client.query(`
-        INSERT INTO public.fx_exchange_rates (from_currency, to_currency, effective_date, rate_type, rate, approval_status, approved_by, approved_at, created_by)
+        INSERT INTO public.fx_exchange_rates (from_currency, to_currency, effective_date, rate_type, rate, approval_status, approved_by, approved_at)
         VALUES
-          ('USD', 'IDR', '2026-11-29', 'BCA_SELL', 16250, 'approved', $1, now(), $1),
-          ('INR', 'IDR', '2026-11-29', 'BCA_SELL', 195, 'approved', $1, now(), $1)
+          ('USD', 'IDR', '2026-11-29', 'BCA_SELL', 16250, 'approved', $1, now()),
+          ('INR', 'IDR', '2026-11-29', 'BCA_SELL', 195, 'approved', $1, now())
       `, [adminUser.id]);
 
       await client.query('SAVEPOINT sp_usd_mismatch');
@@ -59,7 +59,7 @@ test('Phase 3 Final Source-to-Costing Reconciliation Suite', { skip: !dbUrl }, a
           INSERT INTO public.purchase_invoices (invoice_number, supplier_id, invoice_date, currency, exchange_rate, subtotal, tax_amount, total_amount, status, created_by)
           VALUES ('PI-USD-MISMATCH', $1, '2026-11-29', 'USD', 15000, 100, 0, 100, 'unpaid', $2)
         `, [sup.id, adminUser.id]),
-        /does not match approved FX rate/
+        /does not match approved.*FX rate/
       );
       await client.query('ROLLBACK TO SAVEPOINT sp_usd_mismatch');
 

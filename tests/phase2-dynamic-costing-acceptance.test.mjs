@@ -52,10 +52,10 @@ test('Phase 2 Acceptance Suite (10/10 criteria) against live DB in rolled-back t
       );
       await client.query('ROLLBACK TO SAVEPOINT sp_fx1');
 
-      // Approved FX rate logs to fx_exchange_rate_audit_log
+      // Approved FX rate logs to fx_exchange_rate_audit_log (maker-checker: created_by NULL or distinct)
       const { rows: [fxRow] } = await client.query(`
-        INSERT INTO public.fx_exchange_rates (from_currency, to_currency, effective_date, rate_type, rate, approval_status, approved_by, approved_at, created_by)
-        VALUES ('USD', 'IDR', '2026-11-29', 'BCA_SELL', 16200, 'approved', $1, now(), $1)
+        INSERT INTO public.fx_exchange_rates (from_currency, to_currency, effective_date, rate_type, rate, approval_status, approved_by, approved_at)
+        VALUES ('USD', 'IDR', '2026-11-29', 'BCA_SELL', 16200, 'approved', $1, now())
         RETURNING id
       `, [adminUser.id]);
       const { rows: [auditCnt] } = await client.query(`

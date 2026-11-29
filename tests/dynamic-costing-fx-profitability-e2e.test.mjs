@@ -50,8 +50,8 @@ test('live DB: FX guard, dynamic reallocation, P&L/FX reconciliation, approval s
         SELECT id FROM public.user_profiles WHERE is_active = true AND role IN ('admin', 'accounts', 'auditor_ca') LIMIT 1
       `);
       await client.query(`
-        INSERT INTO public.fx_exchange_rates (from_currency, to_currency, effective_date, rate_type, rate_source, rate, approval_status, approved_by, approved_at, created_by)
-        VALUES ('USD', 'IDR', '2026-11-28', 'BCA_SELL', 'BCA USD SELL', 16250.00, 'approved', $1, now(), $1)
+        INSERT INTO public.fx_exchange_rates (from_currency, to_currency, effective_date, rate_type, rate_source, rate, approval_status, approved_by, approved_at)
+        VALUES ('USD', 'IDR', '2026-11-28', 'BCA_SELL', 'BCA USD SELL', 16250.00, 'approved', $1, now())
       `, [approver.id]);
       const { rows: usdRate } = await client.query(`SELECT public.get_approved_fx_rate('USD', '2026-11-28') AS r`);
       assert.equal(Number(usdRate[0].r), 16250);
@@ -129,7 +129,7 @@ test('live DB: FX guard, dynamic reallocation, P&L/FX reconciliation, approval s
           INSERT INTO public.reconciliation_residual_approvals (reconciliation_type, period_start, period_end, journal_entry_number, residual_amount, reason, approved_by)
           VALUES ('gl_5100_cogs', '2025-01-01', '2026-11-28', 'JE2611-0509', 999.99, 'test', $1)
         `, [u.id]),
-        /does not match live calculated GL 5100 variance/
+        /does not match journal .* specific residual|does not match live calculated GL 5100 variance/
       );
       // Valid insert succeeds (with journal_entry_number), and subsequent UPDATE/DELETE is blocked (immutable audit trail)
       const { rows: [inserted] } = await client.query(`

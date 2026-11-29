@@ -12,6 +12,7 @@ interface FxRateRow {
   rate_source: string;
   rate: number;
   approval_status: 'pending' | 'approved' | 'rejected' | 'historical_recorded';
+  created_by: string | null;
   approved_by: string | null;
   approved_at: string | null;
   notes: string | null;
@@ -236,8 +237,10 @@ export function FxRatesApprovalPanel() {
                   {r.approval_status === 'pending' && canApprove && (
                     <button
                       type="button"
+                      disabled={r.created_by === user?.id}
+                      title={r.created_by === user?.id ? 'Maker-checker: another authorized approver must approve this rate' : 'Approve FX rate'}
                       onClick={() => handleApprove(r)}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-green-700 bg-green-50 border border-green-200 rounded hover:bg-green-100"
+                      className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-green-700 bg-green-50 border border-green-200 rounded hover:bg-green-100 disabled:opacity-40 disabled:cursor-not-allowed"
                     >
                       <CheckCircle2 className="w-3 h-3" />
                       Approve
