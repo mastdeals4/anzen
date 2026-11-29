@@ -62,6 +62,13 @@ export interface StatementValidationResult {
   message: string;
 }
 
+export interface SkippedStatementRow {
+  rowNumber: number;
+  rawDate: string;
+  description: string;
+  reason: string;
+}
+
 export interface NormalizerOptions {
   defaultYear?: number;
   todayDate?: string;
@@ -416,6 +423,7 @@ export function parseAndNormalizeStatement(
   options: NormalizerOptions = {}
 ): {
   lines: NormalizedBankTransaction[];
+  skippedRows: SkippedStatementRow[];
   metadata: BankStatementMetadata;
   validation: StatementValidationResult;
 } {
@@ -492,6 +500,7 @@ export function parseAndNormalizeStatement(
   }
 
   const lines: NormalizedBankTransaction[] = [];
+  const skippedRows: SkippedStatementRow[] = [];
   let pendingCount = 0;
 
   // 2. Process data rows
@@ -528,7 +537,18 @@ export function parseAndNormalizeStatement(
     }
 
     const rawDateVal = String(row[dateCol] || '').trim();
-    if (!rawDateVal) continue;
+    if (!rawDateVal) {
+      const rawDesc = descCol >= 0 ? String(row[descCol] || '').trim() : rowText;
+      if (rawDesc) {
+        skippedRows.push({
+          rowNumber: i + 1,
+          rawDate: '',
+          description: rawDesc.substring(0, 120),
+          reason: 'Missing transaction date',
+        });
+      }
+      continue;
+    }
 
     let parsedDate = '';
     let isPending = false;
@@ -571,7 +591,14 @@ export function parseAndNormalizeStatement(
       }
 
       if (day < 1 || day > 31 || mon < 1 || mon > 12) {
-        // Not a valid date row, skip
+        // Not a valid date row, record explicit skip reason
+        const rawDesc = descCol >= 0 ? String(row[descCol] || '').trim() : rowText;
+        skippedRows.push({
+          rowNumber: i + 1,
+          rawDate: rawDateVal,
+          description: rawDesc.substring(0, 120),
+          reason: `Unrecognized or non-transaction date "${rawDateVal}"`,
+        });
         continue;
       }
 
@@ -717,7 +744,7 @@ export function parseAndNormalizeStatement(
   // Run statement validation
   const validation = validateStatementTotals(lines, metadata);
 
-  return { lines, metadata, validation };
+  return { lines, skippedRows, metadata, validation };
 }
 
 /**

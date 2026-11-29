@@ -37,6 +37,7 @@ import {
   isBcaBankAccount,
   getJakartaTodayString,
   type NormalizedBankTransaction,
+  type SkippedStatementRow,
   type BankStatementMetadata,
   type StatementValidationResult,
 } from './bankStatementNormalizer';
@@ -272,6 +273,7 @@ export interface SmartImportPreviewState {
   allLines: NormalizedBankTransaction[];
   newLines: NormalizedBankTransaction[];
   duplicateLines: NormalizedBankTransaction[];
+  skippedParseRows?: SkippedStatementRow[];
   pendingDates: Record<string, string>;
   existingDbLines?: any[];
   activeReviewFilter: 'all' | 'new' | 'duplicates' | 'pending';
@@ -565,6 +567,7 @@ export function BankReconciliationEnhanced({
     totalInFile: number;
     importedCount: number;
     skippedEntries: any[];
+    skippedParseRows?: SkippedStatementRow[];
   } | null>(null);
   const [forceImporting, setForceImporting] = useState(false);
   const [pendingExpenseAllocation, setPendingExpenseAllocation] = useState<{
@@ -1762,6 +1765,7 @@ export function BankReconciliationEnhanced({
             allLines: result.lines,
             newLines,
             duplicateLines,
+            skippedParseRows: result.skippedRows || [],
             pendingDates: initialPendingDates,
             existingDbLines: existingLines,
             activeReviewFilter: 'all',
@@ -1972,7 +1976,7 @@ export function BankReconciliationEnhanced({
       // Close preview modal and show result
       setSmartImportPreview(null);
       setImportResult({
-        totalInFile: allLines.length,
+        totalInFile: allLines.length + (smartImportPreview.skippedParseRows?.length || 0),
         importedCount: insertedCount,
         skippedEntries: (forceImportAll ? [] : verifiedDuplicateLines).map((d) => ({
           transaction_date: d.date,
@@ -1981,6 +1985,7 @@ export function BankReconciliationEnhanced({
           debit_amount: d.debit,
           credit_amount: d.credit,
         })) as any[],
+        skippedParseRows: smartImportPreview.skippedParseRows || [],
       });
       setShowImportResultModal(true);
 
@@ -2249,6 +2254,7 @@ export function BankReconciliationEnhanced({
             allLines: result.lines,
             newLines,
             duplicateLines,
+            skippedParseRows: result.skippedRows || [],
             pendingDates: initialPendingDates,
             existingDbLines: existingLines,
             activeReviewFilter: 'all',
@@ -9138,9 +9144,29 @@ export function BankReconciliationEnhanced({
                   {smartImportPreview.metadata.pendingCount > 0 && (
                     <span className="text-purple-700 font-semibold">| {smartImportPreview.metadata.pendingCount} PEND</span>
                   )}
+                  {(smartImportPreview.skippedParseRows?.length || 0) > 0 && (
+                    <span className="text-amber-700 font-semibold">
+                      | {smartImportPreview.skippedParseRows?.length} Ignored
+                    </span>
+                  )}
                 </div>
               </div>
             </div>
+
+            {(smartImportPreview.skippedParseRows?.length || 0) > 0 && (
+              <div className="p-2.5 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-900 space-y-1">
+                <div className="font-semibold">
+                  Ignored / Non-Transaction Rows ({smartImportPreview.skippedParseRows?.length}):
+                </div>
+                <div className="max-h-24 overflow-y-auto space-y-0.5 font-mono text-[11px]">
+                  {smartImportPreview.skippedParseRows?.map((sr, idx) => (
+                    <div key={`${sr.rowNumber}-${idx}`}>
+                      Row {sr.rowNumber}: {sr.reason} — {sr.description || '(empty)'}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* PEND Transaction Section (Section 6 & Correction) */}
             {smartImportPreview.metadata.pendingCount > 0 && (
@@ -9427,6 +9453,20 @@ export function BankReconciliationEnhanced({
                   <p>
                     Total in file: {importResult.totalInFile} &nbsp;|&nbsp; New entries added:{' '}
                     <strong>{importResult.importedCount}</strong>
+                    {importResult.skippedEntries.length > 0 && (
+                      <>
+                        {' '}
+                        &nbsp;|&nbsp; Duplicates skipped:{' '}
+                        <strong>{importResult.skippedEntries.length}</strong>
+                      </>
+                    )}
+                    {(importResult.skippedParseRows?.length || 0) > 0 && (
+                      <>
+                        {' '}
+                        &nbsp;|&nbsp; Ignored rows:{' '}
+                        <strong>{importResult.skippedParseRows?.length}</strong>
+                      </>
+                    )}
                   </p>
                 </div>
               </div>
@@ -9487,6 +9527,23 @@ export function BankReconciliationEnhanced({
                     new legitimate transactions (e.g. same amount to the same party on the same
                     day), you can force import them anyway.
                   </p>
+                </div>
+              </div>
+            )}
+
+            {(importResult.skippedParseRows?.length || 0) > 0 && (
+              <div className="space-y-1.5">
+                <h4 className="text-sm font-semibold text-amber-800">
+                  Ignored / Rejected Rows ({importResult.skippedParseRows?.length})
+                </h4>
+                <div className="border border-amber-200 bg-amber-50/50 rounded-lg divide-y max-h-36 overflow-y-auto text-xs">
+                  {importResult.skippedParseRows?.map((sr, idx) => (
+                    <div key={`${sr.rowNumber}-${idx}`} className="px-2 py-1">
+                      <span className="font-mono text-amber-900">Row {sr.rowNumber}:</span>{' '}
+                      <span className="font-medium text-amber-800">{sr.reason}</span>
+                      {sr.description ? ` — ${sr.description}` : ''}
+                    </div>
+                  ))}
                 </div>
               </div>
             )}
