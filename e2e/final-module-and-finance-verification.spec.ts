@@ -195,7 +195,7 @@ test.describe('ANZEN ERP — Complete Loaded-State Verification Across Viewports
     await page.goto('/dashboard', { waitUntil: 'domcontentloaded' });
     await waitForAppReady(page);
     await assertNoLoadingState(page);
-    await expect(page.locator('text=Welcome, Kunal Lunkad!').first()).toBeVisible({ timeout: 15000 });
+    await expect(page.locator('h1:has-text("Kunal Lunkad")').first()).toBeVisible({ timeout: 15000 });
     await expect(page.locator('nav[aria-label="Mobile Navigation"]')).toBeVisible();
     await assertNoHorizontalOverflow(page);
     await captureScreen(page, '13_dashboard_mobile_390px.png', 'dashboard-mobile-390x844.png');

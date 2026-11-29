@@ -7,7 +7,7 @@ const mockUser = {
 };
 
 const mockSession = {
-  access_token: 'fake-jwt-token',
+  access_token: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIwMDAwMDAwMC0wMDAwLTAwMDAtMDAwMC0wMDAwMDAwMDAwMDEiLCJyb2xlIjoiYXV0aGVudGljYXRlZCJ9.fake-sig',
   token_type: 'bearer',
   expires_in: 3600,
   refresh_token: 'fake-refresh-token',
@@ -159,7 +159,7 @@ test.describe('Credit Notes UI Workflow and Production Visibility', () => {
     });
 
     // 1. Log in
-    await page.goto('/');
+    await page.goto('/', { waitUntil: 'domcontentloaded' });
     await page.locator('#username').fill('kunal');
     await page.locator('#password').fill('TestPassword123!');
     await page.locator('button[type="submit"]').click();
@@ -199,7 +199,7 @@ test.describe('Credit Notes UI Workflow and Production Visibility', () => {
     });
 
     // 1. Log in
-    await page.goto('/');
+    await page.goto('/', { waitUntil: 'domcontentloaded' });
     await page.locator('#username').fill('kunal');
     await page.locator('#password').fill('TestPassword123!');
     await page.locator('button[type="submit"]').click();
