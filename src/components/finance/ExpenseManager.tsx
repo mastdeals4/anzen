@@ -1824,6 +1824,19 @@ export function ExpenseManager({
         setIsSubmitting(false);
         return;
       }
+      const selectedUtilityRecord = preRules.utility === 'show'
+        ? utilityRoster.find(u => u.id === selectedUtilityId)
+        : null;
+      if (preRules.utility === 'show' && selectedUtilityRecord && !selectedUtilityRecord.supplier_id && !formData.supplier_id) {
+        setFieldErrors(prev => ({
+          ...prev,
+          party: `Utility "${selectedUtilityRecord.provider_name}" has no linked supplier in Utility Master. Please link a supplier first.`,
+        }));
+        alert(`Selected utility (${selectedUtilityRecord.provider_name}) does not have a linked supplier in Utility Master. Please link a supplier before saving.`);
+        isSubmittingRef.current = false;
+        setIsSubmitting(false);
+        return;
+      }
       const category = expenseCategories.find(c => c.value === formData.expense_category);
 
       // PIB Import: validate that the breakdown sums to the payment amount
@@ -1976,7 +1989,11 @@ export function ExpenseManager({
         // Main invoice supplier. NEVER derived from broker_items[i].supplier_id
         // — broker line suppliers are used ONLY for tax invoice / PPN register.
         // PIB import obligations are statutory (Kas Negara) and strictly use supplier_id = null.
-        supplier_id: (rules.supplier === 'hide' || isPib || rules.payee === 'show' || (rules.providerTypeToggle && providerType === 'individual')) ? null : (formData.supplier_id || null),
+        supplier_id: rules.utility === 'show'
+          ? (selectedUtilityRecord?.supplier_id || formData.supplier_id || null)
+          : (rules.supplier === 'hide' || isPib || rules.payee === 'show' || (rules.providerTypeToggle && providerType === 'individual'))
+            ? null
+            : (formData.supplier_id || null),
         // Staff FK (salary / overtime / welfare / advance) — the description
         // prefix stays for ledger traceability, but the FK is authoritative.
         staff_id: rules.staff === 'show' ? (selectedStaffId || null) : null,
@@ -4593,11 +4610,21 @@ export function ExpenseManager({
                         <SearchableSelect
                           value={selectedUtilityId}
                           onChange={(val) => {
-                            setFieldErrors(prev => ({ ...prev, party: '' }));
                             setSelectedUtilityId(val);
                             const util = utilityRoster.find(u => u.id === val);
-                            if (util?.supplier_id) handleSupplierSelect(util.supplier_id);
-                            else { setFormData(prev => ({ ...prev, supplier_id: '' })); setSelectedSupplier(null); }
+                            if (util?.supplier_id) {
+                              setFieldErrors(prev => ({ ...prev, party: '' }));
+                              handleSupplierSelect(util.supplier_id);
+                            } else {
+                              setFormData(prev => ({ ...prev, supplier_id: '' }));
+                              setSelectedSupplier(null);
+                              setFieldErrors(prev => ({
+                                ...prev,
+                                party: util
+                                  ? `Utility "${util.provider_name}" has no linked supplier in Utility Master. Please link a supplier first.`
+                                  : '',
+                              }));
+                            }
                           }}
                           options={utilityOptions}
                           placeholder="Search utility..."

@@ -88,12 +88,24 @@ async function fetchReport(id: ReportId, startDate: string, endDate: string): Pr
         ? query.or(`tax_period_id.in.(${ppnPeriodIds.join(',')}),and(tax_period_id.is.null,expense_date.gte.${startDate},expense_date.lte.${endDate})`)
         : query.is('tax_period_id', null).gte('expense_date', startDate).lte('expense_date', endDate);
       const { data } = await query;
-      return ((data ?? []) as any[]).map(r => ({
-        'Period': (() => { const d = String(r.expense_date ?? ''); return formatFinancePeriod(Number(d.slice(0,4)), Number(d.slice(5,7))); })(),
-        'Document': r.voucher_number ?? r.invoice_number ?? '',
-        'Date': r.expense_date ?? '',
-        'Input PPN (Rp)': Number(r.ppn_amount ?? r.input_ppn ?? r.tax_amount ?? 0),
-      }));
+      return ((data ?? []) as any[]).map(r => {
+        const hasSupplier = Boolean(r.supplier && r.supplier !== '-');
+        const supplierLabel = hasSupplier
+          ? r.supplier
+          : r.document_type === 'PIB Import'
+            ? 'Missing Statutory Payee / Supplier (PIB Import)'
+            : 'Missing Supplier Relationship';
+        return {
+          'Period': (() => { const d = String(r.expense_date ?? ''); return formatFinancePeriod(Number(d.slice(0,4)), Number(d.slice(5,7))); })(),
+          'Document Type': r.document_type ?? '',
+          'Document': r.reference ?? r.voucher_number ?? r.invoice_number ?? '',
+          'Date': r.expense_date ?? '',
+          'Supplier': supplierLabel,
+          'Supplier NPWP': r.supplier_npwp ?? '-',
+          'DPP (Rp)': Number(r.dpp_amount ?? 0),
+          'Input PPN (Rp)': Number(r.ppn_amount ?? r.input_ppn ?? r.tax_amount ?? 0),
+        };
+      });
     }
     case 'output_ppn': {
       let query = supabase

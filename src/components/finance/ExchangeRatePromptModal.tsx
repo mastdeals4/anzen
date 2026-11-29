@@ -19,7 +19,7 @@ interface ExchangeRatePromptModalProps {
   fromCurrency: string;
   toCurrency?: string;
   transactionDate: string;
-  defaultRateType?: FxRateKind;
+  defaultRateType?: FxRateKind | null;
   contextLabel?: string;
   initialRate?: number | null;
   onConfirm: (result: ExchangeRatePromptResult) => void;
@@ -31,7 +31,7 @@ export function ExchangeRatePromptModal({
   fromCurrency,
   toCurrency = 'IDR',
   transactionDate,
-  defaultRateType = 'SELL',
+  defaultRateType = null,
   contextLabel,
   initialRate,
   onConfirm,
@@ -39,7 +39,7 @@ export function ExchangeRatePromptModal({
 }: ExchangeRatePromptModalProps) {
   const [bundle, setBundle] = useState<FxReferenceBundle | null>(null);
   const [loading, setLoading] = useState(false);
-  const [selectedType, setSelectedType] = useState<FxRateKind>(defaultRateType);
+  const [selectedType, setSelectedType] = useState<FxRateKind>(defaultRateType || 'MID');
   const [actualRateInput, setActualRateInput] = useState<string>('');
   const [rateSourceInput, setRateSourceInput] = useState<string>('Manual / Transaction Document');
   const [usedSuggested, setUsedSuggested] = useState(false);
@@ -47,7 +47,7 @@ export function ExchangeRatePromptModal({
 
   useEffect(() => {
     if (!open) return;
-    setSelectedType(defaultRateType);
+    setSelectedType(defaultRateType || 'MID');
     setActualRateInput(initialRate && initialRate > 1 ? String(initialRate) : '');
     setRateSourceInput(initialRate && initialRate > 1 ? 'Transaction Rate' : 'Manual / Transaction Document');
     setUsedSuggested(false);
@@ -301,7 +301,7 @@ export interface AskExchangeRateParams {
   fromCurrency: string;
   toCurrency?: string;
   transactionDate: string;
-  defaultRateType?: FxRateKind;
+  defaultRateType?: FxRateKind | null;
   contextLabel?: string;
   initialRate?: number | null;
 }

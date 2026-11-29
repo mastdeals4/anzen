@@ -727,8 +727,8 @@ export default function SalesOrders() {
             fromCurrency: targetOrder.currency === 'IDR' ? 'USD' : targetOrder.currency,
             toCurrency: 'IDR',
             transactionDate: targetOrder.so_date,
-            defaultRateType: 'BUY',
-            contextLabel: `Sales Order ${targetOrder.so_number}`,
+            defaultRateType: null,
+            contextLabel: `Sales Order ${targetOrder.so_number} (Negotiated Rate)`,
             initialRate: null,
           });
           if (!prompted) return;

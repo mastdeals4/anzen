@@ -514,6 +514,9 @@ export function PurchaseInvoiceManager({ canManage, onPayInvoice, initialViewInv
       // Linking a PO to an existing PI must not overwrite supplier notes.
       ...(editingInvoice ? {} : { notes: po.po_number ? `Created from PO ${po.po_number}` : prev.notes }),
     }));
+    if (!editingInvoice) {
+      setRateExplicitlyConfirmed(Number(po.exchange_rate) > 1);
+    }
     if (mapped.length) setLineItems(mapped);
   };
 

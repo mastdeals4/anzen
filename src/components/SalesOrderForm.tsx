@@ -523,8 +523,8 @@ export default function SalesOrderForm({ existingOrder, prefill, onSuccess, onCa
         fromCurrency: formData.currency === 'IDR' ? 'USD' : formData.currency,
         toCurrency: 'IDR',
         transactionDate: formData.so_date,
-        defaultRateType: 'BUY',
-        contextLabel: 'Sales Order',
+        defaultRateType: null,
+        contextLabel: 'Sales Order (Negotiated Rate)',
         initialRate: null,
       });
       if (!prompted) return;
