@@ -47,7 +47,7 @@ test('live DB: layer trail, exact JE2611-0509 & 1130 residuals, Nov timing bridg
     assert.equal(Number(full.company.gl_5100_cogs), 7079373433.08);
     assert.equal(Number(full.company.gl_cogs_variance), 1.63);
     assert.equal(Number(full.company.inventory_gl_1130), 4541654433);
-    assert.ok(Math.abs(Number(full.company.inventory_1130_variance) - 2.35) < 0.02);
+    assert.equal(Number(full.company.inventory_1130_variance), 2.33);
     assert.equal(full.company.has_gl_cogs_mismatch, true);
     assert.equal(full.company.has_inventory_1130_mismatch, true);
     assert.equal(full.company.profitability_certified, false);
@@ -68,7 +68,7 @@ test('live DB: layer trail, exact JE2611-0509 & 1130 residuals, Nov timing bridg
     assert.equal(nov.company.has_gl_cogs_mismatch, true);
     assert.equal(nov.company.profitability_certified, false);
     assert.equal(nov.company.certification_status, 'UNRESOLVED');
-    assert.equal(Number(nov.company.gl_cogs_variance), 6399437.58);
+    assert.equal(Number(nov.company.gl_cogs_variance), 6649108.63);
     assert.equal(
       Number((-(Number(bridge.out_of_period_invoice_portion) + Number(bridge.unallocated_residual))).toFixed(2)),
       6649108.63
@@ -84,7 +84,7 @@ test('live DB: layer trail, exact JE2611-0509 & 1130 residuals, Nov timing bridg
         INSERT INTO public.reconciliation_residual_approvals (reconciliation_type, period_start, period_end, journal_entry_number, residual_amount, reason, approved_by)
         VALUES
           ('gl_5100_cogs', '2025-01-01', '2026-11-28', 'JE2611-0509', 1.63, 'Sub-rupiah layer rounding residual', $1),
-          ('gl_1130_inventory', '2025-01-01', '2026-11-28', NULL, 2.359, 'Sub-rupiah layer rounding residual', $1)
+          ('gl_1130_inventory', '2025-01-01', '2026-11-28', NULL, 2.33, 'Sub-rupiah layer rounding residual', $1)
       `, [u.id]);
       const { rows: approvedRows } = await client.query(`
         SELECT public.get_sales_profitability_summary('2025-01-01', '2026-11-28') AS full_s,

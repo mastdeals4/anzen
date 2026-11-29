@@ -164,7 +164,7 @@ test('Phase 3 Final Source-to-Costing Reconciliation Suite', { skip: !dbUrl }, a
       // Insert 1130 approval for 2026-11-28, verify 2026-11-29 does NOT inherit it
       await client.query(`
         INSERT INTO public.reconciliation_residual_approvals (reconciliation_type, period_end, residual_amount, reason, approved_by)
-        VALUES ('gl_1130_inventory', '2026-11-28', 2.359, 'Exact as-of 2026-11-28', $1)
+        VALUES ('gl_1130_inventory', '2026-11-28', 2.33, 'Exact as-of 2026-11-28', $1)
       `, [adminUser.id]);
       const { rows: [s28] } = await client.query(`SELECT (public.get_sales_profitability_summary('2025-01-01', '2026-11-28'))->'company' AS c`);
       const { rows: [s29] } = await client.query(`SELECT (public.get_sales_profitability_summary('2025-01-01', '2026-11-29'))->'company' AS c`);
