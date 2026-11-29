@@ -117,6 +117,8 @@ export interface ProductFxDetailRow {
   product_id: string;
   product_name: string;
   product_unit: string;
+  batch_id?: string | null;
+  batch_number?: string | null;
   invoiced_qty: number;
   selling_price_per_unit: number; // IDR
   invoiced_revenue_idr: number; // invoiced_qty * selling_price_per_unit (excluding PPN)
@@ -146,6 +148,8 @@ export interface PendingFxItem {
   product_id: string;
   product_name: string;
   product_unit: string;
+  batch_id?: string | null;
+  batch_number?: string | null;
   ordered_qty: number;
   invoiced_qty: number;
   pending_qty: number;
@@ -555,6 +559,8 @@ export function buildProductFxDetailRow(params: {
     product_id: sii.product_id,
     product_name: sii.product_name,
     product_unit: sii.product_unit,
+    batch_id: sii.batch_id || null,
+    batch_number: sii.batch_id ? (batchMap.get(sii.batch_id)?.batch_number || null) : null,
     invoiced_qty: invoicedQty,
     selling_price_per_unit: sellingPricePerUnit,
     invoiced_revenue_idr: invoicedRevenueIdr,

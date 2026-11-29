@@ -14,7 +14,9 @@ import {
   fetchAllPages,
   summarizePostedGlFx,
   computeSupplierSettlementBridge,
+  selectApprovedBcaSellRate,
   type RevaluationLineRef,
+  type FxExchangeRateEntry,
 } from '../../utils/fxReportCalculations';
 
 interface SupplierFxLine {
@@ -142,6 +144,7 @@ export function FXReport({ onViewInvoice, onViewJournal, onSwitchToCommercialDas
   const { dateRange } = useFinance();
   const [activeTab, setActiveTab] = useState<'summary' | 'supplier' | 'customer' | 'exposure' | 'monthly' | 'by_supplier' | 'posted_gl' | 'revaluations'>('summary');
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [searchTerm, setSearchTerm] = useState('');
   const [manualMarketRate, setManualMarketRate] = useState<string>('');
   const [latestPostedRevalRate, setLatestPostedRevalRate] = useState<number | null>(null);
@@ -171,6 +174,7 @@ export function FXReport({ onViewInvoice, onViewJournal, onSwitchToCommercialDas
 
   const loadData = async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const startDate = dateRange?.startDate || '2025-01-01';
       const endDate = dateRange?.endDate || '2026-12-31';
@@ -526,9 +530,36 @@ export function FXReport({ onViewInvoice, onViewJournal, onSwitchToCommercialDas
       sLines.sort((a, b) => new Date(a.payment_date).getTime() - new Date(b.payment_date).getTime());
       setSupplierLines(sLines);
 
-      // 7. Open USD Exposure as of endDate (using carrying rate after prior posted revaluations; no hardcoded 17800)
+      // 7. Open USD Exposure as of endDate (using approved BCA_SELL <= endDate if available, else latest posted reval rate; no hardcoded 17800)
+      const rateRows = await fetchAllPages<FxExchangeRateEntry>((from, to) =>
+        supabase
+          .from('fx_exchange_rates')
+          .select('from_currency, to_currency, effective_date, rate_type, rate_source, rate, approval_status')
+          .eq('approval_status', 'approved')
+          .eq('rate_type', 'BCA_SELL')
+          .lte('effective_date', endDate)
+          .order('effective_date', { ascending: false })
+          .range(from, to)
+      );
+      const approvedBcaRate = selectApprovedBcaSellRate(rateRows, endDate);
+      if (approvedBcaRate) {
+        latestPostedMeta = {
+          rate: Number(approvedBcaRate.rate),
+          date: approvedBcaRate.effective_date.slice(0, 10),
+          source: `${approvedBcaRate.rate_source} (Approved BCA_SELL)`,
+          revaluationNumber: 'Approved Rate Registry',
+        };
+        setLatestPostedRevalMeta(latestPostedMeta);
+        setLatestPostedRevalRate(Number(approvedBcaRate.rate));
+      }
+
       const parsedManualRate = parseFloat(manualMarketRate.replace(/,/g, ''));
-      const effectiveValuationRate = !isNaN(parsedManualRate) && parsedManualRate > 0 ? parsedManualRate : latestPostedRate;
+      const effectiveValuationRate =
+        !isNaN(parsedManualRate) && parsedManualRate > 0
+          ? parsedManualRate
+          : approvedBcaRate
+            ? Number(approvedBcaRate.rate)
+            : latestPostedRate;
 
       const settledAsOfEndMap = new Map<string, number>();
       for (const alloc of allocData) {
@@ -559,7 +590,7 @@ export function FXReport({ onViewInvoice, onViewJournal, onSwitchToCommercialDas
           const carryingRateEff = bridgeAsOf.effective_carrying_rate_before_settlement;
           const carryingRemaining = bridgeAsOf.carrying_before_settlement_idr;
           const valRate = effectiveValuationRate || carryingRateEff;
-          const unrealized = balanceUsd * (valRate - carryingRateEff);
+          const unrealized = Math.round((balanceUsd * valRate - carryingRemaining) * 100) / 100;
           const suppObj: any = Array.isArray(pi.suppliers) ? pi.suppliers[0] : pi.suppliers;
 
           exposures.push({
@@ -735,6 +766,7 @@ export function FXReport({ onViewInvoice, onViewJournal, onSwitchToCommercialDas
       setCustomerLines(cLines);
     } catch (err) {
       console.error('Error loading FX Report data:', err);
+      setLoadError(err instanceof Error ? err.message : 'Failed to load FX Report data');
     } finally {
       setLoading(false);
     }
@@ -1023,6 +1055,14 @@ export function FXReport({ onViewInvoice, onViewJournal, onSwitchToCommercialDas
   return (
     <div className="space-y-3">
       <FxRatesApprovalPanel />
+      {loadError && (
+        <div className="flex items-start gap-2.5 px-3.5 py-2.5 bg-red-50 border border-red-300 rounded-xl text-xs text-red-900">
+          <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+          <div>
+            <span className="font-bold">FX Report Data Load Error:</span> {loadError} (Totals are not certified while queries fail.)
+          </div>
+        </div>
+      )}
       {/* 1. Single Compact Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 pb-2 border-b border-slate-200">
         <div>

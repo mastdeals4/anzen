@@ -55,6 +55,10 @@ export function FXBusinessDashboard({
 }: FXBusinessDashboardProps) {
   const { dateRange } = useFinance();
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [cogsTrueupIdr, setCogsTrueupIdr] = useState(0);
+  const [salesReturnsIdr, setSalesReturnsIdr] = useState(0);
+  const [returnCogsReversalIdr, setReturnCogsReversalIdr] = useState(0);
   const [activeSection, setActiveSection] = useState<'detail' | 'pending'>('detail');
   const [searchTerm, setSearchTerm] = useState('');
   const [customerFilter, setCustomerFilter] = useState<string>('all');
@@ -89,6 +93,7 @@ export function FXBusinessDashboard({
 
   const loadData = async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const startDate = dateRange?.startDate || '2026-01-01';
       const endDate = dateRange?.endDate || new Date().toISOString().slice(0, 10);
@@ -621,8 +626,47 @@ export function FXBusinessDashboard({
       }
       if (seenVaIds.size < 0) setUnmatchedPiExposures([]);
       setUnmatchedPiExposures(unmatchedList);
+
+      // 8. Fetch period-scoped COGS true-up allocations & approved Credit Note returns for canonical COGS/Revenue reconciliation
+      const [trueupRes, cnRes] = await Promise.all([
+        fetchAllPages<any>((from, to) =>
+          supabase
+            .from('cogs_trueup_allocations')
+            .select('id, allocated_amount, sales_invoices!inner(invoice_date), journal_entries!inner(is_posted, is_reversed, is_cancelled)')
+            .gte('sales_invoices.invoice_date', startDate)
+            .lte('sales_invoices.invoice_date', endDate)
+            .eq('journal_entries.is_posted', true)
+            .eq('journal_entries.is_reversed', false)
+            .eq('journal_entries.is_cancelled', false)
+            .order('id', { ascending: true })
+            .range(from, to)
+        ),
+        fetchAllPages<any>((from, to) =>
+          supabase
+            .from('credit_notes')
+            .select('id, subtotal, credit_note_date, status, credit_note_items(quantity, return_cogs_total)')
+            .eq('status', 'approved')
+            .gte('credit_note_date', startDate)
+            .lte('credit_note_date', endDate)
+            .order('id', { ascending: true })
+            .range(from, to)
+        ),
+      ]);
+      const trueupSum = Math.round(trueupRes.reduce((s: number, r: any) => s + Number(r.allocated_amount || 0), 0) * 100) / 100;
+      let retRevSum = 0;
+      let retCogsSum = 0;
+      for (const cn of cnRes) {
+        retRevSum += Number(cn.subtotal || 0);
+        for (const cni of cn.credit_note_items || []) {
+          retCogsSum += Number(cni.return_cogs_total || 0);
+        }
+      }
+      setCogsTrueupIdr(trueupSum);
+      setSalesReturnsIdr(Math.round(retRevSum * 100) / 100);
+      setReturnCogsReversalIdr(Math.round(retCogsSum * 100) / 100);
     } catch (err) {
       console.error('Failed to load Product FX Loss Report:', err);
+      setLoadError(err instanceof Error ? err.message : 'Failed to load Product FX Loss Report');
     } finally {
       setLoading(false);
     }
@@ -731,19 +775,36 @@ export function FXBusinessDashboard({
     const avgWeightedPayRate = totalUsdSettled > 0 ? weightedPaySum / totalUsdSettled : 0;
     const approxCommercialFxUsd = avgWeightedPayRate > 0 ? Math.round((netCommercialFxIdr / avgWeightedPayRate) * 100) / 100 : null;
 
+    const roundedRev = Math.round(totalRevenueIdr * 100) / 100;
+    const roundedCogs = Math.round(totalCogsIdr * 100) / 100;
+    const netSalesIdr = Math.round((roundedRev - salesReturnsIdr) * 100) / 100;
+    const preReturnCogsIdr = Math.round((roundedCogs + cogsTrueupIdr) * 100) / 100;
+    const netProductCogsIdr = Math.round((preReturnCogsIdr - returnCogsReversalIdr) * 100) / 100;
+    const unallocUsd = Math.round(
+      unmatchedPiExposures.reduce((s, u) => s + Number(u.unsold_unmatched_usd || 0), 0) * 100
+    ) / 100;
+    const awaitingUsd = Math.round(totalAwaitingPaymentUsd * 100) / 100;
+
     return {
       netCommercialFxIdr: Math.round(netCommercialFxIdr * 100) / 100,
       approxCommercialFxUsd,
       totalUsdSettled: Math.round(totalUsdSettled * 100) / 100,
       avgWeightedPayRate: Math.round(avgWeightedPayRate * 100) / 100,
-      totalAwaitingPaymentUsd: Math.round(totalAwaitingPaymentUsd * 100) / 100,
+      totalAwaitingPaymentUsd: awaitingUsd,
       totalUnresolvedUsd: Math.round(totalUnresolvedUsd * 100) / 100,
       totalGrossProfitIdr: Math.round(totalGrossProfitIdr * 100) / 100,
-      totalRevenueIdr: Math.round(totalRevenueIdr * 100) / 100,
-      totalCogsIdr: Math.round(totalCogsIdr * 100) / 100,
+      totalRevenueIdr: roundedRev,
+      totalCogsIdr: roundedCogs,
       pendingCount: filteredPendingItems.length,
+      salesReturnsIdr,
+      netSalesIdr,
+      cogsTrueupIdr,
+      preReturnCogsIdr,
+      returnCogsReversalIdr,
+      netProductCogsIdr,
+      totalOpenUsdExposure: Math.round((awaitingUsd + unallocUsd) * 100) / 100,
     };
-  }, [filteredRows, filteredPendingItems]);
+  }, [filteredRows, filteredPendingItems, salesReturnsIdr, cogsTrueupIdr, returnCogsReversalIdr, unmatchedPiExposures]);
 
   // Single Download Excel button exporting 3 sheets matching on-screen totals with numeric IDR/USD cells
   const handleExportExcel = async () => {
@@ -828,6 +889,16 @@ export function FXBusinessDashboard({
           </button>
         </div>
       </div>
+
+      {loadError && (
+        <div className="bg-red-50 border border-red-200 rounded-xl p-3 flex items-start gap-2.5 text-xs text-red-700">
+          <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
+          <div>
+            <p className="font-semibold">Failed to load Product FX data</p>
+            <p className="text-red-600 mt-0.5">{loadError}</p>
+          </div>
+        </div>
+      )}
 
       {/* Summary Strip */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">

@@ -202,3 +202,41 @@ export function computeSupplierSettlementBridge(params: {
     evidence_status: 'resolved',
   };
 }
+
+export interface FxExchangeRateEntry {
+  id?: string;
+  from_currency: string;
+  to_currency: string;
+  effective_date: string;
+  rate_type: string;
+  rate_source: string;
+  rate: number;
+  approval_status: 'pending' | 'approved' | 'rejected' | 'historical_recorded' | string;
+}
+
+/**
+ * Selects the latest APPROVED BCA_SELL rate effective on or before `cutoffDate`.
+ * Never returns `historical_recorded`, `pending`, `rejected`, `BCA_BUY`, or future-dated rates.
+ */
+export function selectApprovedBcaSellRate(
+  rates: FxExchangeRateEntry[],
+  cutoffDate: string,
+  fromCurrency = 'USD',
+  toCurrency = 'IDR'
+): FxExchangeRateEntry | null {
+  const cutoff = cutoffDate.slice(0, 10);
+  const eligible = rates
+    .filter(
+      (r) =>
+        r.approval_status === 'approved' &&
+        r.rate_type === 'BCA_SELL' &&
+        (r.from_currency || '').toUpperCase() === fromCurrency.toUpperCase() &&
+        (r.to_currency || '').toUpperCase() === toCurrency.toUpperCase() &&
+        r.effective_date &&
+        r.effective_date.slice(0, 10) <= cutoff &&
+        Number(r.rate) > 0
+    )
+    .sort((a, b) => b.effective_date.slice(0, 10).localeCompare(a.effective_date.slice(0, 10)));
+
+  return eligible[0] ?? null;
+}

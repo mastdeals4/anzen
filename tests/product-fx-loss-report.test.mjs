@@ -538,8 +538,8 @@ test('8. FX Dashboard -CORR/reference_id matching & Sales Profitability global d
   assert.match(fxDash, /buildProductFxWorkbook/);
 
   const fxExp = readFileSync(resolve(root, 'src/utils/productFxExcelExport.ts'), 'utf8');
-  assert.match(fxExp, /Commercial FX Rate Effect \(IDR, Resolved Settlements Only\)/);
-  assert.match(fxExp, /Awaiting Payment USD \(Unpaid USD Purchases\)/);
+  assert.match(fxExp, /Commercial FX Rate Effect \(Sold USD Layers, IDR\)/);
+  assert.match(fxExp, /Awaiting Payment USD \(Sold Unpaid USD Cost\)/);
 
   const salesRep = readFileSync(resolve(root, 'src/pages/reports/CanonicalSalesProfitReport.tsx'), 'utf8');
   assert.match(salesRep, /useFinance\(\)/);
@@ -563,4 +563,154 @@ test('9. adaptBatchOrdersResponse maps RPC sales_expense to line_sales_expense a
   assert.match(busSource, /handlePostgresChangePayload/);
   assert.match(busSource, /purchase_batch_cost_layers/);
   assert.match(busSource, /fx_revaluations/);
+});
+
+test('10. buildProductFxWorkbook outputs Batch Number, Source Line ID, TOTAL row, and reconciliation bridges', async () => {
+  const { execFileSync } = await import('node:child_process');
+  execFileSync('npx', [
+    'esbuild',
+    'src/utils/productFxExcelExport.ts',
+    '--bundle',
+    '--platform=node',
+    '--format=esm',
+    '--packages=external',
+    '--outfile=node_modules/.cache/product_fx_excel_test.mjs',
+  ]);
+  const { buildProductFxWorkbook } = await import('../node_modules/.cache/product_fx_excel_test.mjs');
+
+  const wb = buildProductFxWorkbook({
+    startDate: '2025-01-29',
+    endDate: '2026-11-20',
+    summary: {
+      netCommercialFxIdr: -42100000,
+      approxCommercialFxUsd: -2500,
+      totalUsdSettled: 10000,
+      avgWeightedPayRate: 16840,
+      totalAwaitingPaymentUsd: 2000,
+      totalUnresolvedUsd: 0,
+      totalGrossProfitIdr: 50000000,
+      totalRevenueIdr: 200000000,
+      totalCogsIdr: 150000000,
+      pendingCount: 0,
+      salesReturnsIdr: 5000000,
+      netSalesIdr: 195000000,
+      cogsTrueupIdr: 3000000,
+      preReturnCogsIdr: 153000000,
+      returnCogsReversalIdr: 4000000,
+      netProductCogsIdr: 149000000,
+      totalOpenUsdExposure: 7000,
+    },
+    accountingFx: {
+      totalNetAccountingFx: -244137985,
+      netRealized: -137341496.8,
+      netUnrealized: -106796488.2,
+    },
+    excludedCancelledCount: 0,
+    filteredRows: [
+      {
+        id: 'sii-1',
+        si_id: 'si-1',
+        si_number: 'SAPJ-26-076',
+        si_date: '2026-10-15',
+        actual_invoice_currency: 'IDR',
+        product_id: 'p-1',
+        product_name: 'Polyol A',
+        product_unit: 'kg',
+        invoiced_qty: 1000,
+        selling_price_per_unit: 100000,
+        invoiced_revenue_idr: 100000000,
+        so_usd_quote_equivalent: null,
+        so_rate: null,
+        purchase_invoice_number: 'PI-1',
+        fx_settlement_status: 'FX Settled',
+        actual_purchase_price_usd: 5,
+        purchase_recognition_rate: 16400,
+        supplier_payment_rate_weighted: 16840,
+        usd_cost_settled: 5000,
+        actual_cogs_idr: 75000000,
+        commercial_fx_gain_loss_idr: -21050000,
+        product_gross_profit_idr: 25000000,
+        batch_id: 'b-1',
+        batch_number: 'BATCH-001',
+        awaiting_payment_usd_amount: 0,
+        unresolved_usd_amount: 0,
+      },
+      {
+        id: 'sii-2',
+        si_id: 'si-1',
+        si_number: 'SAPJ-26-076',
+        si_date: '2026-10-15',
+        actual_invoice_currency: 'IDR',
+        product_id: 'p-1',
+        product_name: 'Polyol A',
+        product_unit: 'kg',
+        invoiced_qty: 1000,
+        selling_price_per_unit: 100000,
+        invoiced_revenue_idr: 100000000,
+        so_usd_quote_equivalent: null,
+        so_rate: null,
+        purchase_invoice_number: 'PI-2',
+        fx_settlement_status: 'FX Settled',
+        actual_purchase_price_usd: 5,
+        purchase_recognition_rate: 16400,
+        supplier_payment_rate_weighted: 16840,
+        usd_cost_settled: 5000,
+        actual_cogs_idr: 75000000,
+        commercial_fx_gain_loss_idr: -21050000,
+        product_gross_profit_idr: 25000000,
+        batch_id: 'b-2',
+        batch_number: 'BATCH-002',
+        awaiting_payment_usd_amount: 0,
+        unresolved_usd_amount: 0,
+      },
+    ],
+    filteredPendingItems: [],
+    unmatchedPiExposures: [
+      {
+        supplier_name: 'Supplier X',
+        pi_number: 'PI-OPEN-1',
+        unsold_unmatched_usd: 5000,
+        unallocated_share_pct: 100,
+        pi_unpaid_usd: 5000,
+      },
+    ],
+  });
+
+  const wsSummary = wb.getWorksheet('FX Summary');
+  const summaryMetrics = new Map();
+  wsSummary.eachRow((row) => {
+    summaryMetrics.set(String(row.getCell(1).value || ''), row.getCell(2).value);
+  });
+  assert.equal(summaryMetrics.get('Historical COGS True-Up (Selected Period, IDR)'), 3000000);
+  assert.equal(summaryMetrics.get('Return COGS Reversal (IDR)'), -4000000);
+  assert.equal(summaryMetrics.get('Net Product COGS (Reconciled to Sales Profitability, IDR)'), 149000000);
+  assert.equal(summaryMetrics.get('Awaiting Payment USD (Sold Unpaid USD Cost)'), 2000);
+  assert.equal(summaryMetrics.get('Unallocated / Unsold USD Purchase Exposure'), 5000);
+  assert.equal(summaryMetrics.get('Total Open USD Exposure (AP Ledger)'), 7000);
+  assert.equal(summaryMetrics.get('Scope Diff: GL Realised FX minus Commercial FX (IDR)'), -95241496.8);
+
+  const wsDetail = wb.getWorksheet('Product FX Detail');
+  const headerRow = wsDetail.getRow(1).values;
+  assert.equal(headerRow[19], 'Batch Number');
+  assert.equal(headerRow[20], 'Source Line ID');
+
+  const row1 = wsDetail.getRow(2).values;
+  assert.equal(row1[19], 'BATCH-001');
+  assert.equal(row1[20], 'sii-1');
+
+  const totalRow = wsDetail.getRow(4).values;
+  assert.equal(totalRow[1], 'TOTAL');
+  assert.equal(totalRow[3], '1 Distinct Invoices (2 Lines)');
+  // Non-additive unit/rate cells must stay blank
+  assert.equal(totalRow[5], '');
+  assert.equal(totalRow[6], '');
+  assert.equal(totalRow[12], '');
+  assert.equal(totalRow[13], '');
+  assert.equal(totalRow[14], '');
+  // Additive totals
+  assert.equal(totalRow[7], 200000000);
+  assert.equal(totalRow[15], 10000);
+  assert.equal(totalRow[16], 150000000);
+  assert.equal(totalRow[17], -42100000);
+  assert.equal(totalRow[18], 50000000);
 });

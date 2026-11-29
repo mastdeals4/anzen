@@ -25,6 +25,13 @@ export interface ProductFxWorkbookSummary {
   totalRevenueIdr: number;
   totalCogsIdr: number;
   pendingCount: number;
+  salesReturnsIdr?: number;
+  netSalesIdr?: number;
+  cogsTrueupIdr?: number;
+  preReturnCogsIdr?: number;
+  returnCogsReversalIdr?: number;
+  netProductCogsIdr?: number;
+  totalOpenUsdExposure?: number;
 }
 
 export interface ProductFxWorkbookAccountingFx {
@@ -66,16 +73,39 @@ export function buildProductFxWorkbook(params: {
   wsSummary.addRow(['Metric', 'Value']);
   wsSummary.getRow(1).font = { bold: true };
 
+  const salesReturnsIdr = Number(summary.salesReturnsIdr ?? 0);
+  const netSalesIdr = Number(summary.netSalesIdr ?? Math.round((summary.totalRevenueIdr - salesReturnsIdr) * 100) / 100);
+  const cogsTrueupIdr = Number(summary.cogsTrueupIdr ?? 0);
+  const preReturnCogsIdr = Number(summary.preReturnCogsIdr ?? Math.round((summary.totalCogsIdr + cogsTrueupIdr) * 100) / 100);
+  const returnCogsReversalIdr = Number(summary.returnCogsReversalIdr ?? 0);
+  const netProductCogsIdr = Number(summary.netProductCogsIdr ?? Math.round((preReturnCogsIdr - returnCogsReversalIdr) * 100) / 100);
+  const netProductGrossProfitIdr = Math.round((netSalesIdr - netProductCogsIdr) * 100) / 100;
+  const fxScopeDiffIdr = Math.round((accountingFx.netRealized - summary.netCommercialFxIdr) * 100) / 100;
+  const unallocatedExposureUsd = Math.round(
+    unmatchedPiExposures.reduce((s, u) => s + Number(u.unsold_unmatched_usd || 0), 0) * 100
+  ) / 100;
+  const totalOpenUsdExposure = Number(
+    summary.totalOpenUsdExposure ?? Math.round((summary.totalAwaitingPaymentUsd + unallocatedExposureUsd) * 100) / 100
+  );
+
   const summaryRows: Array<[string, string | number, string?]> = [
     ['Reporting Date Range', `${startDate || 'All'} to ${endDate || 'All'}`],
-    ['Actual Invoice Revenue (IDR excl. PPN)', summary.totalRevenueIdr, IDR_FMT],
-    ['Actual Landed COGS (IDR)', summary.totalCogsIdr, IDR_FMT],
-    ['Gross Profit after COGS (IDR)', summary.totalGrossProfitIdr, IDR_FMT],
-    ['Commercial FX Rate Effect (IDR, Resolved Settlements Only)', summary.netCommercialFxIdr, IDR_FMT],
+    ['Actual Invoice Revenue (Gross, IDR excl. PPN)', summary.totalRevenueIdr, IDR_FMT],
+    ['Sales Returns (Approved Credit Notes, IDR)', -salesReturnsIdr, IDR_FMT],
+    ['Net Sales (IDR)', netSalesIdr, IDR_FMT],
+    ['Original Sales-Line COGS (Before True-Up, IDR)', summary.totalCogsIdr, IDR_FMT],
+    ['Historical COGS True-Up (Selected Period, IDR)', cogsTrueupIdr, IDR_FMT],
+    ['Pre-Return Product COGS (Canonical, IDR)', preReturnCogsIdr, IDR_FMT],
+    ['Return COGS Reversal (IDR)', -returnCogsReversalIdr, IDR_FMT],
+    ['Net Product COGS (Reconciled to Sales Profitability, IDR)', netProductCogsIdr, IDR_FMT],
+    ['Net Product Gross Profit after COGS (IDR)', netProductGrossProfitIdr, IDR_FMT],
+    ['Commercial FX Rate Effect (Sold USD Layers, IDR)', summary.netCommercialFxIdr, IDR_FMT],
     ['Commercial FX Rate Effect (Approx USD, Resolved Only)', summary.approxCommercialFxUsd ?? '—', summary.approxCommercialFxUsd != null ? USD_FMT : undefined],
     ['Commercial USD Cost Settled', summary.totalUsdSettled, USD_FMT],
     ['Weighted Supplier Payment Rate (IDR/USD)', summary.avgWeightedPayRate || '—', summary.avgWeightedPayRate > 0 ? IDR_FMT : undefined],
-    ['Awaiting Payment USD (Unpaid USD Purchases)', summary.totalAwaitingPaymentUsd, USD_FMT],
+    ['Awaiting Payment USD (Sold Unpaid USD Cost)', summary.totalAwaitingPaymentUsd, USD_FMT],
+    ['Unallocated / Unsold USD Purchase Exposure', unallocatedExposureUsd, USD_FMT],
+    ['Total Open USD Exposure (AP Ledger)', totalOpenUsdExposure, USD_FMT],
     ['Missing Settlement Evidence (Paid USD without Bank JE)', summary.totalUnresolvedUsd, USD_FMT],
     ['Pending Purchase / Batch Allocation Count', summary.pendingCount, '#,##0'],
     ['Excluded Cancelled Sales Orders', excludedCancelledCount, '#,##0'],
@@ -83,6 +113,7 @@ export function buildProductFxWorkbook(params: {
     ['Net Accounting FX Gain/Loss (GL 4930 - GL 7300, Separate)', accountingFx.totalNetAccountingFx, IDR_FMT],
     ['Realised Accounting FX (Net IDR)', accountingFx.netRealized, IDR_FMT],
     ['Unrealised Accounting FX (Net IDR)', accountingFx.netUnrealized, IDR_FMT],
+    ['Scope Diff: GL Realised FX minus Commercial FX (IDR)', fxScopeDiffIdr, IDR_FMT],
   ];
   for (const [metric, val, fmt] of summaryRows) {
     const r = wsSummary.addRow([metric, val]);
@@ -113,6 +144,8 @@ export function buildProductFxWorkbook(params: {
     'Actual COGS (IDR)',
     'Commercial FX Rate Effect (IDR, Resolved Only)',
     'Gross Profit after COGS (IDR)',
+    'Batch Number',
+    'Source Line ID',
   ]);
   wsDetail.getRow(1).font = { bold: true };
 
@@ -137,6 +170,8 @@ export function buildProductFxWorkbook(params: {
       r.actual_cogs_idr ?? r.fx_settlement_status,
       isIdr ? 'FX Not Applicable' : (r.commercial_fx_gain_loss_idr ?? r.fx_settlement_status),
       r.product_gross_profit_idr ?? r.fx_settlement_status,
+      r.batch_number || '—',
+      r.id,
     ]);
     row.getCell(5).numFmt = QTY_FMT;
     row.getCell(6).numFmt = IDR_FMT;
@@ -152,10 +187,11 @@ export function buildProductFxWorkbook(params: {
     if (typeof row.getCell(18).value === 'number') row.getCell(18).numFmt = IDR_FMT;
   }
 
+  const distinctInvoiceCount = new Set(filteredRows.map((r) => r.si_id)).size;
   const totalRow = wsDetail.addRow([
     'TOTAL',
     '',
-    `${filteredRows.length} Invoice Lines`,
+    `${distinctInvoiceCount} Distinct Invoices (${filteredRows.length} Lines)`,
     '',
     '',
     '',
@@ -171,6 +207,8 @@ export function buildProductFxWorkbook(params: {
     summary.totalCogsIdr,
     summary.netCommercialFxIdr,
     summary.totalGrossProfitIdr,
+    '',
+    '',
   ]);
   totalRow.font = { bold: true };
   totalRow.getCell(7).numFmt = IDR_FMT;

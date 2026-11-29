@@ -2,6 +2,7 @@ import { useState, useEffect, useCallback } from 'react';
 import { supabase } from '../../lib/supabase';
 import { CheckCircle2, Plus, RefreshCw, ShieldCheck } from 'lucide-react';
 import { useAuth } from '../../contexts/AuthContext';
+import { fetchAllPages } from '../../utils/fxReportCalculations';
 
 interface FxRateRow {
   id: string;
@@ -37,14 +38,17 @@ export function FxRatesApprovalPanel() {
 
   const fetchRates = useCallback(async () => {
     setLoading(true);
+    setErrorMsg(null);
     try {
-      const { data, error } = await supabase
-        .from('fx_exchange_rates')
-        .select('*')
-        .order('effective_date', { ascending: false })
-        .limit(50);
-      if (error) throw error;
-      setRates((data || []) as FxRateRow[]);
+      const data = await fetchAllPages<FxRateRow>((from, to) =>
+        supabase
+          .from('fx_exchange_rates')
+          .select('*')
+          .order('effective_date', { ascending: false })
+          .order('id', { ascending: true })
+          .range(from, to)
+      );
+      setRates(data);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to load FX rates');
     } finally {
@@ -107,12 +111,29 @@ export function FxRatesApprovalPanel() {
     }
   };
 
+  const approvedBcaSellCount = rates.filter(
+    (r) => r.approval_status === 'approved' && r.rate_type === 'BCA_SELL'
+  ).length;
+  const historicalCount = rates.filter((r) => r.approval_status === 'historical_recorded').length;
+  const pendingCount = rates.filter((r) => r.approval_status === 'pending').length;
+
   return (
     <div className="bg-white rounded-xl border border-gray-200 p-4 space-y-3">
-      <div className="flex items-center justify-between">
-        <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <ShieldCheck className="w-4 h-4 text-blue-600" />
-          <h3 className="text-sm font-semibold text-gray-900">Approved FX Rate Registry (Effective-Dated)</h3>
+          <h3 className="text-sm font-semibold text-gray-900">Effective-Dated FX Rate Registry</h3>
+          <span className={`px-2 py-0.5 rounded text-[11px] font-semibold ${approvedBcaSellCount > 0 ? 'bg-green-100 text-green-800' : 'bg-amber-100 text-amber-800'}`}>
+            Approved BCA SELL: {approvedBcaSellCount}
+          </span>
+          <span className="px-2 py-0.5 rounded text-[11px] font-medium bg-slate-100 text-slate-700">
+            Historical Recorded (Unapproved): {historicalCount}
+          </span>
+          {pendingCount > 0 && (
+            <span className="px-2 py-0.5 rounded text-[11px] font-medium bg-blue-100 text-blue-800">
+              Pending: {pendingCount}
+            </span>
+          )}
         </div>
         <button
           type="button"
@@ -206,6 +227,7 @@ export function FxRatesApprovalPanel() {
           <thead className="bg-gray-50 text-gray-600 border-b border-gray-200">
             <tr>
               <th className="text-left px-2 py-1.5">Pair</th>
+              <th className="text-left px-2 py-1.5">Type</th>
               <th className="text-left px-2 py-1.5">Effective Date</th>
               <th className="text-right px-2 py-1.5">Rate (IDR)</th>
               <th className="text-left px-2 py-1.5">Source</th>
@@ -217,6 +239,7 @@ export function FxRatesApprovalPanel() {
             {rates.map((r) => (
               <tr key={r.id} className="hover:bg-gray-50">
                 <td className="px-2 py-1.5 font-mono font-semibold">{r.from_currency}/{r.to_currency}</td>
+                <td className="px-2 py-1.5 font-mono text-[11px] text-gray-700">{r.rate_type}</td>
                 <td className="px-2 py-1.5">{r.effective_date}</td>
                 <td className="px-2 py-1.5 text-right font-mono">{Number(r.rate).toLocaleString('id-ID', { minimumFractionDigits: 2 })}</td>
                 <td className="px-2 py-1.5 text-gray-600">{r.rate_source}</td>
@@ -230,7 +253,13 @@ export function FxRatesApprovalPanel() {
                         : 'bg-gray-100 text-gray-700'
                     }`}
                   >
-                    {r.approval_status}
+                    {r.approval_status === 'approved'
+                      ? 'Approved (Official)'
+                      : r.approval_status === 'historical_recorded'
+                        ? 'Historical Recorded (Not Approved)'
+                        : r.approval_status === 'pending'
+                          ? 'Pending Approval'
+                          : r.approval_status}
                   </span>
                 </td>
                 <td className="px-2 py-1.5 text-right">

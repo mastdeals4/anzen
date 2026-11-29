@@ -14,7 +14,7 @@ execFileSync('npx', [
   '--outfile=node_modules/.cache/fx_calc_test.mjs',
 ]);
 
-const { summarizePostedGlFx, computeSupplierSettlementBridge } = await import(
+const { summarizePostedGlFx, computeSupplierSettlementBridge, selectApprovedBcaSellRate } = await import(
   '../node_modules/.cache/fx_calc_test.mjs'
 );
 
@@ -196,6 +196,104 @@ test('2. Live read-only FX closure audit: GL 7300/4930, REV-2610-0001, rate comp
       assert.equal(Number((sumRange.realizedLoss + sumRange.unrealizedLoss).toFixed(2)), exp7300, `${s}..${e} 7300`);
       assert.equal(Number((sumRange.realizedGain + sumRange.unrealizedGain).toFixed(2)), exp4930, `${s}..${e} 4930`);
     }
+  } finally {
+    await client.end();
+  }
+});
+
+test('3. selectApprovedBcaSellRate strictly filters approved BCA_SELL <= cutoffDate', () => {
+  const sampleRates = [
+    { id: 'r1', from_currency: 'USD', to_currency: 'IDR', effective_date: '2026-10-31', rate_type: 'PI_HISTORICAL', rate_source: 'PI', rate: 18138, approval_status: 'historical_recorded' },
+    { id: 'r2', from_currency: 'USD', to_currency: 'IDR', effective_date: '2026-11-15', rate_type: 'BCA_BUY', rate_source: 'BCA', rate: 17900, approval_status: 'approved' },
+    { id: 'r3', from_currency: 'USD', to_currency: 'IDR', effective_date: '2026-11-18', rate_type: 'BCA_SELL', rate_source: 'BCA', rate: 18050, approval_status: 'pending' },
+    { id: 'r4', from_currency: 'USD', to_currency: 'IDR', effective_date: '2026-11-19', rate_type: 'BCA_SELL', rate_source: 'BCA', rate: 18080, approval_status: 'rejected' },
+    { id: 'r5', from_currency: 'USD', to_currency: 'IDR', effective_date: '2026-11-25', rate_type: 'BCA_SELL', rate_source: 'BCA', rate: 18200, approval_status: 'approved' },
+    { id: 'r6', from_currency: 'USD', to_currency: 'IDR', effective_date: '2026-11-10', rate_type: 'BCA_SELL', rate_source: 'BCA', rate: 18010, approval_status: 'approved' },
+    { id: 'r7', from_currency: 'USD', to_currency: 'IDR', effective_date: '2026-11-20', rate_type: 'BCA_SELL', rate_source: 'BCA', rate: 18120, approval_status: 'approved' },
+  ];
+
+  // Cutoff 2026-11-20 picks r7 (18120), ignoring future r5 (2026-11-25) and non-approved/non-BCA_SELL
+  const pickedNov20 = selectApprovedBcaSellRate(sampleRates, '2026-11-20');
+  assert.equal(pickedNov20?.id, 'r7');
+  assert.equal(pickedNov20?.rate, 18120);
+
+  // Cutoff 2026-11-19 picks r6 (18010)
+  const pickedNov19 = selectApprovedBcaSellRate(sampleRates, '2026-11-19');
+  assert.equal(pickedNov19?.id, 'r6');
+  assert.equal(pickedNov19?.rate, 18010);
+
+  // Without approved BCA_SELL <= cutoff, returns null (never falls back to historical_recorded/pending/rejected/BCA_BUY)
+  const onlyUnapproved = sampleRates.filter((r) => !(r.rate_type === 'BCA_SELL' && r.approval_status === 'approved'));
+  assert.equal(selectApprovedBcaSellRate(onlyUnapproved, '2026-11-30'), null);
+});
+
+test('4. Live DB: 9 open USD PIs total 339,355.88, HM000004/2627 delta is -11,475,000, and 0 USD customer receipt FX in period', async (t) => {
+  const dbUrl = process.env.SUPABASE_DB_URL;
+  if (!dbUrl) {
+    t.skip('SUPABASE_DB_URL not set');
+    return;
+  }
+  const client = new pg.Client({ connectionString: dbUrl });
+  await client.connect();
+  try {
+    // Open USD PIs (unpaid balance > 0.01)
+    const { rows: openPis } = await client.query(`
+      SELECT id, invoice_number, total_amount, paid_amount,
+             (total_amount - COALESCE(paid_amount, 0)) AS balance_usd,
+             exchange_rate
+      FROM public.purchase_invoices
+      WHERE currency = 'USD'
+        AND status NOT IN ('cancelled', 'draft')
+        AND (total_amount - COALESCE(paid_amount, 0)) > 0.01
+      ORDER BY invoice_number
+    `);
+    assert.equal(openPis.length, 9);
+    const totalOpenUsd = openPis.reduce((s, r) => s + Number(r.balance_usd), 0);
+    assert.equal(Number(totalOpenUsd.toFixed(2)), 339355.88);
+
+    // HM000004/2627 carrying AP in GL 2110 (PI JE + JE2611-0506 + HM000004/2627's own fx_revaluation_lines) vs indicative 18,138 valuation
+    const hmPi = openPis.find((r) => r.invoice_number === 'HM000004/2627');
+    assert.ok(hmPi);
+    assert.equal(Number(hmPi.balance_usd), 76500);
+    const { rows: hmJeRows } = await client.query(`
+      SELECT COALESCE(SUM(jel.credit - jel.debit), 0)::numeric AS direct_carrying_idr
+      FROM public.journal_entry_lines jel
+      JOIN public.journal_entries je ON je.id = jel.journal_entry_id
+      JOIN public.chart_of_accounts coa ON coa.id = jel.account_id
+      WHERE coa.code = '2110'
+        AND je.is_posted = true
+        AND COALESCE(je.is_reversed, false) = false
+        AND COALESCE(je.is_cancelled, false) = false
+        AND (
+          je.reference_number LIKE '%HM000004/2627%'
+          OR jel.description LIKE '%HM000004/2627%'
+        )
+    `);
+    const { rows: hmRevalRows } = await client.query(`
+      SELECT COALESCE(SUM(
+        CASE WHEN frl.gain_loss_type = 'unrealized_gain' THEN -frl.fx_difference ELSE frl.fx_difference END
+      ), 0)::numeric AS reval_idr
+      FROM public.fx_revaluation_lines frl
+      JOIN public.fx_revaluations fr ON fr.id = frl.revaluation_id
+      WHERE frl.purchase_invoice_id = $1
+        AND fr.status = 'posted'
+    `, [hmPi.id]);
+    const hmCarrying = Number(hmJeRows[0].direct_carrying_idr) + Number(hmRevalRows[0].reval_idr);
+    assert.equal(hmCarrying, 1399032000);
+    const hmIndicativeVal = 76500 * 18138; // 1,387,557,000
+    assert.equal(hmIndicativeVal - hmCarrying, -11475000);
+
+    // Customer FX detail: confirm 0 posted USD receipt allocations on sales invoices in 2025-01-29..2026-11-20
+    const { rows: custFxRows } = await client.query(`
+      SELECT COUNT(*)::int AS cnt
+      FROM public.voucher_allocations va
+      JOIN public.receipt_vouchers rv ON rv.id = va.receipt_voucher_id
+      WHERE va.sales_invoice_id IS NOT NULL
+        AND COALESCE(va.allocated_currency, 'IDR') <> 'IDR'
+        AND rv.is_posted = true
+        AND rv.voucher_date BETWEEN '2025-01-29'::date AND '2026-11-20'::date
+    `);
+    assert.equal(custFxRows[0].cnt, 0);
   } finally {
     await client.end();
   }
