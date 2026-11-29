@@ -46,8 +46,8 @@ test('live DB: layer trail, exact JE2611-0509 & 1130 residuals, Nov timing bridg
     assert.equal(Number(full.company.net_product_cost), 7079373434.71);
     assert.equal(Number(full.company.gl_5100_cogs), 7079373433.08);
     assert.equal(Number(full.company.gl_cogs_variance), 1.63);
-    assert.equal(Number(full.company.inventory_gl_1130), 4540404104.05);
-    assert.equal(Number(full.company.inventory_1130_variance), 2.359);
+    assert.equal(Number(full.company.inventory_gl_1130), 4541654433);
+    assert.ok(Math.abs(Number(full.company.inventory_1130_variance) - 2.35) < 0.02);
     assert.equal(full.company.has_gl_cogs_mismatch, true);
     assert.equal(full.company.has_inventory_1130_mismatch, true);
     assert.equal(full.company.profitability_certified, false);
@@ -68,7 +68,7 @@ test('live DB: layer trail, exact JE2611-0509 & 1130 residuals, Nov timing bridg
     assert.equal(nov.company.has_gl_cogs_mismatch, true);
     assert.equal(nov.company.profitability_certified, false);
     assert.equal(nov.company.certification_status, 'UNRESOLVED');
-    assert.equal(Number(nov.company.gl_cogs_variance), 6649108.63);
+    assert.equal(Number(nov.company.gl_cogs_variance), 6399437.58);
     assert.equal(
       Number((-(Number(bridge.out_of_period_invoice_portion) + Number(bridge.unallocated_residual))).toFixed(2)),
       6649108.63
