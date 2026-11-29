@@ -355,7 +355,7 @@ export function CanonicalSalesProfitReport() {
           .from('customers')
           .select('id, company_name')
           .order('company_name'),
-        fetchPostCutoffGl5100Corrections(endDate),
+        fetchPostCutoffGl5100Corrections(startDate, endDate),
       ]);
 
       if (!guard.isSummaryCurrent(reqId, periodKey)) {
@@ -1029,10 +1029,22 @@ export function CanonicalSalesProfitReport() {
               <div className="text-[10px] font-bold uppercase text-amber-800">2. Period &amp; Post-Cutoff GL 5100 Adjustments</div>
               <div className="flex justify-between"><span>In-Period Landed-Cost &amp; FX Reclass:</span><span className="font-mono font-semibold text-amber-900">{formatCurrency(company.current_period_landed_cost_reclass || 0)}</span></div>
               {bridge.postCutoffCorrectionTotal !== 0 && (
-                <div className="flex justify-between">
-                  <span>Post-Cutoff COGS Correction ({bridge.postCutoffCorrections.map((c) => c.entry_number).join(', ')}):</span>
-                  <span className="font-mono font-semibold text-amber-900">{formatCurrency(bridge.postCutoffCorrectionTotal)}</span>
-                </div>
+                <>
+                  <div className="flex justify-between">
+                    <span>Period-Attributable Correction ({bridge.postCutoffCorrections.map((c) => `${c.entry_number}, ${c.allocation_count} allocs`).join('; ')}):</span>
+                    <span className="font-mono font-semibold text-amber-900">{formatCurrency(bridge.postCutoffCorrectionTotal)}</span>
+                  </div>
+                  <div className="flex justify-between text-[11px] text-amber-800">
+                    <span>Full Journal Posting (Posted {bridge.postCutoffCorrections.map((c) => c.entry_date).join(', ')}):</span>
+                    <span className="font-mono">{formatCurrency(bridge.postCutoffFullJournalTotal)}</span>
+                  </div>
+                  {bridge.fullJournalRoundingResidual !== 0 && (
+                    <div className="flex justify-between text-[11px] text-amber-800">
+                      <span>Full-Journal vs Allocation Rounding:</span>
+                      <span className="font-mono">{formatCurrency(bridge.fullJournalRoundingResidual)}</span>
+                    </div>
+                  )}
+                </>
               )}
               <div className="text-[10px] text-amber-800/90 leading-snug pt-0.5">
                 {bridge.postCutoffCorrectionTotal !== 0

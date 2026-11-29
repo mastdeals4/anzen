@@ -322,7 +322,7 @@ export async function fetchCanonicalSalesProfitability(options: {
       supabase
         .from('inventory_v1_stock_summary')
         .select('product_id, total_current_stock, reserved_stock, available_quantity'),
-      fetchPostCutoffGl5100Corrections(endDate),
+      fetchPostCutoffGl5100Corrections(startDate, endDate),
     ]);
 
   if (summaryErr) {
@@ -544,9 +544,13 @@ export async function fetchCanonicalSalesProfitability(options: {
 }
 
 export interface PostCutoffGl5100Line {
+  journal_entry_id?: string;
   entry_number: string;
   entry_date: string;
-  net_amount: number; // debit - credit
+  allocated_amount: number; // Sum of cogs_trueup_allocations for selected [startDate, endDate]
+  allocation_count: number;
+  full_journal_amount: number; // Full posted GL 5100 debit - credit on this journal
+  net_amount: number; // Alias of allocated_amount for period-attributable bridge
   description: string;
 }
 
@@ -555,9 +559,11 @@ export interface Gl5100CutoffBridge {
   postedGl5100AtCutoff: number;
   rawVariance: number;
   postCutoffCorrections: PostCutoffGl5100Line[];
-  postCutoffCorrectionTotal: number;
-  gl5100AfterPostCutoffCorrection: number;
-  residualAfterCorrection: number;
+  postCutoffCorrectionTotal: number; // Selected-period attributable total
+  postCutoffFullJournalTotal: number; // Full GL 5100 posting total of those post-cutoff journals
+  gl5100AfterPostCutoffCorrection: number; // Posted at cutoff + selected-period post-cutoff allocations
+  residualAfterCorrection: number; // reconciledCogs - gl5100AfterPostCutoffCorrection
+  fullJournalRoundingResidual: number; // fullJournalTotal - postCutoffCorrectionTotal (e.g. -1.63)
   isMaterialVariance: boolean;
   inventory1130RoundingResidual: number;
   isInventoryRoundingOnly: boolean;
@@ -565,7 +571,7 @@ export interface Gl5100CutoffBridge {
 
 /**
  * Pure bridge separating sales-period FIFO COGS, GL 5100 posted by cutoff,
- * later-posted correcting journals (e.g. JE2611-0509), and rounding residuals.
+ * later-posted correcting journals (period-attributable vs full journal posting), and rounding residuals.
  */
 export function computeGl5100CutoffBridge(
   company: Pick<
@@ -580,11 +586,19 @@ export function computeGl5100CutoffBridge(
     company.gl_cogs_variance ?? Math.round((reconciledCogs - postedGl5100AtCutoff) * 100) / 100
   );
   const postCutoffCorrectionTotal =
-    Math.round(postCutoffCorrections.reduce((s, c) => s + Number(c.net_amount || 0), 0) * 100) / 100;
+    Math.round(
+      postCutoffCorrections.reduce((s, c) => s + Number(c.allocated_amount ?? c.net_amount ?? 0), 0) * 100
+    ) / 100;
+  const postCutoffFullJournalTotal =
+    Math.round(
+      postCutoffCorrections.reduce((s, c) => s + Number(c.full_journal_amount ?? c.net_amount ?? 0), 0) * 100
+    ) / 100;
   const gl5100AfterPostCutoffCorrection =
     Math.round((postedGl5100AtCutoff + postCutoffCorrectionTotal) * 100) / 100;
   const residualAfterCorrection =
     Math.round((reconciledCogs - gl5100AfterPostCutoffCorrection) * 100) / 100;
+  const fullJournalRoundingResidual =
+    Math.round((postCutoffCorrectionTotal - postCutoffFullJournalTotal) * 100) / 100;
   const inventory1130RoundingResidual = Number(company.inventory_1130_variance ?? 0);
 
   return {
@@ -593,8 +607,10 @@ export function computeGl5100CutoffBridge(
     rawVariance,
     postCutoffCorrections,
     postCutoffCorrectionTotal,
+    postCutoffFullJournalTotal,
     gl5100AfterPostCutoffCorrection,
     residualAfterCorrection,
+    fullJournalRoundingResidual,
     isMaterialVariance: Math.abs(rawVariance) > 10,
     inventory1130RoundingResidual,
     isInventoryRoundingOnly: Math.abs(inventory1130RoundingResidual) <= 10,
@@ -602,36 +618,98 @@ export function computeGl5100CutoffBridge(
 }
 
 /**
- * Fetches posted, non-reversed, non-cancelled GL 5100 historical COGS correction
- * journals (specifically JE2611-0509) posted strictly after `endDate`.
+ * Fetches posted, non-reversed, non-cancelled GL 5100 COGS true-up allocations
+ * from `cogs_trueup_allocations` attributable to sales invoices in [startDate, endDate]
+ * whose journal entry was posted strictly after `endDate`.
+ * Throws on database error instead of silently returning empty.
  */
-export async function fetchPostCutoffGl5100Corrections(endDate: string): Promise<PostCutoffGl5100Line[]> {
-  try {
-    const { data: rows, error } = await supabase
-      .from('journal_entry_lines')
+export async function fetchPostCutoffGl5100Corrections(
+  startDate: string,
+  endDate: string
+): Promise<PostCutoffGl5100Line[]> {
+  const allAllocs: any[] = [];
+  const pageSize = 1000;
+  let from = 0;
+
+  while (true) {
+    const { data, error } = await supabase
+      .from('cogs_trueup_allocations')
       .select(
-        'debit, credit, description, chart_of_accounts!inner(code), journal_entries!inner(entry_number, entry_date, is_posted, is_reversed, is_cancelled)'
+        'id, journal_entry_id, allocated_amount, sales_invoices!inner(invoice_date), journal_entries!inner(id, entry_number, entry_date, description, is_posted, is_reversed, is_cancelled)'
       )
-      .eq('chart_of_accounts.code', '5100')
+      .gte('sales_invoices.invoice_date', startDate)
+      .lte('sales_invoices.invoice_date', endDate)
       .eq('journal_entries.is_posted', true)
       .eq('journal_entries.is_reversed', false)
       .eq('journal_entries.is_cancelled', false)
       .gt('journal_entries.entry_date', endDate)
-      .eq('journal_entries.entry_number', 'JE2611-0509');
+      .order('id', { ascending: true })
+      .range(from, from + pageSize - 1);
 
-    if (error || !rows) return [];
-    return rows.map((r: any) => {
-      const je = Array.isArray(r.journal_entries) ? r.journal_entries[0] : r.journal_entries;
-      return {
-        entry_number: String(je?.entry_number || ''),
-        entry_date: String(je?.entry_date || '').slice(0, 10),
-        net_amount: Math.round((Number(r.debit || 0) - Number(r.credit || 0)) * 100) / 100,
-        description: String(r.description || ''),
-      };
-    });
-  } catch {
-    return [];
+    if (error) {
+      throw new Error(`Failed to fetch post-cutoff COGS true-up allocations: ${error.message}`);
+    }
+    if (!data || data.length === 0) break;
+    allAllocs.push(...data);
+    if (data.length < pageSize) break;
+    from += pageSize;
   }
+
+  if (allAllocs.length === 0) return [];
+
+  const grouped = new Map<
+    string,
+    {
+      journal_entry_id: string;
+      entry_number: string;
+      entry_date: string;
+      allocated_amount: number;
+      allocation_count: number;
+      description: string;
+    }
+  >();
+
+  for (const row of allAllocs) {
+    const je = Array.isArray(row.journal_entries) ? row.journal_entries[0] : row.journal_entries;
+    const jeId = String(row.journal_entry_id || je?.id || '');
+    if (!jeId) continue;
+    const existing = grouped.get(jeId) || {
+      journal_entry_id: jeId,
+      entry_number: String(je?.entry_number || ''),
+      entry_date: String(je?.entry_date || '').slice(0, 10),
+      allocated_amount: 0,
+      allocation_count: 0,
+      description: String(je?.description || ''),
+    };
+    existing.allocated_amount =
+      Math.round((existing.allocated_amount + Number(row.allocated_amount || 0)) * 100) / 100;
+    existing.allocation_count += 1;
+    grouped.set(jeId, existing);
+  }
+
+  const jeIds = Array.from(grouped.keys());
+  const { data: jeLines, error: jeLineErr } = await supabase
+    .from('journal_entry_lines')
+    .select('journal_entry_id, debit, credit, chart_of_accounts!inner(code)')
+    .in('journal_entry_id', jeIds)
+    .eq('chart_of_accounts.code', '5100');
+
+  if (jeLineErr) {
+    throw new Error(`Failed to fetch post-cutoff GL 5100 journal lines: ${jeLineErr.message}`);
+  }
+
+  const fullJeMap = new Map<string, number>();
+  for (const jl of jeLines || []) {
+    const jeId = String(jl.journal_entry_id || '');
+    const net = Math.round((Number(jl.debit || 0) - Number(jl.credit || 0)) * 100) / 100;
+    fullJeMap.set(jeId, Math.round(((fullJeMap.get(jeId) || 0) + net) * 100) / 100);
+  }
+
+  return Array.from(grouped.values()).map((g) => ({
+    ...g,
+    full_journal_amount: fullJeMap.get(g.journal_entry_id) ?? g.allocated_amount,
+    net_amount: g.allocated_amount,
+  }));
 }
 
 export {

@@ -460,25 +460,37 @@ test('M. Dynamic date-range & 20 Nov 2026 cutoff bridge: 1-20 Nov, Full Nov, 1 J
     assert.equal(Number(c20.inventory_1130_variance), 2.33);
 
     const { rows: post0509 } = await client.query(`
-      SELECT je.entry_number, je.entry_date::text AS entry_date,
-             ROUND((jel.debit - jel.credit)::numeric, 2) AS net_amount, jel.description
-      FROM public.journal_entry_lines jel
-      JOIN public.journal_entries je ON je.id = jel.journal_entry_id
-      JOIN public.chart_of_accounts coa ON coa.id = jel.account_id
-      WHERE coa.code = '5100'
+      SELECT je.id AS journal_entry_id, je.entry_number, je.entry_date::text AS entry_date,
+             COUNT(cta.id)::int AS allocation_count,
+             ROUND(SUM(cta.allocated_amount)::numeric, 2) AS allocated_amount,
+             ROUND(SUM(cta.allocated_amount)::numeric, 2) AS net_amount,
+             (SELECT ROUND(SUM(jel.debit - jel.credit)::numeric, 2)
+              FROM public.journal_entry_lines jel
+              JOIN public.chart_of_accounts coa ON coa.id = jel.account_id
+              WHERE jel.journal_entry_id = je.id AND coa.code = '5100') AS full_journal_amount,
+             je.description
+      FROM public.cogs_trueup_allocations cta
+      JOIN public.journal_entries je ON je.id = cta.journal_entry_id
+      JOIN public.sales_invoices si ON si.id = cta.sales_invoice_id
+      WHERE si.invoice_date BETWEEN '2025-01-29' AND '2026-11-20'
         AND je.is_posted = true
         AND COALESCE(je.is_reversed, false) = false
         AND COALESCE(je.is_cancelled, false) = false
         AND je.entry_date > '2026-11-20'
-        AND je.entry_number = 'JE2611-0509'
+      GROUP BY je.id, je.entry_number, je.entry_date, je.description
     `);
-    const bridge20 = computeGl5100CutoffBridge(
-      c20,
-      post0509.map((r) => ({ ...r, net_amount: Number(r.net_amount) }))
-    );
-    assert.equal(bridge20.postCutoffCorrectionTotal, -6721478.13);
-    assert.equal(bridge20.gl5100AfterPostCutoffCorrection, 7079373433.08);
-    assert.equal(bridge20.residualAfterCorrection, 1.63);
+    const postLines = post0509.map((r) => ({
+      ...r,
+      allocated_amount: Number(r.allocated_amount),
+      net_amount: Number(r.net_amount),
+      full_journal_amount: Number(r.full_journal_amount),
+    }));
+    const bridge20 = computeGl5100CutoffBridge(c20, postLines);
+    assert.equal(bridge20.postCutoffCorrectionTotal, -6721476.5);
+    assert.equal(bridge20.postCutoffFullJournalTotal, -6721478.13);
+    assert.equal(bridge20.gl5100AfterPostCutoffCorrection, 7079373434.71);
+    assert.equal(bridge20.residualAfterCorrection, 0);
+    assert.equal(bridge20.fullJournalRoundingResidual, 1.63);
     assert.equal(bridge20.inventory1130RoundingResidual, 2.33);
     assert.equal(bridge20.isInventoryRoundingOnly, true);
 
@@ -490,7 +502,7 @@ test('M. Dynamic date-range & 20 Nov 2026 cutoff bridge: 1-20 Nov, Full Nov, 1 J
         unitTotals: [{ unit: 'kg', quantity: c20.total_qty_sold }],
         productsWithBatches: [],
         batchOrdersMap: new Map(),
-        postCutoffGl5100Corrections: post0509.map((r) => ({ ...r, net_amount: Number(r.net_amount) })),
+        postCutoffGl5100Corrections: postLines,
       },
       { startDate: '2025-01-29', endDate: '2026-11-20', label: 'Cutoff 20 Nov 2026', exportFormat: 'consolidated' }
     );
@@ -501,8 +513,9 @@ test('M. Dynamic date-range & 20 Nov 2026 cutoff bridge: 1-20 Nov, Full Nov, 1 J
       });
     });
     assert.ok(sumNums20.has(7086094911.21));
+    assert.ok(sumNums20.has(-6721476.5));
     assert.ok(sumNums20.has(-6721478.13));
-    assert.ok(sumNums20.has(7079373433.08));
+    assert.ok(sumNums20.has(7079373434.71));
     assert.ok(sumNums20.has(1.63));
     assert.ok(sumNums20.has(2.33));
 
@@ -521,6 +534,74 @@ test('M. Dynamic date-range & 20 Nov 2026 cutoff bridge: 1-20 Nov, Full Nov, 1 J
       assert.equal(Number(cx.net_product_cost), expCogs, `${s}..${e} net_product_cost`);
       assert.equal(Number(cx.gl_5100_cogs), expGl, `${s}..${e} gl_5100_cogs`);
     }
+  } finally {
+    await client.end();
+  }
+});
+
+test('N. Rollback-safe E2E propagation: layer cost edit -> batch -> sold COGS (+25k) -> inventory (+25k) -> Excel & idempotency', async (t) => {
+  const dbUrl = process.env.SUPABASE_DB_URL;
+  if (!dbUrl) {
+    t.skip('SUPABASE_DB_URL not set');
+    return;
+  }
+  const client = new pg.Client({ connectionString: dbUrl });
+  await client.connect();
+  try {
+    await client.query('BEGIN');
+
+    const { rows: [target] } = await client.query(`
+      SELECT pbcl.id AS layer_id, pbcl.batch_id, b.batch_number, b.product_id,
+             pbcl.final_functional_unit_cost, sii.id AS sii_id, sii.quantity AS sold_qty,
+             sii.cogs_total_cost
+      FROM public.purchase_batch_cost_layers pbcl
+      JOIN public.batches b ON b.id = pbcl.batch_id
+      JOIN public.sales_invoice_items sii ON sii.batch_id = b.id
+      JOIN public.sales_invoices si ON si.id = sii.invoice_id
+      WHERE b.batch_number = '2610712'
+        AND si.invoice_number = 'SAPJ-26-080'
+      LIMIT 1
+    `);
+    assert.ok(target, 'Target batch 2610712 / SAPJ-26-080 must exist');
+
+    const { rows: [beforeSum] } = await client.query(
+      "SELECT public.get_sales_profitability_summary('2026-01-01'::date, '2026-11-20'::date) AS s"
+    );
+    const beforeCo = adaptProfitabilitySummaryResponse(beforeSum.s).company;
+
+    // 1. Edit layer cost by +100/kg
+    const newUnit = Number(target.final_functional_unit_cost) + 100;
+    await client.query(
+      'UPDATE public.purchase_batch_cost_layers SET final_functional_unit_cost = $1 WHERE id = $2',
+      [newUnit, target.layer_id]
+    );
+
+    // 2. Propagate to sold invoice line & verify idempotency
+    const { rows: [p1] } = await client.query('SELECT public.propagate_batch_cost_change($1) AS res', [target.batch_id]);
+    assert.equal(Number(p1.res.total_delta_posted), 25000);
+    assert.equal(Number(p1.res.adjusted_items_count), 1);
+
+    const { rows: [p2] } = await client.query('SELECT public.propagate_batch_cost_change($1) AS res', [target.batch_id]);
+    assert.equal(Number(p2.res.total_delta_posted), 0);
+    assert.equal(Number(p2.res.adjusted_items_count), 0);
+
+    // 3. Verify summary + Excel reflect exact +25,000 COGS & -25,000 profit & +25,000 inventory
+    const { rows: [afterSum] } = await client.query(
+      "SELECT public.get_sales_profitability_summary('2026-01-01'::date, '2026-11-20'::date) AS s"
+    );
+    const afterAdapted = adaptProfitabilitySummaryResponse(afterSum.s);
+    const afterCo = afterAdapted.company;
+    assert.equal(Number((afterCo.net_product_cost - beforeCo.net_product_cost).toFixed(2)), 25000);
+    assert.equal(Number((afterCo.profit_after_sales_expenses - beforeCo.profit_after_sales_expenses).toFixed(2)), -25000);
+    assert.equal(
+      Number((afterCo.inventory_supported_valuation - beforeCo.inventory_supported_valuation).toFixed(2)),
+      25000
+    );
+
+    await client.query('ROLLBACK');
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
   } finally {
     await client.end();
   }

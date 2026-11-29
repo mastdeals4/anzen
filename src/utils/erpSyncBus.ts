@@ -167,7 +167,11 @@ const DB_TABLE_TO_DOMAINS: Record<string, ErpDomain[]> = {
   petty_cash_transactions: ['petty_cash', 'expenses'],
   bank_statement_lines: ['bank_transactions'],
   journal_entries: ['vouchers', 'purchases', 'sales_invoices', 'expenses'],
+  journal_entry_lines: ['vouchers', 'purchases', 'sales_invoices', 'expenses'],
+  cogs_trueup_allocations: ['sales_invoices', 'purchases', 'inventory'],
+  fx_exchange_rates: ['purchases', 'vouchers', 'sales_orders'],
   fx_revaluations: ['vouchers', 'purchases'],
+  fx_revaluation_lines: ['vouchers', 'purchases'],
 };
 
 export function mapDbTableToErpDomains(table: string): ErpDomain[] {

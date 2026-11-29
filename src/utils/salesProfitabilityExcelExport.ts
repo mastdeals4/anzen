@@ -270,21 +270,27 @@ export function buildSalesProfitabilityWorkbook(
     ...(glBridge.postCutoffCorrectionTotal !== 0
       ? [
           [
-            'Post-Cutoff GL 5100 Correction (IDR)',
+            'Post-Cutoff COGS Correction — Selected Period (IDR)',
             glBridge.postCutoffCorrectionTotal,
-            `Later-posted COGS correction attributable to period sales (${glBridge.postCutoffCorrections.map((c) => `${c.entry_number} on ${c.entry_date}`).join(', ')})`,
+            `Allocations attributable to ${startDate}..${endDate} sales (${glBridge.postCutoffCorrections.map((c) => `${c.entry_number} posted ${c.entry_date}, ${c.allocation_count} allocs`).join('; ')})`,
             IDR_NUM_FMT,
           ] as [string, number, string, string],
           [
-            'GL 5100 Including Post-Cutoff Correction (IDR)',
+            'Post-Cutoff Journal Full Posting (IDR)',
+            glBridge.postCutoffFullJournalTotal,
+            `Full GL 5100 posting on later-dated journal (${glBridge.postCutoffCorrections.map((c) => `${c.entry_number} on ${c.entry_date}`).join(', ')})`,
+            IDR_NUM_FMT,
+          ] as [string, number, string, string],
+          [
+            'GL 5100 Including Selected-Period Correction (IDR)',
             glBridge.gl5100AfterPostCutoffCorrection,
-            'Posted GL 5100 at cutoff plus later-posted period COGS correction',
+            'Posted GL 5100 at cutoff plus selected-period post-cutoff allocations',
             IDR_NUM_FMT,
           ] as [string, number, string, string],
           [
             'GL 5100 Rounding Residual (IDR)',
-            glBridge.residualAfterCorrection,
-            'Sub-rupiah layer rounding residual after post-cutoff JE2611-0509 bridge',
+            glBridge.fullJournalRoundingResidual !== 0 ? glBridge.fullJournalRoundingResidual : glBridge.residualAfterCorrection,
+            'Sub-rupiah layer allocation vs full journal posting rounding residual',
             IDR_NUM_FMT,
           ] as [string, number, string, string],
         ]
