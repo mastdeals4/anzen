@@ -31,6 +31,22 @@ test('Final Dynamic Chain & Closure: Source FX Registry -> PI -> Container -> Ba
     assert.equal(Number(r.petty_cash_1102.book_balance), 19412377);
     assert.equal(Number(r.profit_and_loss.net_income), -1684547520.23);
 
+    // 1b. Sales Profitability Certification (2025-01-29 to 2026-11-29)
+    const { rows: [certProf] } = await client.query(
+      `SELECT (public.get_sales_profitability_summary('2025-01-29'::date, '2026-11-29'::date)->'company') AS co`
+    );
+    const co = certProf.co;
+    assert.equal(co.profitability_certified, true);
+    assert.equal(co.certification_status, 'RECONCILED');
+    assert.equal(Number(co.net_sales), 7611916673.75);
+    assert.equal(Number(co.net_product_cost), 7079373434.71);
+    assert.equal(Number(co.current_period_landed_cost_reclass), 9574177.38);
+    assert.equal(Number(co.reconciled_product_cogs), 7088947612.09);
+    assert.equal(Number(co.gl_5100_cogs), 7088947610.46);
+    assert.equal(Number(co.gl_cogs_variance), 1.63);
+    assert.equal(Number(co.gross_profit), 522969061.66);
+    assert.equal(Number(co.profit_after_sales_expenses), 451863040.66);
+
     // 2. Bank matching closure: 0 suggested lines, 1007 confirmed, 1 none (Notaris), GL 111101 == confirmed stmt net
     assert.equal(Number(r.bank_accounts.statement_line_counts.suggested || 0), 0, 'All 6 Oct suggested lines must be confirmed');
     assert.equal(Number(r.bank_accounts.statement_line_counts.confirmed), 1007);

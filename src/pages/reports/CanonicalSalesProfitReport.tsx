@@ -55,6 +55,15 @@ export interface CompanyProfitabilitySummary {
   has_credit_note_item_subtotal_mismatch?: boolean;
   profitability_certified?: boolean;
   certification_status?: string;
+  current_period_landed_cost_reclass?: number;
+  reconciled_product_cogs?: number;
+  gl_5100_cogs?: number;
+  gl_cogs_variance?: number;
+  has_gl_cogs_mismatch?: boolean;
+  inventory_gl_1130?: number;
+  inventory_supported_valuation?: number;
+  inventory_1130_variance?: number;
+  has_inventory_1130_mismatch?: boolean;
   cancelled_invoices?: {
     count: number;
     total_amount: number;
@@ -681,7 +690,12 @@ export function CanonicalSalesProfitReport() {
             <span>
               {company.profitability_certified
                 ? 'All invoice COGS snapshots and credit-note return reversals reconciled to GL 5100.'
-                : 'Certification blocked: unresolved COGS or return allocation diagnostics detected.'}
+                : company.has_unreported_cost ||
+                    (company.unresolved_return_cogs_count || 0) > 0 ||
+                    (company.return_cogs_allocation_mismatch_count || 0) > 0 ||
+                    (company.credit_note_item_subtotal_mismatch_count || 0) > 0
+                  ? 'Certification blocked: unresolved COGS or return allocation diagnostics detected.'
+                  : 'Certification pending: unapproved GL 5100 / Inventory 1130 rounding residual.'}
             </span>
           </div>
           {!company.profitability_certified && (
@@ -695,6 +709,12 @@ export function CanonicalSalesProfitReport() {
               )}
               {(company.credit_note_item_subtotal_mismatch_count || 0) > 0 && (
                 <span>CN Subtotal Mismatch: {company.credit_note_item_subtotal_mismatch_count}</span>
+              )}
+              {company.has_gl_cogs_mismatch && (
+                <span>GL 5100 Var: {formatCurrency(company.gl_cogs_variance || 0)}</span>
+              )}
+              {company.has_inventory_1130_mismatch && (
+                <span>Inv 1130 Var: {formatCurrency(company.inventory_1130_variance || 0)}</span>
               )}
             </div>
           )}
@@ -719,7 +739,7 @@ export function CanonicalSalesProfitReport() {
             )}
           </div>
           <div className="text-[11px] text-amber-800 bg-amber-100/70 px-2 py-0.5 rounded font-mono">
-            Net Sales: {formatCurrency(company?.net_sales || (company?.gross_sales || 0) - (company?.sales_returns || 0))} &minus; Net Cost: {formatCurrency(company?.net_product_cost || (company?.product_cost || 0) - (company?.return_cogs || 0))} = GP: {formatCurrency(company?.gross_profit || 0)}
+            Net Sales: {formatCurrency(company?.net_sales || (company?.gross_sales || 0) - (company?.sales_returns || 0))} &minus; Net Cost: {formatCurrency(company?.net_product_cost || (company?.product_cost || 0) - (company?.return_cogs || 0))} = Product GP: {formatCurrency((company?.net_sales ?? ((company?.gross_sales || 0) - (company?.sales_returns || 0))) - (company?.net_product_cost ?? ((company?.product_cost || 0) - (company?.return_cogs || 0))))}
           </div>
         </div>
       )}
@@ -820,6 +840,62 @@ export function CanonicalSalesProfitReport() {
           <MarginBadge pct={company?.profit_margin_pct ?? null} />
         </div>
       </div>
+
+      {/* ─── GL 5100 & Profitability Reconciliation Bridge ─── */}
+      {company && company.gl_5100_cogs !== undefined && (
+        <div className="bg-white border border-gray-200 rounded-xl px-4 py-2.5 shadow-sm text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-gray-100">
+            <span className="font-bold text-gray-800 uppercase tracking-wider text-[11px]">
+              GL 5100 &amp; Profitability Reconciliation Bridge
+            </span>
+            <span className="text-[11px] font-mono text-gray-500">
+              Posted GL 5100: <strong className="text-gray-900">{formatCurrency(company.gl_5100_cogs)}</strong>
+              {' · '}Rounding Diff: <strong className="text-emerald-700">{formatCurrency(company.gl_cogs_variance || 0)}</strong>
+            </span>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-2">
+            <div className="bg-slate-50/70 rounded-lg px-3 py-2 border border-slate-200/70 space-y-1">
+              <div className="text-[10px] font-bold uppercase text-slate-500">1. Product-Level FIFO Profitability</div>
+              <div className="flex justify-between"><span>Net Sales:</span><span className="font-mono font-semibold">{formatCurrency(company.net_sales ?? (company.gross_sales - (company.sales_returns || 0)))}</span></div>
+              <div className="flex justify-between"><span>Net Product Cost:</span><span className="font-mono font-semibold">{formatCurrency(company.net_product_cost ?? (company.product_cost - (company.return_cogs || 0)))}</span></div>
+              <div className="flex justify-between border-t border-slate-200 pt-1">
+                <span className="font-semibold">Product Gross Profit:</span>
+                <span className="font-mono font-bold text-slate-900">
+                  {formatCurrency((company.net_sales ?? (company.gross_sales - (company.sales_returns || 0))) - (company.net_product_cost ?? (company.product_cost - (company.return_cogs || 0))))}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span>Product Profit After Expenses:</span>
+                <span className="font-mono font-semibold">
+                  {formatCurrency((company.net_sales ?? (company.gross_sales - (company.sales_returns || 0))) - (company.net_product_cost ?? (company.product_cost - (company.return_cogs || 0))) - (company.sales_expenses || 0))}
+                </span>
+              </div>
+            </div>
+
+            <div className="bg-amber-50/50 rounded-lg px-3 py-2 border border-amber-200/70 space-y-1">
+              <div className="text-[10px] font-bold uppercase text-amber-800">2. Current-Period Adjustments (GL 5100)</div>
+              <div className="flex justify-between"><span>Net Landed-Cost &amp; FX Reclass:</span><span className="font-mono font-semibold text-amber-900">{formatCurrency(company.current_period_landed_cost_reclass || 0)}</span></div>
+              <div className="text-[10px] text-amber-800/90 leading-snug pt-0.5">
+                Includes current-period landed-cost / petty-cash capitalizations (JE2611-0522, JE2611-0524) and 1st FCL source PI FX alignment (JE2611-0534).
+              </div>
+            </div>
+
+            <div className="bg-emerald-50/50 rounded-lg px-3 py-2 border border-emerald-200/70 space-y-1">
+              <div className="text-[10px] font-bold uppercase text-emerald-800">3. GL-Adjusted Company Profitability</div>
+              <div className="flex justify-between"><span>GL-Reconciled COGS:</span><span className="font-mono font-semibold">{formatCurrency(company.reconciled_product_cogs || 0)}</span></div>
+              <div className="flex justify-between"><span>Posted GL 5100 COGS:</span><span className="font-mono font-semibold">{formatCurrency(company.gl_5100_cogs)}</span></div>
+              <div className="flex justify-between border-t border-emerald-200 pt-1">
+                <span className="font-semibold">Adjusted Gross Profit:</span>
+                <span className="font-mono font-bold text-emerald-900">{formatCurrency(company.gross_profit)}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="font-semibold">Adjusted Profit After Expenses:</span>
+                <span className="font-mono font-bold text-emerald-900">{formatCurrency(company.profit_after_sales_expenses)}</span>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ─── Main Product Profitability Table (9 columns + Product -> Invoice Details) ─── */}
       <div className="bg-white border border-gray-200 rounded-xl shadow-sm overflow-hidden">

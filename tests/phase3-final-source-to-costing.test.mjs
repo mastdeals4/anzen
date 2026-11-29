@@ -167,15 +167,15 @@ test('Phase 3 Final Source-to-Costing Reconciliation Suite', { skip: !dbUrl }, a
       const { rows: [adminUser] } = await client.query(`
         SELECT id FROM public.user_profiles WHERE is_active = true AND role IN ('admin', 'accounts', 'auditor_ca') LIMIT 1
       `);
-      // Insert 1130 approval for 2026-11-28, verify 2026-11-29 does NOT inherit it
+      // Insert 1130 approval for 2026-11-28, verify future date 2026-11-30 does NOT inherit it
       await client.query(`
         INSERT INTO public.reconciliation_residual_approvals (reconciliation_type, period_end, residual_amount, reason, approved_by)
         VALUES ('gl_1130_inventory', '2026-11-28', 2.33, 'Exact as-of 2026-11-28', $1)
       `, [adminUser.id]);
       const { rows: [s28] } = await client.query(`SELECT (public.get_sales_profitability_summary('2025-01-01', '2026-11-28'))->'company' AS c`);
-      const { rows: [s29] } = await client.query(`SELECT (public.get_sales_profitability_summary('2025-01-01', '2026-11-29'))->'company' AS c`);
+      const { rows: [s30] } = await client.query(`SELECT (public.get_sales_profitability_summary('2025-01-01', '2026-11-30'))->'company' AS c`);
       assert.equal(s28.c.has_inventory_1130_mismatch, false);
-      assert.equal(s29.c.has_inventory_1130_mismatch, true);
+      assert.equal(s30.c.has_inventory_1130_mismatch, true);
     } finally {
       await client.query('ROLLBACK');
     }
