@@ -290,12 +290,12 @@ test('D, E, F & H. Live read-only audit: all 26 products, all 115 lines, returns
       7611916673.75,
       7079373434.71,
       532543239.04,
-      461437218.04,
+      457842718.04,
       9574177.38,
       7088947612.09,
       7088947610.46,
       522969061.66,
-      451863040.66,
+      448268540.66,
     ]) {
       assert.ok(summaryNums.has(expected), `SUMMARY must contain ${expected}`);
     }
@@ -456,8 +456,12 @@ test('M. Dynamic date-range & 20 Nov 2026 cutoff bridge: 1-20 Nov, Full Nov, 1 J
     assert.equal(Number(c20.net_product_cost), 7079373434.71);
     assert.equal(Number(c20.gl_5100_cogs), 7086094911.21);
     assert.equal(Number(c20.gl_cogs_variance), -6721476.5);
-    assert.equal(Number(c20.sales_expenses), 71106021);
+    assert.equal(Number(c20.sales_expenses), 74700521);
     assert.equal(Number(c20.inventory_1130_variance), 2.33);
+    assert.equal(c20.profitability_certified, true);
+    assert.equal(c20.certification_status, 'RECONCILED');
+    assert.equal(c20.has_gl_cogs_mismatch, false);
+    assert.equal(c20.has_inventory_1130_mismatch, false);
 
     const { rows: post0509 } = await client.query(`
       SELECT je.id AS journal_entry_id, je.entry_number, je.entry_date::text AS entry_date,
@@ -533,6 +537,10 @@ test('M. Dynamic date-range & 20 Nov 2026 cutoff bridge: 1-20 Nov, Full Nov, 1 J
       assert.equal(Number(cx.net_sales), expSales, `${s}..${e} net_sales`);
       assert.equal(Number(cx.net_product_cost), expCogs, `${s}..${e} net_product_cost`);
       assert.equal(Number(cx.gl_5100_cogs), expGl, `${s}..${e} gl_5100_cogs`);
+      assert.equal(cx.profitability_certified, true, `${s}..${e} must be certified`);
+      assert.equal(cx.certification_status, 'RECONCILED', `${s}..${e} must be RECONCILED`);
+      assert.equal(cx.has_gl_cogs_mismatch, false, `${s}..${e} has_gl_cogs_mismatch`);
+      assert.equal(cx.has_inventory_1130_mismatch, false, `${s}..${e} has_inventory_1130_mismatch`);
     }
   } finally {
     await client.end();
@@ -569,21 +577,22 @@ test('N. Rollback-safe E2E propagation: layer cost edit -> batch -> sold COGS (+
     );
     const beforeCo = adaptProfitabilitySummaryResponse(beforeSum.s).company;
 
-    // 1. Edit layer cost by +100/kg
+    // 1. Edit layer cost by +100/kg -> trigger automatically propagates +25,000 to sold line
     const newUnit = Number(target.final_functional_unit_cost) + 100;
     await client.query(
       'UPDATE public.purchase_batch_cost_layers SET final_functional_unit_cost = $1 WHERE id = $2',
       [newUnit, target.layer_id]
     );
+    const { rows: [siiAfterTrigger] } = await client.query(
+      'SELECT cogs_total_cost FROM public.sales_invoice_items WHERE id = $1',
+      [target.sii_id]
+    );
+    assert.equal(Number(siiAfterTrigger.cogs_total_cost), Number(target.cogs_total_cost) + 25000);
 
-    // 2. Propagate to sold invoice line & verify idempotency
+    // 2. Manual propagate_batch_cost_change is idempotent (0 delta because trigger already propagated)
     const { rows: [p1] } = await client.query('SELECT public.propagate_batch_cost_change($1) AS res', [target.batch_id]);
-    assert.equal(Number(p1.res.total_delta_posted), 25000);
-    assert.equal(Number(p1.res.adjusted_items_count), 1);
-
-    const { rows: [p2] } = await client.query('SELECT public.propagate_batch_cost_change($1) AS res', [target.batch_id]);
-    assert.equal(Number(p2.res.total_delta_posted), 0);
-    assert.equal(Number(p2.res.adjusted_items_count), 0);
+    assert.equal(Number(p1.res.total_delta_posted), 0);
+    assert.equal(Number(p1.res.adjusted_items_count), 0);
 
     // 3. Verify summary + Excel reflect exact +25,000 COGS & -25,000 profit & +25,000 inventory
     const { rows: [afterSum] } = await client.query(
