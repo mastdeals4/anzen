@@ -175,3 +175,56 @@ test('Historical period (Apr 2026), later-posted true-up flowback, and custom ra
     await c.end();
   }
 });
+
+test('20261130080000 landed_cost_reclass_allocations reconciles JE2611-0522/0534 without double-counting and preserves JE2611-0524 Rp 258,429.01 residual', async () => {
+  const sqlRecon = fs.readFileSync(MIG_RECON, 'utf8');
+  const sqlReclassAlloc = fs.readFileSync(
+    'supabase/migrations/20261130080000_landed_cost_reclass_allocations.sql',
+    'utf8'
+  );
+  const c = new Client({ connectionString: process.env.SUPABASE_DB_URL });
+  await c.connect();
+
+  try {
+    await c.query('BEGIN');
+    await c.query(sqlRecon);
+    await c.query(sqlReclassAlloc);
+
+    // Apr 2026: JE2611-0522/0534 + supported JE2611-0524 resolved without changing product_cost,
+    // leaving only the unsupported Rp 258,429.01 residual flagged as UNRESOLVED.
+    const { rows: [aprRow] } = await c.query(
+      "SELECT public.get_sales_profitability_summary('2026-04-01', '2026-04-30') AS res"
+    );
+    const apr = aprRow.res;
+    assert.equal(Number(apr.company.net_product_cost), 774831207.97);
+    assert.equal(Number(apr.company.gl_cogs_variance), 0);
+    assert.equal(Number(apr.company.unallocated_landed_cost_reclass), 258429.01);
+    assert.equal(apr.company.has_unallocated_landed_cost_reclass, true);
+    assert.equal(apr.company.profitability_certified, false);
+    assert.equal(apr.company.certification_status, 'UNRESOLVED');
+
+    // May 2026: CN-26-0001 credit-note return COGS attributed to approved credit_note_date (2026-05-27)
+    const { rows: [mayRow] } = await c.query(
+      "SELECT public.get_sales_profitability_summary('2026-05-01', '2026-05-31') AS res"
+    );
+    const may = mayRow.res;
+    assert.equal(Number(may.company.return_cogs), 1227102.5);
+    assert.equal(Number(may.company.gl_cogs_variance), 0);
+
+    // Nov 20-30, 2026: remains RECONCILED with zero unallocated landed-cost reclass
+    const { rows: [novRow] } = await c.query(
+      "SELECT public.get_sales_profitability_summary('2026-11-20', '2026-11-30') AS res"
+    );
+    const nov = novRow.res;
+    assert.equal(Number(nov.company.unallocated_landed_cost_reclass), 0);
+    assert.equal(nov.company.profitability_certified, true);
+    assert.equal(nov.company.certification_status, 'RECONCILED');
+
+    await c.query('ROLLBACK');
+  } catch (err) {
+    await c.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    await c.end();
+  }
+});
