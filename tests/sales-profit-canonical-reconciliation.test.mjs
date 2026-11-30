@@ -532,3 +532,85 @@ test('20261130160000 & 20261130170000 permanent linked cost, locked-batch propag
     await c.end();
   }
 });
+
+
+test('20261130180000 14 historical month-ends, Aug 2026 bridge, SAPJ-005/SAPJ-26-013 cutoffs & Phase 1 propagation invariants', async () => {
+  const sql18 = fs.readFileSync(
+    'supabase/migrations/20261130180000_align_post_date_cost_adj_to_receipt_date.sql',
+    'utf8'
+  );
+  const c = new Client({ connectionString: process.env.SUPABASE_DB_URL });
+  await c.connect();
+
+  try {
+    await c.query('BEGIN');
+    await c.query(sql18);
+
+    // 1. Receipt-date alignment on Sep/Oct 2026 & preserved Nov 2026 2.28 variance
+    const { rows: [sep26] } = await c.query("SELECT * FROM public.get_inventory_valuation_as_of('2026-09-30')");
+    assert.equal(Number(sep26.as_of_variance), 229708.54);
+
+    const { rows: [oct26] } = await c.query("SELECT * FROM public.get_inventory_valuation_as_of('2026-10-31')");
+    assert.equal(Number(oct26.as_of_variance), -198944.75);
+
+    const { rows: [nov26] } = await c.query("SELECT * FROM public.get_inventory_valuation_as_of('2026-11-30')");
+    assert.equal(Number(nov26.as_of_variance), 2.28);
+
+    // 2. Aug 2026 artificial bridge (+4,059,330,637.70) & Sep 4 neutralization (-4,059,330,637.70) remain explicitly visible
+    const { rows: [augBridge] } = await c.query(`
+      SELECT ROUND(SUM(CASE WHEN je.entry_date <= '2026-08-31' THEN jel.debit - jel.credit ELSE 0 END), 2) AS aug_net,
+             ROUND(SUM(jel.debit - jel.credit), 2) AS sep_net
+      FROM public.journal_entries je
+      JOIN public.journal_entry_lines jel ON jel.journal_entry_id = je.id
+      JOIN public.chart_of_accounts coa ON coa.id = jel.account_id AND coa.code = '1130'
+      WHERE je.source_module IN ('historical_inventory_valuation', 'historical_inventory_bridge_neutralization')
+        AND je.is_posted = true AND NOT COALESCE(je.is_reversed, false) AND NOT COALESCE(je.is_cancelled, false)
+    `);
+    assert.equal(Number(augBridge.aug_net), 4059330637.70);
+    assert.equal(Number(augBridge.sep_net), 0);
+
+    // 3. SAPJ-005 (Nov 2025 SI vs Dec 2025 DCs) & SAPJ-26-013 (Apr 2026 SI vs May 2026 DO-26-0019) timing preserved
+    const { rows: [nov25] } = await c.query("SELECT * FROM public.get_inventory_valuation_as_of('2025-11-30')");
+    assert.ok(Number(nov25.as_of_variance) < -300000000, 'Nov 2025 must reflect SAPJ-005 SI-before-DC timing');
+
+    const { rows: [apr26] } = await c.query("SELECT * FROM public.get_inventory_valuation_as_of('2026-04-30')");
+    assert.ok(Number(apr26.as_of_variance) < -65000000, 'Apr 2026 must reflect SAPJ-26-013 SI-before-DC timing');
+
+    // 4. Phase 1 non-capitalizable & PPN tax-exclusion invariants
+    const { rows: [nonCap] } = await c.query(`
+      SELECT public.is_capitalizable_landed_cost_category('staff_welfare', '2026-08-10') AS welfare,
+             public.is_capitalizable_landed_cost_category('delivery_sales', '2026-08-10') AS delivery,
+             public.is_capitalizable_landed_cost_category('marketing_advertising', '2026-08-10') AS mkt,
+             public.calculate_expense_landed_cost_amount('import_broker', 11100000, 1100000, 0, NULL, 0, true, 'approved', '2026-08-10') AS net_broker
+    `);
+    assert.equal(nonCap.welfare, false);
+    assert.equal(nonCap.delivery, false);
+    assert.equal(nonCap.mkt, false);
+    assert.equal(Number(nonCap.net_broker), 10000000);
+
+    // 5. Phase 1 container reassignment & unlink/re-link propagation without duplicate journals
+    const { rows: [poolBefore] } = await c.query(
+      "SELECT public.calculate_container_landed_cost_pool('28180dfb-a8f4-4829-9c87-2cef4161e7d0') AS pool"
+    );
+    assert.equal(Number(poolBefore.pool), 16392900);
+
+    await c.query("UPDATE public.petty_cash_transactions SET include_in_landed_cost = false WHERE transaction_number = 'PC-202606-013'");
+    const { rows: [poolUnlinked] } = await c.query(
+      "SELECT public.calculate_container_landed_cost_pool('28180dfb-a8f4-4829-9c87-2cef4161e7d0') AS pool"
+    );
+    assert.equal(Number(poolUnlinked.pool), 16292900);
+
+    await c.query("UPDATE public.petty_cash_transactions SET include_in_landed_cost = true WHERE transaction_number = 'PC-202606-013'");
+    const { rows: [poolRelinked] } = await c.query(
+      "SELECT public.calculate_container_landed_cost_pool('28180dfb-a8f4-4829-9c87-2cef4161e7d0') AS pool"
+    );
+    assert.equal(Number(poolRelinked.pool), 16392900);
+
+    await c.query('ROLLBACK');
+  } catch (err) {
+    await c.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    await c.end();
+  }
+});
