@@ -486,6 +486,127 @@ BEGIN
       AND NOT COALESCE(je.is_cancelled, false)
       AND je.entry_date BETWEEN p_start_date AND p_end_date
   ),
+  reclass_5100_lines AS (
+    SELECT je.id AS journal_id,
+           je.entry_number,
+           je.entry_date,
+           je.reference_id,
+           je.description AS journal_description,
+           jel.id AS journal_entry_line_id,
+           (jel.debit - jel.credit) AS line_amount,
+           COALESCE((
+             SELECT SUM(cta.allocated_amount)
+             FROM public.cogs_trueup_allocations cta
+             JOIN public.journal_entries allocation_je ON allocation_je.id = cta.journal_entry_id
+             WHERE cta.journal_entry_line_id = jel.id
+               AND allocation_je.is_posted = true
+               AND NOT COALESCE(allocation_je.is_reversed, false)
+               AND NOT COALESCE(allocation_je.is_cancelled, false)
+           ), 0) AS allocated_amount
+    FROM public.journal_entries je
+    JOIN public.journal_entry_lines jel ON jel.journal_entry_id = je.id
+    JOIN public.chart_of_accounts coa ON coa.id = jel.account_id
+    WHERE coa.code = '5100'
+      AND je.source_module = 'landed_cost_inventory_reclass'
+      AND je.is_posted = true
+      AND NOT COALESCE(je.is_reversed, false)
+      AND NOT COALESCE(je.is_cancelled, false)
+  ),
+  landed_cost_reclass_sources AS (
+    -- Expense vouchers named in the original source journal description.
+    SELECT DISTINCT r.journal_id, fe.import_container_id
+    FROM reclass_5100_lines r
+    CROSS JOIN LATERAL regexp_matches(
+      COALESCE(r.journal_description, ''),
+      '(EXP/[0-9]{2}-[0-9]{2}/[0-9]+|EXP/[0-9]{2}/[0-9]+)',
+      'g'
+    ) AS m(voucher_parts)
+    JOIN public.finance_expenses fe
+      ON fe.voucher_number = m.voucher_parts[1]
+    WHERE fe.import_container_id IS NOT NULL
+
+    UNION
+
+    -- Historical petty-cash import loading is linked only when its source pool
+    -- exactly reconciles to the clearing credit in the same journal.
+    SELECT DISTINCT r.journal_id, pct.import_container_id
+    FROM reclass_5100_lines r
+    JOIN LATERAL (
+      SELECT COALESCE(SUM(src_pct.amount), 0) AS source_amount
+      FROM public.petty_cash_transactions src_pct
+      WHERE src_pct.transaction_type = 'expense'
+        AND src_pct.expense_category = 'loading_import'
+        AND src_pct.import_container_id IS NOT NULL
+        AND src_pct.description ILIKE 'Historical cash loading/unloading charges%'
+    ) source_pool ON true
+    JOIN LATERAL (
+      SELECT COALESCE(SUM(clear_line.credit - clear_line.debit), 0) AS cleared_amount
+      FROM public.journal_entry_lines clear_line
+      JOIN public.chart_of_accounts clear_coa ON clear_coa.id = clear_line.account_id
+      WHERE clear_line.journal_entry_id = r.journal_id
+        AND clear_coa.code = '5300'
+    ) clearing_pool ON true
+    JOIN public.petty_cash_transactions pct
+      ON pct.transaction_type = 'expense'
+     AND pct.expense_category = 'loading_import'
+     AND pct.import_container_id IS NOT NULL
+     AND pct.description ILIKE 'Historical cash loading/unloading charges%'
+    WHERE r.journal_description ILIKE '%historical company petty cash loading%'
+      AND ABS(source_pool.source_amount - clearing_pool.cleared_amount) <= 0.01
+
+    UNION
+
+    -- FX/inventory alignment journals carry their source import-container ID.
+    SELECT DISTINCT r.journal_id, ic.id AS import_container_id
+    FROM reclass_5100_lines r
+    JOIN public.import_containers ic ON ic.id = r.reference_id
+  ),
+  unallocated_landed_cost_reclass_scope AS (
+    SELECT COALESCE(SUM(r.line_amount - r.allocated_amount), 0) AS unallocated_amount
+    FROM reclass_5100_lines r
+    WHERE ABS(r.line_amount - r.allocated_amount) > 5.00
+      AND (
+        -- Unknown lineage must remain unresolved, never silently pass.
+        NOT EXISTS (
+          SELECT 1
+          FROM landed_cost_reclass_sources unlinked
+          WHERE unlinked.journal_id = r.journal_id
+        )
+        -- For traced entries, flag invoice-date ranges containing a sale
+        -- from a source-linked batch or purchase cost layer.
+        OR EXISTS (
+          SELECT 1
+          FROM landed_cost_reclass_sources src
+          JOIN public.sales_invoice_items sii
+            ON (
+              EXISTS (
+                SELECT 1
+                FROM public.batches b
+                WHERE b.id = sii.batch_id
+                  AND b.import_container_id = src.import_container_id
+              )
+              OR EXISTS (
+                SELECT 1
+                FROM jsonb_array_elements(
+                  CASE
+                    WHEN sii.cogs_layer_allocations IS NOT NULL
+                     AND jsonb_typeof(sii.cogs_layer_allocations) = 'array'
+                    THEN sii.cogs_layer_allocations
+                    ELSE '[]'::jsonb
+                  END
+                ) AS layer(elem)
+                JOIN public.purchase_batch_cost_layers pbl
+                  ON pbl.id::text = layer.elem->>'layer_id'
+                WHERE pbl.import_container_id = src.import_container_id
+              )
+            )
+          JOIN public.sales_invoices si ON si.id = sii.invoice_id
+          WHERE src.journal_id = r.journal_id
+            AND si.invoice_date BETWEEN p_start_date AND p_end_date
+            AND public.is_reportable_sales_invoice(si.document_status, si.is_draft, si.notes)
+        )
+      )
+  ),
   unallocated_trueups AS (
     SELECT COUNT(*)::int AS unallocated_trueup_count,
            COALESCE(SUM(ABS(jel_sum - alloc_sum)), 0) AS unallocated_trueup_amount
@@ -578,20 +699,21 @@ BEGIN
     SELECT (SELECT gl_net_cogs FROM gl_5100) AS gl_5100_cogs,
            (SELECT post_cutoff_amount FROM post_cutoff_trueup_alloc) AS post_cutoff_trueup_cogs,
            (SELECT prior_period_amount FROM prior_period_trueup_in_gl) AS prior_period_trueup_in_gl,
-           ((SELECT gl_net_cogs FROM gl_5100) + (SELECT post_cutoff_amount FROM post_cutoff_trueup_alloc) - (SELECT prior_period_amount FROM prior_period_trueup_in_gl)) AS comparable_gl_5100_cogs,
+           ((SELECT gl_net_cogs FROM gl_5100) - (SELECT reclass_amount FROM landed_cost_reclass_5100) + (SELECT post_cutoff_amount FROM post_cutoff_trueup_alloc) - (SELECT prior_period_amount FROM prior_period_trueup_in_gl)) AS comparable_gl_5100_cogs,
            (SELECT reclass_amount FROM landed_cost_reclass_5100) AS current_period_landed_cost_reclass,
            (SELECT unallocated_trueup_count FROM unallocated_trueups) AS unallocated_trueup_count,
            (
-             ABS(((c.product_cost - c.return_cogs) - ((SELECT gl_net_cogs FROM gl_5100) + (SELECT post_cutoff_amount FROM post_cutoff_trueup_alloc) - (SELECT prior_period_amount FROM prior_period_trueup_in_gl))) - (SELECT approved_amount FROM approved_5100)) > 5.00
+             ABS(((c.product_cost - c.return_cogs) - ((SELECT gl_net_cogs FROM gl_5100) - (SELECT reclass_amount FROM landed_cost_reclass_5100) + (SELECT post_cutoff_amount FROM post_cutoff_trueup_alloc) - (SELECT prior_period_amount FROM prior_period_trueup_in_gl))) - (SELECT approved_amount FROM approved_5100)) > 5.00
            ) AS has_gl_cogs_mismatch,
-           ABS(COALESCE((SELECT reclass_amount FROM landed_cost_reclass_5100), 0)) > 5.00 AS has_unallocated_landed_cost_reclass,
+           COALESCE((SELECT unallocated_amount FROM unallocated_landed_cost_reclass_scope), 0) AS unallocated_landed_cost_reclass,
+           ABS(COALESCE((SELECT unallocated_amount FROM unallocated_landed_cost_reclass_scope), 0)) > 5.00 AS has_unallocated_landed_cost_reclass,
            (
              ABS((c.product_cost - c.return_cogs) - drc.product_total_cogs) > 5.00
              OR ABS((c.product_cost - c.return_cogs) - drc.monthly_total_cogs) > 5.00
              OR ABS(((c.gross_sales - c.sales_returns) - (c.product_cost - c.return_cogs)) - drc.product_total_gross_profit) > 5.00
              OR ABS(((c.gross_sales - c.sales_returns) - (c.product_cost - c.return_cogs)) - drc.monthly_total_gross_profit) > 5.00
              OR ABS(((c.gross_sales - c.sales_returns) - (c.product_cost - c.return_cogs) - c.sales_expenses) - (drc.product_total_net_profit - c.unallocated_sales_expenses)) > 5.00
-             OR ABS(((c.gross_sales - c.sales_returns) - (c.product_cost - c.return_cogs) - c.sales_expenses) - (drc.monthly_total_net_profit - c.unallocated_sales_expenses)) > 5.00
+             OR ABS(((c.gross_sales - c.sales_returns) - (c.product_cost - c.return_cogs) - c.sales_expenses) - drc.monthly_total_net_profit) > 5.00
            ) AS has_detail_rollup_mismatch,
            (SELECT inventory_gl_1130 FROM inv_1130) AS inventory_gl_1130,
            (SELECT inventory_supported_valuation FROM inv_1130) AS inventory_supported_valuation,
@@ -609,13 +731,13 @@ BEGIN
       'return_cogs', c.return_cogs,
       'net_product_cost', c.product_cost - c.return_cogs,
       'current_period_landed_cost_reclass', gc.current_period_landed_cost_reclass,
-      'unallocated_landed_cost_reclass', gc.current_period_landed_cost_reclass,
+      'unallocated_landed_cost_reclass', gc.unallocated_landed_cost_reclass,
       'reconciled_product_cogs', (c.product_cost - c.return_cogs),
       'gl_5100_cogs', gc.gl_5100_cogs,
       'post_cutoff_trueup_cogs', gc.post_cutoff_trueup_cogs,
       'prior_period_trueup_in_gl', gc.prior_period_trueup_in_gl,
       'comparable_gl_5100_cogs', gc.comparable_gl_5100_cogs,
-      'gl_cogs_variance', (c.product_cost - c.return_cogs) - gc.gl_5100_cogs,
+      'gl_cogs_variance', (c.product_cost - c.return_cogs) - gc.comparable_gl_5100_cogs,
       'has_unallocated_landed_cost_reclass', gc.has_unallocated_landed_cost_reclass,
       'has_detail_rollup_mismatch', gc.has_detail_rollup_mismatch,
       'unallocated_trueup_count', gc.unallocated_trueup_count,

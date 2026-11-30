@@ -234,7 +234,8 @@ export function buildSalesProfitabilityWorkbook(
   const salesExpenses = Number(company.sales_expenses || 0);
   const unallocatedExp = Number(company.unallocated_sales_expenses || 0);
   const productNetProfit = Math.round((productGrossProfit - salesExpenses) * 100) / 100;
-  const currentPeriodReclass = Number(company.unallocated_landed_cost_reclass ?? company.current_period_landed_cost_reclass ?? 0);
+  const currentPeriodReclass = Number(company.current_period_landed_cost_reclass ?? 0);
+  const unresolvedSourceExposure = Number(company.unallocated_landed_cost_reclass ?? 0);
   const reconciledProductCogs = Number(
     company.reconciled_product_cogs ?? netProductCost
   );
@@ -264,7 +265,8 @@ export function buildSalesProfitabilityWorkbook(
     ['Sales Expenses (IDR)', salesExpenses, 'Total attributable sales expenses', IDR_NUM_FMT],
     ['Unallocated Sales Expenses (IDR)', unallocatedExp, 'Included once in total sales expenses above', IDR_NUM_FMT],
     ['Product Profit After Sales Expenses (IDR)', productNetProfit, 'Product Gross Profit minus Sales Expenses (matches Monthly Product Subtotal)', IDR_NUM_FMT],
-    ['Unallocated GL 5100 Reclassifications (IDR)', currentPeriodReclass, 'Disclosed separately — GL 5100 reclass entries without invoice-level allocations (not charged to period product COGS)', IDR_NUM_FMT],
+    ['Posting-Period GL 5100 Reclassification (IDR)', currentPeriodReclass, 'GL 5100 landed-cost reclass journals posted in selected period (excluded from invoice-date COGS)', IDR_NUM_FMT],
+    ['Unresolved Source-Journal Exposure (IDR)', unresolvedSourceExposure, 'Full unresolved source-journal exposure affecting selected invoice-date period (not allocated to period COGS)', IDR_NUM_FMT],
     ['Reconciled Product COGS (IDR)', reconciledProductCogs, 'Canonical period COGS matching Product and Monthly rollups', IDR_NUM_FMT],
     ['Posted GL 5100 COGS (IDR)', gl5100Cogs, 'Authoritative GL 5100 balance posted within selected period cutoff', IDR_NUM_FMT],
     ...(glBridge.postCutoffCorrectionTotal !== 0

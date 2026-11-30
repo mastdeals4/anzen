@@ -861,7 +861,10 @@ export function CanonicalSalesProfitReport({ embeddedInReports = false }: { embe
                     <span>Inv 1130 Var: {formatCurrency(bridge.inventory1130RoundingResidual)}</span>
                   )}
                   {company.has_unallocated_landed_cost_reclass && (
-                    <span>Unallocated GL 5100 Reclass: {formatCurrency(company.unallocated_landed_cost_reclass ?? company.current_period_landed_cost_reclass ?? 0)}</span>
+                    <span>Unresolved Source-Journal Exposure (not allocated to period COGS): {formatCurrency(company.unallocated_landed_cost_reclass ?? 0)}</span>
+                  )}
+                  {Math.abs(company.current_period_landed_cost_reclass || 0) > 0.01 && (
+                    <span>Posting-Period GL 5100 Reclass: {formatCurrency(company.current_period_landed_cost_reclass ?? 0)}</span>
                   )}
                   {company.has_detail_rollup_mismatch && (
                     <span>Company/Detail Rollup Mismatch</span>

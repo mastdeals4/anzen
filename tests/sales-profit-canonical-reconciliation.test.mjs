@@ -50,13 +50,16 @@ test('Sales Profit Canonical Reconciliation: 20-30 Nov 2026 & invariants (ROLLBA
     assert.ok(Math.abs(comp.gross_profit - monSumGP) < 0.01);
     assert.ok(Math.abs(comp.profit_after_sales_expenses - monSumNet) < 0.01);
 
-    // 8. Unallocated GL 5100 reclassifications disclosed separately & prevent false RECONCILED
-    assert.equal(Number(comp.unallocated_landed_cost_reclass), 9574177.38);
-    assert.equal(comp.has_unallocated_landed_cost_reclass, true);
-    assert.equal(comp.profitability_certified, false);
-    assert.equal(comp.certification_status, 'UNRESOLVED');
+    // 8. Unrelated Lidocaine invoice period has no exposure from the three source journals;
+    //    posting-period reclass is disclosed separately and GL bridge + detail rollups reconcile.
+    assert.equal(Number(comp.current_period_landed_cost_reclass), 9574177.38);
+    assert.equal(Number(comp.unallocated_landed_cost_reclass), 0);
+    assert.equal(comp.has_unallocated_landed_cost_reclass, false);
+    assert.equal(comp.has_gl_cogs_mismatch, false);
+    assert.equal(comp.has_detail_rollup_mismatch, false);
+    assert.equal(comp.profitability_certified, !comp.has_inventory_1130_mismatch);
 
-    // 2 & 3. Full period rollup consistency (2025-01-29..2026-11-29)
+    // 2 & 3. Full historical range (2025-01-29..2026-11-29) remains UNRESOLVED due to source exposure
     const { rows: [fullRow] } = await c.query(
       "SELECT public.get_sales_profitability_summary('2025-01-29', '2026-11-29') AS res"
     );
@@ -65,6 +68,18 @@ test('Sales Profit Canonical Reconciliation: 20-30 Nov 2026 & invariants (ROLLBA
     const fMonCogs = full.monthly.reduce((s, m) => s + Number(m.product_cost || 0), 0);
     assert.ok(Math.abs(full.company.reconciled_product_cogs - fProdCogs) <= 5.0);
     assert.ok(Math.abs(full.company.reconciled_product_cogs - fMonCogs) <= 5.0);
+    assert.equal(Number(full.company.unallocated_landed_cost_reclass), 9574177.38);
+    assert.equal(full.company.has_unallocated_landed_cost_reclass, true);
+    assert.equal(full.company.profitability_certified, false);
+    assert.equal(full.company.certification_status, 'UNRESOLVED');
+
+    // Nov 1-30 retains unresolved exposure because linked source batches have Nov 3 & Nov 5 sales
+    const { rows: [novFullRow] } = await c.query(
+      "SELECT public.get_sales_profitability_summary('2026-11-01', '2026-11-30') AS res"
+    );
+    assert.equal(novFullRow.res.company.has_unallocated_landed_cost_reclass, true);
+    assert.equal(novFullRow.res.company.profitability_certified, false);
+    assert.equal(novFullRow.res.company.certification_status, 'UNRESOLVED');
 
     // 4 & 5 & 6. Prior-period true-up is excluded from current-period product COGS (only in-period invoices included)
     const { rows: [emptyPeriod] } = await c.query(
@@ -136,7 +151,10 @@ test('Historical period (Apr 2026), later-posted true-up flowback, and custom ra
     assert.ok(Math.abs(apr.company.reconciled_product_cogs - aprProdCogs) < 0.05);
     assert.ok(Math.abs(apr.company.net_sales - aprMonSales) < 0.05);
     assert.ok(Math.abs(apr.company.reconciled_product_cogs - aprMonCogs) < 0.05);
-    assert.equal(Number(apr.company.unallocated_landed_cost_reclass), 0);
+    assert.equal(Number(apr.company.unallocated_landed_cost_reclass), 9574177.38);
+    assert.equal(apr.company.has_unallocated_landed_cost_reclass, true);
+    assert.equal(apr.company.profitability_certified, false);
+    assert.equal(apr.company.certification_status, 'UNRESOLVED');
 
     // Custom Q3 2026 range (2026-07-01..2026-09-30)
     const { rows: [q3Row] } = await c.query(
