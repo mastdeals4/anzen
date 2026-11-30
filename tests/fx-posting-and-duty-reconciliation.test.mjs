@@ -265,3 +265,311 @@ test('FX PI posting without BCA_SELL & deterministic BM duty adjustment edge cas
     await c.end();
   }
 });
+
+test('Canonical save_purchase_invoice_with_receiving_details() FX & PO save-path closure (13 scenarios, ROLLBACK-safe)', async () => {
+  const MIGRATION_CANONICAL_SAVE = 'supabase/migrations/20261130060000_canonical_pi_fx_save_path.sql';
+  const sqlClosure = fs.readFileSync(MIGRATION_CLOSURE, 'utf8');
+  const sqlFxDuty = fs.readFileSync(MIGRATION_FX_DUTY, 'utf8');
+  const sqlCanonical = fs.readFileSync(MIGRATION_CANONICAL_SAVE, 'utf8');
+
+  const c = new Client({ connectionString: process.env.SUPABASE_DB_URL });
+  await c.connect();
+
+  try {
+    await c.query('BEGIN');
+    await c.query(sqlClosure);
+    await c.query(sqlFxDuty);
+    await c.query(sqlCanonical);
+
+    const { rows: [admin] } = await c.query("SELECT id FROM user_profiles WHERE role = 'admin' LIMIT 1");
+    const { rows: [supplier] } = await c.query('SELECT id FROM suppliers LIMIT 1');
+    const { rows: [product] } = await c.query('SELECT id FROM products LIMIT 1');
+    const { rows: [apAcc] } = await c.query("SELECT id FROM chart_of_accounts WHERE code = '2110' LIMIT 1");
+
+    await c.query(`SELECT set_config('request.jwt.claim.role', 'authenticated', true)`);
+    await c.query(`SELECT set_config('request.jwt.claim.sub', $1, true)`, [admin.id]);
+
+    // 1. New USD PI with manual transaction rate & no BCA_SELL
+    const { rows: [r1] } = await c.query(
+      `SELECT public.save_purchase_invoice_with_receiving_details(NULL, NULL, $1::jsonb, $2::jsonb) AS res`,
+      [
+        JSON.stringify({
+          invoice_number: 'PI-RPC-MANUAL-USD',
+          supplier_id: supplier.id,
+          invoice_date: '2026-11-28',
+          due_date: '2026-12-28',
+          currency: 'USD',
+          exchange_rate: 18275,
+          fx_rate_source: 'Supplier Negotiated Contract Rate',
+          fx_rate_date: '2026-11-28',
+          subtotal: 1000,
+          tax_amount: 0,
+          stamp_duty_amount: 0,
+          total_amount: 1000,
+        }),
+        JSON.stringify([
+          {
+            item_type: 'inventory',
+            product_id: product.id,
+            description: 'API Bulk Material',
+            quantity: 10,
+            unit: 'kg',
+            unit_price: 100,
+            line_total: 1000,
+            receiving_batch_number: 'BATCH-RPC-01',
+          },
+        ]),
+      ]
+    );
+    const inv1Id = r1.res.invoice_id;
+    const { rows: [pi1] } = await c.query(
+      'SELECT currency, exchange_rate, fx_rate_id, fx_rate_source, fx_rate_date::text AS fx_rate_date_str, journal_entry_id FROM purchase_invoices WHERE id = $1',
+      [inv1Id]
+    );
+    assert.equal(pi1.currency, 'USD');
+    assert.equal(Number(pi1.exchange_rate), 18275);
+    assert.equal(pi1.fx_rate_source, 'Supplier Negotiated Contract Rate');
+    assert.equal(pi1.fx_rate_date_str, '2026-11-28');
+
+    // 5 & 12. USD journal transaction & IDR carrying values + balanced lines + single active JE
+    const { rows: [je1] } = await c.query(
+      'SELECT transaction_currency, functional_currency, exchange_rate, total_debit, total_credit FROM journal_entries WHERE id = $1',
+      [pi1.journal_entry_id]
+    );
+    assert.equal(je1.transaction_currency, 'USD');
+    assert.equal(je1.functional_currency, 'IDR');
+    assert.equal(Number(je1.exchange_rate), 18275);
+    assert.equal(Number(je1.total_debit), 18275000);
+    assert.equal(Number(je1.total_credit), 18275000);
+    const { rows: [ap1] } = await c.query(
+      'SELECT transaction_currency, transaction_credit, credit FROM journal_entry_lines WHERE journal_entry_id = $1 AND account_id = $2',
+      [pi1.journal_entry_id, apAcc.id]
+    );
+    assert.equal(ap1.transaction_currency, 'USD');
+    assert.equal(Number(ap1.transaction_credit), 1000);
+    assert.equal(Number(ap1.credit), 18275000);
+
+    const jeCnt1 = (await c.query("SELECT count(*)::int AS cnt FROM journal_entries WHERE reference_id = $1 AND source_module = 'purchase_invoice' AND NOT COALESCE(is_reversed,false)", [inv1Id])).rows[0].cnt;
+    assert.equal(jeCnt1, 1);
+
+    // 2. New USD PI with approved non-BCA registry rate (BI_MID)
+    const { rows: [biMid] } = await c.query(`
+      INSERT INTO fx_exchange_rates (from_currency, to_currency, effective_date, rate_type, rate_source, rate, approval_status, approved_at, approved_by)
+      VALUES ('USD', 'IDR', '2026-11-28', 'BI_MID', 'Bank Indonesia', 18210, 'approved', now(), $1) RETURNING id
+    `, [admin.id]);
+    const { rows: [r2] } = await c.query(
+      `SELECT public.save_purchase_invoice_with_receiving_details(NULL, NULL, $1::jsonb, $2::jsonb) AS res`,
+      [
+        JSON.stringify({
+          invoice_number: 'PI-RPC-BIMID-USD',
+          supplier_id: supplier.id,
+          invoice_date: '2026-11-28',
+          currency: 'USD',
+          exchange_rate: 18210,
+          fx_rate_id: biMid.id,
+          subtotal: 500,
+          total_amount: 500,
+        }),
+        JSON.stringify([{ item_type: 'inventory', product_id: product.id, description: 'BI Mid Item', quantity: 5, unit: 'kg', unit_price: 100, line_total: 500 }]),
+      ]
+    );
+    assert.equal(r2.res.fx_rate_id, biMid.id);
+    assert.equal(r2.res.fx_rate_source, 'Bank Indonesia (BI_MID)');
+
+    // 3. New USD PI with confirmed registry rate
+    const { rows: [confRate] } = await c.query(`
+      INSERT INTO fx_exchange_rates (from_currency, to_currency, effective_date, rate_type, rate_source, rate, approval_status, approved_at, approved_by, created_by)
+      VALUES ('USD', 'IDR', '2026-11-28', 'MID', 'FX Workspace', 18225, 'confirmed', now(), $1, $1) RETURNING id
+    `, [admin.id]);
+    const { rows: [r3] } = await c.query(
+      `SELECT public.save_purchase_invoice_with_receiving_details(NULL, NULL, $1::jsonb, $2::jsonb) AS res`,
+      [
+        JSON.stringify({
+          invoice_number: 'PI-RPC-CONF-USD',
+          supplier_id: supplier.id,
+          invoice_date: '2026-11-28',
+          currency: 'USD',
+          exchange_rate: 18225,
+          fx_rate_id: confRate.id,
+          subtotal: 200,
+          total_amount: 200,
+        }),
+        JSON.stringify([{ item_type: 'inventory', product_id: product.id, description: 'Confirmed Item', quantity: 2, unit: 'kg', unit_price: 100, line_total: 200 }]),
+      ]
+    );
+    assert.equal(r3.res.fx_rate_id, confRate.id);
+
+    // 6. Edit without changing rate preserves fx_rate_id, fx_rate_source, fx_rate_date & existing JE lines (metadata-only edit)
+    const { rows: existingItems1 } = await c.query('SELECT id, batch_id, receiving_batch_number FROM purchase_invoice_items WHERE purchase_invoice_id = $1', [inv1Id]);
+    const jeLineIdsBefore = (await c.query('SELECT id FROM journal_entry_lines WHERE journal_entry_id = $1 ORDER BY id', [pi1.journal_entry_id])).rows.map(x => x.id);
+    await c.query(
+      `SELECT public.save_purchase_invoice_with_receiving_details($1, NULL, $2::jsonb, $3::jsonb) AS res`,
+      [
+        inv1Id,
+        JSON.stringify({
+          invoice_number: 'PI-RPC-MANUAL-USD',
+          supplier_id: supplier.id,
+          invoice_date: '2026-11-28',
+          currency: 'USD',
+          exchange_rate: 18275,
+          notes: 'Metadata-only update',
+          subtotal: 1000,
+          total_amount: 1000,
+        }),
+        JSON.stringify([
+          {
+            id: existingItems1[0].id,
+            item_type: 'inventory',
+            product_id: product.id,
+            description: 'API Bulk Material',
+            quantity: 10,
+            unit: 'kg',
+            unit_price: 100,
+            line_total: 1000,
+          },
+        ]),
+      ]
+    );
+    const { rows: [pi1Meta] } = await c.query('SELECT fx_rate_source, fx_rate_date::text AS fx_rate_date_str, notes FROM purchase_invoices WHERE id = $1', [inv1Id]);
+    const jeLineIdsAfter = (await c.query('SELECT id FROM journal_entry_lines WHERE journal_entry_id = $1 ORDER BY id', [pi1.journal_entry_id])).rows.map(x => x.id);
+    const { rows: itemsAfterMeta } = await c.query('SELECT batch_id, receiving_batch_number FROM purchase_invoice_items WHERE id = $1', [existingItems1[0].id]);
+    assert.equal(pi1Meta.fx_rate_source, 'Supplier Negotiated Contract Rate');
+    assert.equal(pi1Meta.fx_rate_date_str, '2026-11-28');
+    assert.deepEqual(jeLineIdsAfter, jeLineIdsBefore, 'Metadata-only edit must not delete/recreate journal lines');
+    assert.equal(itemsAfterMeta[0].batch_id, existingItems1[0].batch_id, 'Receiving batch_id must survive edit');
+    assert.equal(itemsAfterMeta[0].receiving_batch_number, 'BATCH-RPC-01', 'Receiving batch number must survive edit');
+
+    // 7. Edit with new valid rate updates metadata & eligible journal
+    await c.query(
+      `SELECT public.save_purchase_invoice_with_receiving_details($1, NULL, $2::jsonb, $3::jsonb) AS res`,
+      [
+        inv1Id,
+        JSON.stringify({
+          invoice_number: 'PI-RPC-MANUAL-USD',
+          supplier_id: supplier.id,
+          invoice_date: '2026-11-28',
+          currency: 'USD',
+          exchange_rate: 18350,
+          fx_rate_source: 'Amended Bank Confirmation',
+          fx_rate_date: '2026-11-28',
+          subtotal: 1000,
+          total_amount: 1000,
+        }),
+        JSON.stringify([
+          {
+            id: existingItems1[0].id,
+            item_type: 'inventory',
+            product_id: product.id,
+            description: 'API Bulk Material',
+            quantity: 10,
+            unit: 'kg',
+            unit_price: 100,
+            line_total: 1000,
+          },
+        ]),
+      ]
+    );
+    const { rows: [je1Updated] } = await c.query('SELECT exchange_rate, total_debit, total_credit FROM journal_entries WHERE id = $1', [pi1.journal_entry_id]);
+    assert.equal(Number(je1Updated.exchange_rate), 18350);
+    assert.equal(Number(je1Updated.total_debit), 18350000);
+    assert.equal(Number(je1Updated.total_credit), 18350000);
+
+    // 8. Future-dated rate rejected
+    const { rows: [futRate] } = await c.query(`
+      INSERT INTO fx_exchange_rates (from_currency, to_currency, effective_date, rate_type, rate_source, rate, approval_status, approved_at, approved_by)
+      VALUES ('USD', 'IDR', '2026-12-20', 'MID', 'Future', 18500, 'confirmed', now(), $1) RETURNING id
+    `, [admin.id]);
+    await c.query('SAVEPOINT sp_rpc_fut');
+    await assert.rejects(
+      () => c.query(`SELECT public.save_purchase_invoice_with_receiving_details(NULL, NULL, $1::jsonb, $2::jsonb)`, [
+        JSON.stringify({ invoice_number: 'PI-RPC-FUT', supplier_id: supplier.id, invoice_date: '2026-11-28', currency: 'USD', exchange_rate: 18500, fx_rate_id: futRate.id, subtotal: 100, total_amount: 100 }),
+        JSON.stringify([{ item_type: 'inventory', product_id: product.id, description: 'Fut', quantity: 1, unit: 'kg', unit_price: 100, line_total: 100 }]),
+      ]),
+      /future-dated relative to invoice date/
+    );
+    await c.query('ROLLBACK TO SAVEPOINT sp_rpc_fut');
+
+    // 9. Pending / rejected / historical_recorded registry rows rejected as fx_rate_id
+    for (const badStatus of ['pending', 'rejected', 'historical_recorded']) {
+      const { rows: [badRate] } = await c.query(`
+        INSERT INTO fx_exchange_rates (from_currency, to_currency, effective_date, rate_type, rate_source, rate, approval_status)
+        VALUES ('USD', 'IDR', '2026-11-28', 'MID', 'Bad Status', 18200, $1) RETURNING id
+      `, [badStatus]);
+      await c.query('SAVEPOINT sp_rpc_bad_status');
+      await assert.rejects(
+        () => c.query(`SELECT public.save_purchase_invoice_with_receiving_details(NULL, NULL, $1::jsonb, $2::jsonb)`, [
+          JSON.stringify({ invoice_number: `PI-RPC-${badStatus}`, supplier_id: supplier.id, invoice_date: '2026-11-28', currency: 'USD', exchange_rate: 18200, fx_rate_id: badRate.id, subtotal: 100, total_amount: 100 }),
+          JSON.stringify([{ item_type: 'inventory', product_id: product.id, description: 'Bad', quantity: 1, unit: 'kg', unit_price: 100, line_total: 100 }]),
+        ]),
+        /missing, unapproved\/unconfirmed, or invalid/
+      );
+      await c.query('ROLLBACK TO SAVEPOINT sp_rpc_bad_status');
+    }
+
+    // 10. IDR invoice remains rate=1 without FX registry row
+    const { rows: [rIdr] } = await c.query(
+      `SELECT public.save_purchase_invoice_with_receiving_details(NULL, NULL, $1::jsonb, $2::jsonb) AS res`,
+      [
+        JSON.stringify({ invoice_number: 'PI-RPC-IDR', supplier_id: supplier.id, invoice_date: '2026-11-28', currency: 'IDR', exchange_rate: 1, subtotal: 500000, total_amount: 500000 }),
+        JSON.stringify([{ item_type: 'inventory', product_id: product.id, description: 'IDR Item', quantity: 5, unit: 'kg', unit_price: 100000, line_total: 500000 }]),
+      ]
+    );
+    const { rows: [piIdr] } = await c.query('SELECT exchange_rate, fx_rate_id, fx_rate_source FROM purchase_invoices WHERE id = $1', [rIdr.res.invoice_id]);
+    assert.equal(Number(piIdr.exchange_rate), 1);
+    assert.equal(piIdr.fx_rate_id, null);
+
+    // 11 & 13. PO-created PI behaves identically & preserves PO item links across edits
+    const { rows: [po] } = await c.query(`
+      INSERT INTO purchase_orders (po_number, supplier_id, po_date, currency, exchange_rate, subtotal, total_amount, status, created_by)
+      VALUES ('PO-RPC-TEST-01', $1, '2026-11-27', 'USD', 18260, 300, 300, 'approved', $2) RETURNING id
+    `, [supplier.id, admin.id]);
+    const { rows: [poi] } = await c.query(`
+      INSERT INTO purchase_order_items (po_id, line_number, product_id, description, quantity, unit, unit_price, line_total)
+      VALUES ($1, 1, $2, 'PO Item USD', 3, 'kg', 100, 300) RETURNING id
+    `, [po.id, product.id]);
+    const { rows: [rPoPi] } = await c.query(
+      `SELECT public.save_purchase_invoice_with_receiving_details(NULL, $1, $2::jsonb, $3::jsonb) AS res`,
+      [
+        po.id,
+        JSON.stringify({
+          invoice_number: 'PI-RPC-FROM-PO',
+          supplier_id: supplier.id,
+          invoice_date: '2026-11-28',
+          currency: 'USD',
+          exchange_rate: 18260,
+          fx_rate_source: 'PO Confirmed Rate',
+          fx_rate_date: '2026-11-27',
+          subtotal: 300,
+          total_amount: 300,
+        }),
+        JSON.stringify([{ purchase_order_item_id: poi.id, item_type: 'inventory', product_id: product.id, description: 'PO Item USD', quantity: 3, unit: 'kg', unit_price: 100, line_total: 300 }]),
+      ]
+    );
+    const poPiId = rPoPi.res.invoice_id;
+    const { rows: [poPi] } = await c.query('SELECT purchase_order_id, fx_rate_source, fx_rate_date::text AS d FROM purchase_invoices WHERE id = $1', [poPiId]);
+    const { rows: [poPiItem] } = await c.query('SELECT id, purchase_order_item_id FROM purchase_invoice_items WHERE purchase_invoice_id = $1', [poPiId]);
+    assert.equal(poPi.purchase_order_id, po.id);
+    assert.equal(poPi.fx_rate_source, 'PO Confirmed Rate');
+    assert.equal(poPi.d, '2026-11-27');
+    assert.equal(poPiItem.purchase_order_item_id, poi.id);
+
+    // Edit PO-created PI omitting purchase_order_item_id -> link must survive
+    await c.query(
+      `SELECT public.save_purchase_invoice_with_receiving_details($1, NULL, $2::jsonb, $3::jsonb)`,
+      [
+        poPiId,
+        JSON.stringify({ invoice_number: 'PI-RPC-FROM-PO', supplier_id: supplier.id, invoice_date: '2026-11-28', currency: 'USD', exchange_rate: 18260, notes: 'Edit PO PI', subtotal: 300, total_amount: 300 }),
+        JSON.stringify([{ id: poPiItem.id, item_type: 'inventory', product_id: product.id, description: 'PO Item USD', quantity: 3, unit: 'kg', unit_price: 100, line_total: 300 }]),
+      ]
+    );
+    const { rows: [poPiItemAfter] } = await c.query('SELECT purchase_order_item_id FROM purchase_invoice_items WHERE id = $1', [poPiItem.id]);
+    assert.equal(poPiItemAfter.purchase_order_item_id, poi.id, 'PO item link must survive edit');
+
+    await c.query('ROLLBACK');
+  } catch (err) {
+    await c.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    await c.end();
+  }
+});
