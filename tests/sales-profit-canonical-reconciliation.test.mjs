@@ -619,3 +619,43 @@ test('20261130180000 14 historical month-ends, Aug 2026 bridge, SAPJ-005/SAPJ-26
     await c.end();
   }
 });
+
+test('20261130190000 get_inventory_reconciliation_as_of dynamically computes timing bridges & neutralized migration bridge', async () => {
+  const sql19 = fs.readFileSync(
+    'supabase/migrations/20261130190000_dynamic_inventory_timing_and_bridge_reconciliation.sql',
+    'utf8'
+  );
+  const c = new Client({ connectionString: process.env.SUPABASE_DB_URL });
+  await c.connect();
+  try {
+    await c.query('BEGIN');
+    await c.query(sql19);
+
+    const { rows: [nov25] } = await c.query("SELECT * FROM public.get_inventory_reconciliation_as_of('2025-11-30')");
+    assert.equal(Number(nov25.delivery_invoice_timing_bridge_as_of), -301778786.07);
+
+    const { rows: [dec25] } = await c.query("SELECT * FROM public.get_inventory_reconciliation_as_of('2025-12-31')");
+    assert.equal(Number(dec25.delivery_invoice_timing_bridge_as_of), 0);
+
+    const { rows: [apr26] } = await c.query("SELECT * FROM public.get_inventory_reconciliation_as_of('2026-04-30')");
+    assert.equal(Number(apr26.delivery_invoice_timing_bridge_as_of), -68717718.31);
+
+    const { rows: [aug26] } = await c.query("SELECT * FROM public.get_inventory_reconciliation_as_of('2026-08-31')");
+    assert.equal(Number(aug26.delivery_invoice_timing_bridge_as_of), 10131997.72);
+    assert.equal(Number(aug26.unneutralized_migration_bridge_as_of), 4059330637.70);
+
+    const { rows: [sep26] } = await c.query("SELECT * FROM public.get_inventory_reconciliation_as_of('2026-09-30')");
+    assert.equal(Number(sep26.delivery_invoice_timing_bridge_as_of), 0);
+    assert.equal(Number(sep26.unneutralized_migration_bridge_as_of), 0);
+
+    const { rows: [nov26] } = await c.query("SELECT * FROM public.get_inventory_reconciliation_as_of('2026-11-30')");
+    assert.equal(Number(nov26.net_unexplained_variance), 2.28);
+
+    await c.query('ROLLBACK');
+  } catch (err) {
+    await c.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    await c.end();
+  }
+});
