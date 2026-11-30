@@ -387,3 +387,75 @@ test('20261130140000 inventory_gl_prior_offset reconciles JE2611-0524 Rp 258,429
     await c.end();
   }
 });
+
+
+test('20261130150000 get_inventory_valuation_as_of reconstructs historical stock & container-scoped adjustments accurately', async () => {
+  const sqlAsOf = fs.readFileSync(
+    'supabase/migrations/20261130150000_fix_historical_inventory_valuation_as_of.sql',
+    'utf8'
+  );
+  const c = new Client({ connectionString: process.env.SUPABASE_DB_URL });
+  await c.connect();
+
+  try {
+    await c.query('BEGIN');
+    await c.query(sqlAsOf);
+
+    // 1. Jan–Aug 2025: no GL 1130 postings and no received batches yet -> 0.00 variance
+    const { rows: janAug } = await c.query(`
+      WITH m AS (
+        SELECT (date_trunc('month', d) + interval '1 month - 1 day')::date AS dt
+        FROM generate_series('2025-01-01'::date, '2025-08-01'::date, interval '1 month') d
+      )
+      SELECT to_char(m.dt, 'YYYY-MM-DD') AS dt, v.gl_1130_as_of, v.physical_batch_valuation_as_of, v.as_of_variance
+      FROM m
+      CROSS JOIN LATERAL public.get_inventory_valuation_as_of(m.dt) v
+      ORDER BY m.dt
+    `);
+    assert.equal(janAug.length, 8);
+    for (const row of janAug) {
+      assert.equal(Number(row.gl_1130_as_of), 0, `${row.dt} gl_1130_as_of`);
+      assert.equal(Number(row.physical_batch_valuation_as_of), 0, `${row.dt} physical_batch_valuation_as_of`);
+      assert.equal(Number(row.as_of_variance), 0, `${row.dt} as_of_variance`);
+    }
+
+    // 2. Sep 2026: HM000004/2627 FX correction scoped to invoice_date -> variance 329,708.54 (down from -1.47B)
+    const { rows: [sep26] } = await c.query(
+      "SELECT * FROM public.get_inventory_valuation_as_of('2026-09-30')"
+    );
+    assert.equal(Number(sep26.as_of_variance), 329708.54);
+
+    // 3. Nov 2026 & Full 2025-2026 remain RECONCILED with unchanged 2.28 variance
+    const { rows: [nov26] } = await c.query(
+      "SELECT public.get_sales_profitability_summary('2026-11-01', '2026-11-30') AS res"
+    );
+    assert.equal(nov26.res.company.certification_status, 'RECONCILED');
+    assert.equal(Number(nov26.res.company.inventory_1130_variance), 2.28);
+
+    const { rows: [fullRow] } = await c.query(
+      "SELECT public.get_sales_profitability_summary('2025-01-01', '2026-11-30') AS res"
+    );
+    assert.equal(fullRow.res.company.certification_status, 'RECONCILED');
+    assert.equal(Number(fullRow.res.company.inventory_1130_variance), 2.28);
+
+    // 4. Genuinely unsupported months (Nov 2025 SI-before-DC, Apr 2026 SI-before-DC, Aug 2026 bridge JE) remain UNRESOLVED
+    for (const [start, end] of [
+      ['2025-11-01', '2025-11-30'],
+      ['2026-04-01', '2026-04-30'],
+      ['2026-08-01', '2026-08-31'],
+    ]) {
+      const { rows: [r] } = await c.query(
+        'SELECT public.get_sales_profitability_summary($1, $2) AS res',
+        [start, end]
+      );
+      assert.equal(r.res.company.certification_status, 'UNRESOLVED', `${start}..${end} must stay UNRESOLVED`);
+    }
+
+    await c.query('ROLLBACK');
+  } catch (err) {
+    await c.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    await c.end();
+  }
+});
