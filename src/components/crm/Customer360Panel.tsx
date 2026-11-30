@@ -157,12 +157,12 @@ export function Customer360Panel({
       try {
         const { data: inqs } = await supabase
           .from('crm_inquiries')
-          .select('id, inquiry_number, status, pipeline_status, total_estimated_value, estimated_value, target_close_date, probability_percent')
+          .select('id, inquiry_number, status, pipeline_status, estimated_value, target_close_date, probability_percent')
           .eq('customer_id', cid)
           .order('created_at', { ascending: false });
 
         if (inqs && inqs.length > 0) {
-          const totalVal = inqs.reduce((acc, curr) => acc + Number(curr.total_estimated_value || curr.estimated_value || 0), 0);
+          const totalVal = inqs.reduce((acc, curr) => acc + Number(curr.estimated_value || 0), 0);
           const topInq = inqs[0];
           const stageFormatted = topInq.pipeline_status
             ? topInq.pipeline_status.replace(/_/g, ' ')

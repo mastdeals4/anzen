@@ -6,6 +6,7 @@ import { useAuth } from '../contexts/AuthContext';
 import { useLanguage } from '../contexts/LanguageContext';
 import { useNavigation } from '../contexts/NavigationContext';
 import { supabase } from '../lib/supabase';
+import { isValidUuid, resolveSourceEmailInquiry } from '../utils/uuid';
 import {
   Inbox,
   Table,
@@ -275,17 +276,14 @@ export function CRM() {
     },
     parsed?: any,
   ) => {
+    let resolvedSourceEmailUuid: string | null = null;
     if (msg.id) {
-      const { data: existing } = await supabase
-        .from('crm_inquiries')
-        .select('id, inquiry_number')
-        .eq('source_email_id', msg.id)
-        .limit(1)
-        .maybeSingle();
-      if (existing?.id) {
-        handleOpenInquiry(existing.id);
+      const { sourceEmailUuid, existingInquiry } = await resolveSourceEmailInquiry(supabase, msg.id);
+      if (existingInquiry?.id) {
+        handleOpenInquiry(existingInquiry.id);
         return;
       }
+      resolvedSourceEmailUuid = sourceEmailUuid;
     }
 
     setEditingInquiry(null);
@@ -325,7 +323,7 @@ export function CRM() {
       mail_subject: msg.subject || '',
       email_body: msg.body || null,
       remarks: parsed?.remarks || '',
-      source_email_id: msg.id || null,
+      source_email_id: resolvedSourceEmailUuid,
       is_multi_product: products.length > 1,
       products: products.map((p: any) => ({
         productName: p.productName || '',
@@ -523,7 +521,7 @@ export function CRM() {
         }
 
         const sourceEmailId = formData.source_email_id || prefillInquiry?.source_email_id;
-        if (sourceEmailId && createdInquiryId) {
+        if (isValidUuid(sourceEmailId) && createdInquiryId) {
           try {
             await supabase
               .from('crm_email_inbox')

@@ -4,6 +4,7 @@ import DOMPurify from 'dompurify';
 import { supabase } from '../../../lib/supabase';
 import { EnquiryWhatsAppService } from '../../../services/enquiry/EnquiryWhatsAppService';
 import { extractInquiryFromEmail } from '../../../utils/emailInquiryExtractor';
+import { resolveSourceEmailInquiry } from '../../../utils/uuid';
 import { showToast } from '../../ToastNotification';
 import { getSignedUrlCached } from '../../../utils/signedUrlCache';
 import {
@@ -249,12 +250,7 @@ export function CrmOmnichannelInbox({
       }
 
       if (conv.gmailMessageId) {
-        const { data: existingInq } = await supabase
-          .from('crm_inquiries')
-          .select('id, inquiry_number')
-          .eq('source_email_id', conv.gmailMessageId)
-          .limit(1)
-          .maybeSingle();
+        const { existingInquiry: existingInq } = await resolveSourceEmailInquiry(supabase, conv.gmailMessageId);
         if (existingInq?.id) {
           showToast({
             type: 'info',
@@ -304,6 +300,49 @@ export function CrmOmnichannelInbox({
       const fromName = conv.senderName && conv.senderName !== 'Email Sender' ? conv.senderName : '';
       const receivedDate = latestMsg?.date || conv.timestamp || undefined;
       const attachments = latestMsg?.attachments || [];
+      const gmailMessageId = latestMsg?.id || conv.gmailMessageId || '';
+
+      // Fetch actual PDF bytes for PDF attachments via authenticated gmail-attachment-view
+      // so parse-pharma-email sends real document bytes (not just filename/metadata) to extraction.
+      const MAX_PDF_BYTES = 10 * 1024 * 1024;
+      const enrichedAttachments = await Promise.all(
+        attachments.map(async (att: any) => {
+          const isPdf =
+            att?.filename?.toLowerCase?.().endsWith('.pdf') ||
+            att?.mimeType?.toLowerCase?.() === 'application/pdf';
+          if (!isPdf || !att?.attachmentId || !gmailMessageId || (att.size && att.size > MAX_PDF_BYTES)) {
+            return att;
+          }
+          try {
+            const { data: { session } } = await supabase.auth.getSession();
+            if (!session?.access_token) return att;
+            const resp = await fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/gmail-attachment-view`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${session.access_token}`,
+              },
+              body: JSON.stringify({
+                messageId: gmailMessageId,
+                attachmentId: att.attachmentId,
+                filename: att.filename,
+                mimeType: att.mimeType || 'application/pdf',
+              }),
+            });
+            if (!resp.ok) return att;
+            const buf = new Uint8Array(await resp.arrayBuffer());
+            if (buf.length === 0 || buf.length > MAX_PDF_BYTES) return att;
+            let binary = '';
+            const chunkSize = 0x8000;
+            for (let i = 0; i < buf.length; i += chunkSize) {
+              binary += String.fromCharCode(...buf.subarray(i, i + chunkSize));
+            }
+            return { ...att, contentBase64: btoa(binary) };
+          } catch {
+            return att;
+          }
+        })
+      );
 
       let parsedResult: any = null;
       try {
@@ -315,7 +354,8 @@ export function CrmOmnichannelInbox({
             fromEmail,
             fromName,
             receivedDate,
-            attachments,
+            gmailMessageId,
+            attachments: enrichedAttachments,
           },
         });
         if (!error && data) {

@@ -68,6 +68,7 @@ interface InquiryDetail {
   remarks?: string | null;
   internal_notes?: string | null;
   customer_id?: string | null;
+  crm_contact_id?: string | null;
   assigned_to?: string | null;
   user_profiles?: {
     full_name: string;
@@ -243,9 +244,10 @@ export function CrmInquiryDrawer({ isOpen, onClose, inquiry, onRefresh, onOpenCu
       const { data: auth } = await supabase.auth.getUser();
       await supabase.from('crm_activities').insert({
         inquiry_id: inquiry.id,
-        customer_id: inquiry.customer_id || null,
-        activity_type: 'Reassignment',
-        subject: `Salesperson reassigned to ${assignedName}`,
+        customer_id: inquiry.crm_contact_id || null,
+        activity_type: 'note',
+        subject: `[${inquiry.inquiry_number}] Salesperson reassigned to ${assignedName}`,
+        description: `Inquiry ${inquiry.inquiry_number} reassigned to ${assignedName}.`,
         created_by: auth.user?.id || null,
         is_completed: true,
       });
@@ -435,10 +437,10 @@ export function CrmInquiryDrawer({ isOpen, onClose, inquiry, onRefresh, onOpenCu
         });
       }
 
-      // E. Fetch Internal Activities (calls, meetings, notes)
+      // E. Fetch Internal Activities (calls, meetings, notes) scoped strictly to this inquiry
       const { data: crmActs } = await supabase
         .from('crm_activities')
-        .select('*')
+        .select('id, inquiry_id, customer_id, activity_type, subject, description, follow_up_date, is_completed, created_at')
         .eq('inquiry_id', inquiryId)
         .order('created_at', { ascending: true });
 
@@ -453,7 +455,7 @@ export function CrmInquiryDrawer({ isOpen, onClose, inquiry, onRefresh, onOpenCu
           subject: ca.subject,
           sender: 'Internal Staff',
           timestamp: ca.created_at,
-          body: ca.notes || ca.description || ca.subject || '',
+          body: ca.description || ca.subject || '',
           sourceType: 'internal',
         });
       });
@@ -614,9 +616,10 @@ export function CrmInquiryDrawer({ isOpen, onClose, inquiry, onRefresh, onOpenCu
     try {
       const { error } = await supabase.from('crm_activities').insert({
         inquiry_id: inquiry.id,
+        customer_id: inquiry.crm_contact_id || null,
         activity_type: 'note',
-        subject: 'Internal Note',
-        notes: newNote.trim(),
+        subject: `[${inquiry.inquiry_number}] Internal Note`,
+        description: newNote.trim(),
         created_at: new Date().toISOString(),
       });
       if (error) throw error;

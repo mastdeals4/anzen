@@ -19,6 +19,7 @@ interface Inquiry {
   quote_sent_at?: string | null;
   price_sent_at?: string | null;
   next_follow_up?: string | null;
+  crm_contact_id?: string | null;
 }
 
 interface Props {
@@ -123,11 +124,11 @@ Kunal`
       // 2. Record CRM Activity Log
       await supabase.from('crm_activities').insert({
         inquiry_id: inquiry.id,
+        customer_id: inquiry.crm_contact_id || null,
         activity_type: sendEmail ? 'email' : 'note',
-        title: `Customer Follow-up (${category})`,
+        subject: `[${inquiry.inquiry_number}] Customer Follow-up (${category})`,
         description: activitySummary,
-        activity_date: now.split('T')[0],
-        next_follow_up_date: followUpDate || null,
+        follow_up_date: followUpDate || null,
         is_completed: true,
         created_by: user.id,
       });

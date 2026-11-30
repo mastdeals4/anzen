@@ -490,17 +490,14 @@ export function InquiryTableExcel({
     try {
       setContextLoading(true);
 
-      const activitiesQuery = supabase
+      // Scope inquiry timeline strictly to inquiry_id so inquiries sharing a
+      // crm_contact_id remain isolated and unlinked inquiries still retrieve activities.
+      const scopedActivitiesPromise = supabase
         .from('crm_activities')
         .select('id, inquiry_id, customer_id, activity_type, subject, description, created_at, follow_up_date')
+        .eq('inquiry_id', inquiry.id)
         .order('created_at', { ascending: false })
         .limit(80);
-
-      // crm_activities.customer_id references crm_contacts, so scope by
-      // inquiry.crm_contact_id (the CRM prospect FK) — not customer_id.
-      const scopedActivitiesQuery = inquiry.crm_contact_id
-        ? activitiesQuery.or(`inquiry_id.eq.${inquiry.id},customer_id.eq.${inquiry.crm_contact_id}`)
-        : activitiesQuery.eq('inquiry_id', inquiry.id);
 
       const scopedEmailQuery = supabase
         .from('crm_email_activities')
@@ -510,7 +507,7 @@ export function InquiryTableExcel({
         .limit(40);
 
       const [{ data: activities, error: activitiesError }, { data: emails, error: emailsError }] = await Promise.all([
-        scopedActivitiesQuery,
+        scopedActivitiesPromise,
         scopedEmailQuery,
       ]);
 
@@ -1706,13 +1703,13 @@ export function InquiryTableExcel({
 
       // Log activity (notes or files)
       if (requirementUploadNotes.trim() || uploadedPaths.length > 0) {
+        const attachmentInfo = uploadedPaths.length > 0 ? `\nAttachments: ${uploadedPaths.join(', ')}` : '';
         const { error: activityError } = await supabase.from('crm_activities').insert({
           inquiry_id: inquiryForRequirementDocument.id,
-          activity_type: 'document',
-          subject: `${formatRequirementType(requirementDocumentType)} marked as sent`,
-          description: requirementUploadNotes.trim() || null,
-          attachment_urls: uploadedPaths.length > 0 ? uploadedPaths : null,
-          activity_date: new Date().toISOString().split('T')[0],
+          customer_id: inquiryForRequirementDocument.crm_contact_id || null,
+          activity_type: 'note',
+          subject: `[${inquiryForRequirementDocument.inquiry_number}] ${formatRequirementType(requirementDocumentType)} marked as sent`,
+          description: `${requirementUploadNotes.trim()}${attachmentInfo}`.trim() || null,
           is_completed: true,
           created_by: user.id,
         });
@@ -1959,9 +1956,10 @@ export function InquiryTableExcel({
 
       await supabase.from('crm_activities').insert({
         inquiry_id: selectedInquiry.id,
+        customer_id: selectedInquiry.crm_contact_id || null,
         activity_type: 'call',
+        subject: `[${selectedInquiry.inquiry_number}] Call logged`,
         description: callNotes,
-        activity_date: new Date().toISOString().split('T')[0],
         is_completed: true,
         created_by: user.id,
       });
@@ -2034,9 +2032,8 @@ export function InquiryTableExcel({
         // from the inquiry — not customer_id (which is the ERP customers FK).
         customer_id: inquiry.crm_contact_id || null,
         activity_type: appointmentType,
-        subject: titleByType[appointmentType],
+        subject: `[${inquiry.inquiry_number}] ${titleByType[appointmentType]}`,
         description: appointmentNotes || null,
-        activity_date: new Date().toISOString().split('T')[0],
         follow_up_date: appointmentDate,
         is_completed: false,
         created_by: user.id,
@@ -2066,9 +2063,10 @@ export function InquiryTableExcel({
 
       await supabase.from('crm_activities').insert({
         inquiry_id: selectedInquiry.id,
+        customer_id: selectedInquiry.crm_contact_id || null,
         activity_type: 'follow_up',
+        subject: `[${selectedInquiry.inquiry_number}] Follow-up scheduled`,
         description: followUpNotes,
-        activity_date: new Date().toISOString().split('T')[0],
         follow_up_date: followUpDate,
         is_completed: false,
         created_by: user.id,

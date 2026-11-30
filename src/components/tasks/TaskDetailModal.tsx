@@ -91,7 +91,7 @@ export function TaskDetailModal({ isOpen, onClose, taskId, onUpdate }: TaskDetai
           creator:created_by(full_name),
           inquiry:crm_inquiries(inquiry_number),
           customer:customers(company_name),
-          product:products(name)
+          product:products(product_name)
         `)
         .eq('id', taskId)
         .single();
@@ -111,7 +111,7 @@ export function TaskDetailModal({ isOpen, onClose, taskId, onUpdate }: TaskDetai
         assignee_names: assignees?.map(a => a.full_name) || [],
         inquiry_number: data.inquiry?.inquiry_number,
         customer_name: data.customer?.company_name,
-        product_name: data.product?.name
+        product_name: data.product?.product_name
       });
     } catch (error) {
       console.error('Error loading task:', error);
