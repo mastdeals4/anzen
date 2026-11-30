@@ -546,12 +546,17 @@ test('20261130180000 14 historical month-ends, Aug 2026 bridge, SAPJ-005/SAPJ-26
     await c.query('BEGIN');
     await c.query(sql18);
 
-    // 1. Receipt-date alignment on Sep/Oct 2026 & preserved Nov 2026 2.28 variance
+    // 1. All 8 zero-variance months (Jan-Aug 2025), receipt-date alignment on Sep/Oct 2026 (incl. JE2611-0649), & Nov 2026 2.28 variance
+    for (const d of ['2025-01-31','2025-02-28','2025-03-31','2025-04-30','2025-05-31','2025-06-30','2025-07-31','2025-08-31']) {
+      const { rows: [z] } = await c.query("SELECT * FROM public.get_inventory_valuation_as_of($1::date)", [d]);
+      assert.equal(Number(z.as_of_variance), 0, `${d} must have zero variance`);
+    }
+
     const { rows: [sep26] } = await c.query("SELECT * FROM public.get_inventory_valuation_as_of('2026-09-30')");
-    assert.equal(Number(sep26.as_of_variance), 229708.54);
+    assert.equal(Number(sep26.as_of_variance), 329708.54);
 
     const { rows: [oct26] } = await c.query("SELECT * FROM public.get_inventory_valuation_as_of('2026-10-31')");
-    assert.equal(Number(oct26.as_of_variance), -198944.75);
+    assert.equal(Number(oct26.as_of_variance), -98944.75);
 
     const { rows: [nov26] } = await c.query("SELECT * FROM public.get_inventory_valuation_as_of('2026-11-30')");
     assert.equal(Number(nov26.as_of_variance), 2.28);

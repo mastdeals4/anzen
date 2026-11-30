@@ -409,6 +409,23 @@ source_date_weights AS (
 
   UNION ALL
 
+  -- Petty-cash landed-cost reclass journals (e.g. JE2611-0649 for PC-202606-013).
+  SELECT
+    pl.line_id,
+    GREATEST(pct.transaction_date::date, rs.received_date) AS effective_date,
+    GREATEST(rs.received_qty, 0.01) AS weight
+  FROM post_lines pl
+  JOIN public.petty_cash_transactions pct
+    ON pct.id = pl.reference_id
+  JOIN receipt_splits rs
+    ON rs.import_container_id = pct.import_container_id
+  WHERE pl.source_module = 'petty_cash_landed_cost_reclass'
+    AND pct.transaction_type = 'expense'
+    AND pct.approval_status = 'approved'
+    AND COALESCE(pct.include_in_landed_cost, false) = true
+
+  UNION ALL
+
   -- Container-referenced inventory reclasses (for example JE2611-0534).
   SELECT
     pl.line_id,
