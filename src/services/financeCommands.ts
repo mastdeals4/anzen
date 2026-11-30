@@ -203,7 +203,6 @@ export const editApprovedFinanceExpense = (
     payment_method: payload.payment_method && payload.payment_method !== 'outstanding'
       ? payload.payment_method
       : (bankStatementLineId ? 'bank_transfer' : payload.payment_method),
-    paid_amount: allocationAmount && allocationAmount > 0.01 ? allocationAmount : payload.paid_amount,
   };
   const validation = validateExpenseMandatoryTaxLinkage(effectivePayload as any);
   if (!validation.isValid) {
@@ -213,7 +212,7 @@ export const editApprovedFinanceExpense = (
     p_expense_id: expenseId,
     p_payload: effectivePayload,
     p_bank_statement_line_id: bankStatementLineId || null,
-    p_allocation_amount: allocationAmount && allocationAmount > 0.01 ? allocationAmount : null,
+    p_allocation_amount: bankStatementLineId && allocationAmount && allocationAmount > 0.01 ? allocationAmount : null,
   });
 };
 

@@ -2100,10 +2100,13 @@ export function ExpenseManager({
           });
           if (allocRpcErr) throw allocRpcErr;
         } else if (editingApprovedExpense) {
-          const docPayable = calculateCanonicalCashPayable({ ...editingExpense, ...expenseData });
-          const allocAmt = selectedBankAllocationAmount && selectedBankAllocationAmount > 0.01
-            ? (docPayable > 0.01 ? Math.min(selectedBankAllocationAmount, docPayable) : selectedBankAllocationAmount)
-            : (docPayable > 0.01 ? docPayable : undefined);
+          let allocAmt: number | undefined;
+          if (selectedBankTransactionId) {
+            const docPayable = calculateCanonicalCashPayable({ ...editingExpense, ...expenseData });
+            allocAmt = selectedBankAllocationAmount && selectedBankAllocationAmount > 0.01
+              ? (docPayable > 0.01 ? Math.min(selectedBankAllocationAmount, docPayable) : selectedBankAllocationAmount)
+              : (docPayable > 0.01 ? docPayable : undefined);
+          }
           await editApprovedFinanceExpense(
             editingExpense.id,
             expenseData,
