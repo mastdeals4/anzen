@@ -35,6 +35,9 @@ export interface CompanyProfitabilitySummary {
   profitability_certified?: boolean;
   certification_status?: string;
   current_period_landed_cost_reclass?: number;
+  unallocated_landed_cost_reclass?: number;
+  has_unallocated_landed_cost_reclass?: boolean;
+  has_detail_rollup_mismatch?: boolean;
   reconciled_product_cogs?: number;
   gl_5100_cogs?: number;
   gl_cogs_variance?: number;

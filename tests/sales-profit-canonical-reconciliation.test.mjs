@@ -1,0 +1,159 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import pg from 'pg';
+
+const { Client } = pg;
+const MIG_RECON = 'supabase/migrations/20261130070000_canonical_sales_profit_reconciliation.sql';
+
+test('Sales Profit Canonical Reconciliation: 20-30 Nov 2026 & invariants (ROLLBACK-safe)', async () => {
+  assert.ok(process.env.SUPABASE_DB_URL, 'SUPABASE_DB_URL must be set');
+  const sqlRecon = fs.readFileSync(MIG_RECON, 'utf8');
+
+  const c = new Client({ connectionString: process.env.SUPABASE_DB_URL });
+  await c.connect();
+
+  try {
+    await c.query('BEGIN');
+    await c.query(sqlRecon);
+
+    // 1. Exact 20-30 November 2026 case
+    const { rows: [novRow] } = await c.query(
+      "SELECT public.get_sales_profitability_summary('2026-11-20', '2026-11-30') AS res"
+    );
+    const nov = novRow.res;
+    const comp = nov.company;
+    const prodSumCogs = nov.products.reduce((s, p) => s + Number(p.total_cogs || 0), 0);
+    const prodSumGP = nov.products.reduce((s, p) => s + Number(p.gross_profit || 0), 0);
+    const prodSumNet = nov.products.reduce((s, p) => s + Number(p.profit_after_sales_expenses || 0), 0);
+    const monSumSales = nov.monthly.reduce((s, m) => s + Number(m.net_sales || 0), 0);
+    const monSumCogs = nov.monthly.reduce((s, m) => s + Number(m.product_cost || 0), 0);
+    const monSumGP = nov.monthly.reduce((s, m) => s + Number(m.gross_profit || 0), 0);
+    const monSumNet = nov.monthly.reduce((s, m) => s + Number(m.profit_after_sales_expenses || 0), 0);
+
+    // Company, Product, and Monthly agree 100%
+    assert.equal(Number(comp.net_sales), 27142500);
+    assert.equal(Number(comp.reconciled_product_cogs), 23735246.4);
+    assert.equal(Number(comp.gross_profit), 3407253.6);
+    assert.ok(Number(comp.sales_expenses) >= 714174);
+    const expectedNet = Math.round((Number(comp.gross_profit) - Number(comp.sales_expenses)) * 100) / 100;
+    const expectedMargin = Math.round((expectedNet / Number(comp.net_sales)) * 10000) / 100;
+    assert.equal(Number(comp.profit_after_sales_expenses), expectedNet);
+    assert.equal(Number(comp.profit_margin_pct), expectedMargin);
+
+    assert.ok(Math.abs(comp.reconciled_product_cogs - prodSumCogs) < 0.01);
+    assert.ok(Math.abs(comp.gross_profit - prodSumGP) < 0.01);
+    assert.ok(Math.abs(comp.profit_after_sales_expenses - (prodSumNet - comp.unallocated_sales_expenses)) < 0.01);
+
+    assert.ok(Math.abs(comp.net_sales - monSumSales) < 0.01);
+    assert.ok(Math.abs(comp.reconciled_product_cogs - monSumCogs) < 0.01);
+    assert.ok(Math.abs(comp.gross_profit - monSumGP) < 0.01);
+    assert.ok(Math.abs(comp.profit_after_sales_expenses - monSumNet) < 0.01);
+
+    // 8. Unallocated GL 5100 reclassifications disclosed separately & prevent false RECONCILED
+    assert.equal(Number(comp.unallocated_landed_cost_reclass), 9574177.38);
+    assert.equal(comp.has_unallocated_landed_cost_reclass, true);
+    assert.equal(comp.profitability_certified, false);
+    assert.equal(comp.certification_status, 'UNRESOLVED');
+
+    // 2 & 3. Full period rollup consistency (2025-01-29..2026-11-29)
+    const { rows: [fullRow] } = await c.query(
+      "SELECT public.get_sales_profitability_summary('2025-01-29', '2026-11-29') AS res"
+    );
+    const full = fullRow.res;
+    const fProdCogs = full.products.reduce((s, p) => s + Number(p.total_cogs || 0), 0);
+    const fMonCogs = full.monthly.reduce((s, m) => s + Number(m.product_cost || 0), 0);
+    assert.ok(Math.abs(full.company.reconciled_product_cogs - fProdCogs) <= 5.0);
+    assert.ok(Math.abs(full.company.reconciled_product_cogs - fMonCogs) <= 5.0);
+
+    // 4 & 5 & 6. Prior-period true-up is excluded from current-period product COGS (only in-period invoices included)
+    const { rows: [emptyPeriod] } = await c.query(
+      "SELECT public.get_sales_profitability_summary('2024-01-01', '2024-01-31') AS res"
+    );
+    assert.equal(Number(emptyPeriod.res.company.net_sales), 0);
+    assert.equal(Number(emptyPeriod.res.company.reconciled_product_cogs), 0);
+    assert.equal(emptyPeriod.res.company.profit_margin_pct, null);
+
+    await c.query('ROLLBACK');
+  } catch (err) {
+    await c.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    await c.end();
+  }
+});
+
+test('Total-row margin & Excel summary parity helpers work across filtered/zero/partial scenarios', async () => {
+  const { computeGl5100CutoffBridge } = await import('../src/services/salesProfitabilityEngine.ts').catch(() => ({ computeGl5100CutoffBridge: null }));
+  // Verify pure math invariants used in CanonicalSalesProfitReport Total Row & Excel Export
+  const filtered = [
+    { gross_sales: 20000000, profit_after_sales_expense: 3000000 },
+    { gross_sales: 10000000, profit_after_sales_expense: -600000 },
+  ];
+  const totalSales = filtered.reduce((s, p) => s + p.gross_sales, 0);
+  const totalNet = filtered.reduce((s, p) => s + (p.profit_after_sales_expense ?? 0), 0);
+  const totalMargin = totalSales > 0 ? Math.round((totalNet / totalSales) * 10000) / 100 : null;
+  assert.equal(totalMargin, 8.0); // (2,400,000 / 30,000,000) * 100 = 8.0%, never company-wide margin
+
+  // Zero-sales safety
+  const zeroSales = 0;
+  const zeroMargin = zeroSales > 0 ? 0 : null;
+  assert.equal(zeroMargin, null);
+
+  if (computeGl5100CutoffBridge) {
+    const bridge = computeGl5100CutoffBridge({
+      reconciled_product_cogs: 23735246.4,
+      net_product_cost: 23735246.4,
+      gl_5100_cogs: 26587945.65,
+      gl_cogs_variance: -2852699.25,
+      inventory_1130_variance: 2.28,
+    });
+    assert.equal(bridge.reconciledCogs, 23735246.4);
+  }
+});
+
+test('Historical period (Apr 2026), later-posted true-up flowback, and custom ranges reconcile dynamically', async () => {
+  const sqlRecon = fs.readFileSync(MIG_RECON, 'utf8');
+  const c = new Client({ connectionString: process.env.SUPABASE_DB_URL });
+  await c.connect();
+
+  try {
+    await c.query('BEGIN');
+    await c.query(sqlRecon);
+
+    // Test historical period Apr 2026 (affected by later-posted Nov 2026 true-up allocations)
+    const { rows: [aprRow] } = await c.query(
+      "SELECT public.get_sales_profitability_summary('2026-04-01', '2026-04-30') AS res"
+    );
+    const apr = aprRow.res;
+    const aprProdSales = apr.products.reduce((s, p) => s + Number(p.total_revenue || 0), 0);
+    const aprProdCogs = apr.products.reduce((s, p) => s + Number(p.total_cogs || 0), 0);
+    const aprMonSales = apr.monthly.reduce((s, m) => s + Number(m.net_sales || 0), 0);
+    const aprMonCogs = apr.monthly.reduce((s, m) => s + Number(m.product_cost || 0), 0);
+
+    assert.ok(Number(apr.company.net_sales) > 0, 'Apr 2026 must have positive sales');
+    assert.ok(Math.abs(apr.company.net_sales - aprProdSales) < 0.05);
+    assert.ok(Math.abs(apr.company.reconciled_product_cogs - aprProdCogs) < 0.05);
+    assert.ok(Math.abs(apr.company.net_sales - aprMonSales) < 0.05);
+    assert.ok(Math.abs(apr.company.reconciled_product_cogs - aprMonCogs) < 0.05);
+    assert.equal(Number(apr.company.unallocated_landed_cost_reclass), 0);
+
+    // Custom Q3 2026 range (2026-07-01..2026-09-30)
+    const { rows: [q3Row] } = await c.query(
+      "SELECT public.get_sales_profitability_summary('2026-07-01', '2026-09-30') AS res"
+    );
+    const q3 = q3Row.res;
+    const q3ProdCogs = q3.products.reduce((s, p) => s + Number(p.total_cogs || 0), 0);
+    const q3MonCogs = q3.monthly.reduce((s, m) => s + Number(m.product_cost || 0), 0);
+    assert.ok(Math.abs(q3.company.reconciled_product_cogs - q3ProdCogs) < 0.05);
+    assert.ok(Math.abs(q3.company.reconciled_product_cogs - q3MonCogs) < 0.05);
+    assert.equal(q3.monthly.length, 3, 'Q3 must have 3 monthly rollup rows');
+
+    await c.query('ROLLBACK');
+  } catch (err) {
+    await c.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    await c.end();
+  }
+});

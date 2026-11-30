@@ -60,6 +60,9 @@ export interface CompanyProfitabilitySummary {
   profitability_certified?: boolean;
   certification_status?: string;
   current_period_landed_cost_reclass?: number;
+  unallocated_landed_cost_reclass?: number;
+  has_unallocated_landed_cost_reclass?: boolean;
+  has_detail_rollup_mismatch?: boolean;
   reconciled_product_cogs?: number;
   gl_5100_cogs?: number;
   gl_cogs_variance?: number;
@@ -833,7 +836,7 @@ export function CanonicalSalesProfitReport({ embeddedInReports = false }: { embe
         const hasReturns = Boolean(company.sales_returns && company.sales_returns > 0);
         const hasCancelled = Boolean(company.cancelled_invoices && company.cancelled_invoices.count > 0);
         const netSalesVal = company.net_sales ?? (company.gross_sales - (company.sales_returns || 0));
-        const netCogsVal = company.net_product_cost ?? (company.product_cost - (company.return_cogs || 0));
+        const netCogsVal = company.reconciled_product_cogs ?? company.net_product_cost ?? (company.product_cost - (company.return_cogs || 0));
 
         return (
           <div className="space-y-2">
@@ -856,6 +859,12 @@ export function CanonicalSalesProfitReport({ embeddedInReports = false }: { embe
                   )}
                   {company.has_inventory_1130_mismatch && (
                     <span>Inv 1130 Var: {formatCurrency(bridge.inventory1130RoundingResidual)}</span>
+                  )}
+                  {company.has_unallocated_landed_cost_reclass && (
+                    <span>Unallocated GL 5100 Reclass: {formatCurrency(company.unallocated_landed_cost_reclass ?? company.current_period_landed_cost_reclass ?? 0)}</span>
+                  )}
+                  {company.has_detail_rollup_mismatch && (
+                    <span>Company/Detail Rollup Mismatch</span>
                   )}
                 </div>
               </div>
@@ -1411,7 +1420,12 @@ export function CanonicalSalesProfitReport({ embeddedInReports = false }: { embe
                     )}
                   </td>
                   <td className="px-3 py-3 text-right">
-                    <MarginBadge pct={company?.profit_margin_pct ?? null} />
+                    {(() => {
+                      const totalSales = filteredProducts.reduce((s, p) => s + p.gross_sales, 0);
+                      const totalNetProfit = filteredProducts.reduce((s, p) => s + (p.profit_after_sales_expense ?? 0), 0);
+                      const totalMargin = totalSales > 0 ? Math.round((totalNetProfit / totalSales) * 10000) / 100 : null;
+                      return <MarginBadge pct={totalMargin} />;
+                    })()}
                   </td>
                 </tr>
               </tfoot>

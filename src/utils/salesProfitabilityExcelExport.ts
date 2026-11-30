@@ -234,9 +234,9 @@ export function buildSalesProfitabilityWorkbook(
   const salesExpenses = Number(company.sales_expenses || 0);
   const unallocatedExp = Number(company.unallocated_sales_expenses || 0);
   const productNetProfit = Math.round((productGrossProfit - salesExpenses) * 100) / 100;
-  const currentPeriodReclass = Number(company.current_period_landed_cost_reclass || 0);
+  const currentPeriodReclass = Number(company.unallocated_landed_cost_reclass ?? company.current_period_landed_cost_reclass ?? 0);
   const reconciledProductCogs = Number(
-    company.reconciled_product_cogs ?? Math.round((netProductCost + currentPeriodReclass) * 100) / 100
+    company.reconciled_product_cogs ?? netProductCost
   );
   const glBridge = computeGl5100CutoffBridge(company, dataset.postCutoffGl5100Corrections || []);
   const gl5100Cogs = glBridge.postedGl5100AtCutoff;
@@ -264,8 +264,8 @@ export function buildSalesProfitabilityWorkbook(
     ['Sales Expenses (IDR)', salesExpenses, 'Total attributable sales expenses', IDR_NUM_FMT],
     ['Unallocated Sales Expenses (IDR)', unallocatedExp, 'Included once in total sales expenses above', IDR_NUM_FMT],
     ['Product Profit After Sales Expenses (IDR)', productNetProfit, 'Product Gross Profit minus Sales Expenses (matches Monthly Product Subtotal)', IDR_NUM_FMT],
-    ['Current-Period GL 5100 Adjustments (IDR)', currentPeriodReclass, 'JE2611-0522 + JE2611-0524 (landed cost/petty cash) + JE2611-0534 (FCL1 FX)', IDR_NUM_FMT],
-    ['GL-Reconciled COGS (IDR)', reconciledProductCogs, 'Net Product Cost plus Current-Period GL 5100 Adjustments', IDR_NUM_FMT],
+    ['Unallocated GL 5100 Reclassifications (IDR)', currentPeriodReclass, 'Disclosed separately — GL 5100 reclass entries without invoice-level allocations (not charged to period product COGS)', IDR_NUM_FMT],
+    ['Reconciled Product COGS (IDR)', reconciledProductCogs, 'Canonical period COGS matching Product and Monthly rollups', IDR_NUM_FMT],
     ['Posted GL 5100 COGS (IDR)', gl5100Cogs, 'Authoritative GL 5100 balance posted within selected period cutoff', IDR_NUM_FMT],
     ...(glBridge.postCutoffCorrectionTotal !== 0
       ? [
