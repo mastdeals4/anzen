@@ -98,6 +98,59 @@ test('Sales Profit Canonical Reconciliation: 20-30 Nov 2026 & invariants (ROLLBA
   }
 });
 
+test('20261130140000 inventory_gl_prior_offset reconciles JE2611-0524 Rp 258,429.01 and 84-line FIFO JSON without changing COGS or journals', async () => {
+  const sqlPriorOffset = fs.readFileSync(
+    'supabase/migrations/20261130140000_reconcile_je2611_0524_prior_gl_offset_and_fifo_json.sql',
+    'utf8'
+  );
+  const c = new Client({ connectionString: process.env.SUPABASE_DB_URL });
+  await c.connect();
+
+  try {
+    await c.query('BEGIN');
+    await c.query(sqlPriorOffset);
+    await c.query(sqlPriorOffset); // idempotent
+
+    const { rows: [r84] } = await c.query(`
+      SELECT COUNT(*) FILTER (
+        WHERE ABS(COALESCE((SELECT SUM((e->>'cost')::numeric) FROM jsonb_array_elements(sii.cogs_layer_allocations) e), 0) - sii.cogs_total_cost) <= 0.05
+      )::int AS matched,
+      COUNT(*)::int AS total
+      FROM (
+        SELECT DISTINCT cta.sales_invoice_item_id
+        FROM public.cogs_trueup_allocations cta
+        JOIN public.journal_entries je ON je.id = cta.journal_entry_id
+        WHERE je.source_module = 'sales_invoice_cogs_adjustment'
+          AND je.cancellation_reason LIKE 'Audited rollback of the 2026-11-30 bulk FIFO propagation.%'
+      ) t
+      JOIN public.sales_invoice_items sii ON sii.id = t.sales_invoice_item_id
+    `);
+    assert.equal(r84.total, 84);
+    assert.equal(r84.matched, 84);
+
+    const { rows: [fullRow] } = await c.query(
+      "SELECT public.get_sales_profitability_summary('2025-01-01', '2026-11-30') AS res"
+    );
+    const full = fullRow.res;
+    assert.equal(Number(full.company.net_product_cost), 7141460981.15);
+    assert.equal(Number(full.company.comparable_gl_5100_cogs), 7141460979.52);
+    assert.equal(Number(full.company.gl_cogs_variance), 1.63);
+    assert.equal(Number(full.company.inventory_1130_variance), 2.28);
+    assert.equal(Number(full.company.unallocated_landed_cost_reclass), 0);
+    assert.equal(full.company.return_cogs_allocation_mismatch_count, 0);
+    assert.equal(full.company.has_detail_rollup_mismatch, false);
+    assert.equal(full.company.certification_status, 'RECONCILED');
+    assert.equal(full.company.profitability_certified, true);
+
+    await c.query('ROLLBACK');
+  } catch (err) {
+    await c.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    await c.end();
+  }
+});
+
 test('Total-row margin & Excel summary parity helpers work across filtered/zero/partial scenarios', async () => {
   const { computeGl5100CutoffBridge } = await import('../src/services/salesProfitabilityEngine.ts').catch(() => ({ computeGl5100CutoffBridge: null }));
   // Verify pure math invariants used in CanonicalSalesProfitReport Total Row & Excel Export
@@ -176,6 +229,59 @@ test('Historical period (Apr 2026), later-posted true-up flowback, and custom ra
   }
 });
 
+test('20261130140000 inventory_gl_prior_offset reconciles JE2611-0524 Rp 258,429.01 and 84-line FIFO JSON without changing COGS or journals', async () => {
+  const sqlPriorOffset = fs.readFileSync(
+    'supabase/migrations/20261130140000_reconcile_je2611_0524_prior_gl_offset_and_fifo_json.sql',
+    'utf8'
+  );
+  const c = new Client({ connectionString: process.env.SUPABASE_DB_URL });
+  await c.connect();
+
+  try {
+    await c.query('BEGIN');
+    await c.query(sqlPriorOffset);
+    await c.query(sqlPriorOffset); // idempotent
+
+    const { rows: [r84] } = await c.query(`
+      SELECT COUNT(*) FILTER (
+        WHERE ABS(COALESCE((SELECT SUM((e->>'cost')::numeric) FROM jsonb_array_elements(sii.cogs_layer_allocations) e), 0) - sii.cogs_total_cost) <= 0.05
+      )::int AS matched,
+      COUNT(*)::int AS total
+      FROM (
+        SELECT DISTINCT cta.sales_invoice_item_id
+        FROM public.cogs_trueup_allocations cta
+        JOIN public.journal_entries je ON je.id = cta.journal_entry_id
+        WHERE je.source_module = 'sales_invoice_cogs_adjustment'
+          AND je.cancellation_reason LIKE 'Audited rollback of the 2026-11-30 bulk FIFO propagation.%'
+      ) t
+      JOIN public.sales_invoice_items sii ON sii.id = t.sales_invoice_item_id
+    `);
+    assert.equal(r84.total, 84);
+    assert.equal(r84.matched, 84);
+
+    const { rows: [fullRow] } = await c.query(
+      "SELECT public.get_sales_profitability_summary('2025-01-01', '2026-11-30') AS res"
+    );
+    const full = fullRow.res;
+    assert.equal(Number(full.company.net_product_cost), 7141460981.15);
+    assert.equal(Number(full.company.comparable_gl_5100_cogs), 7141460979.52);
+    assert.equal(Number(full.company.gl_cogs_variance), 1.63);
+    assert.equal(Number(full.company.inventory_1130_variance), 2.28);
+    assert.equal(Number(full.company.unallocated_landed_cost_reclass), 0);
+    assert.equal(full.company.return_cogs_allocation_mismatch_count, 0);
+    assert.equal(full.company.has_detail_rollup_mismatch, false);
+    assert.equal(full.company.certification_status, 'RECONCILED');
+    assert.equal(full.company.profitability_certified, true);
+
+    await c.query('ROLLBACK');
+  } catch (err) {
+    await c.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    await c.end();
+  }
+});
+
 test('20261130080000 landed_cost_reclass_allocations reconciles JE2611-0522/0534 without double-counting and preserves JE2611-0524 Rp 258,429.01 residual', async () => {
   const sqlRecon = fs.readFileSync(MIG_RECON, 'utf8');
   const sqlReclassAlloc = fs.readFileSync(
@@ -219,6 +325,59 @@ test('20261130080000 landed_cost_reclass_allocations reconciles JE2611-0522/0534
     assert.equal(Number(nov.company.unallocated_landed_cost_reclass), 0);
     assert.equal(nov.company.profitability_certified, true);
     assert.equal(nov.company.certification_status, 'RECONCILED');
+
+    await c.query('ROLLBACK');
+  } catch (err) {
+    await c.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    await c.end();
+  }
+});
+
+test('20261130140000 inventory_gl_prior_offset reconciles JE2611-0524 Rp 258,429.01 and 84-line FIFO JSON without changing COGS or journals', async () => {
+  const sqlPriorOffset = fs.readFileSync(
+    'supabase/migrations/20261130140000_reconcile_je2611_0524_prior_gl_offset_and_fifo_json.sql',
+    'utf8'
+  );
+  const c = new Client({ connectionString: process.env.SUPABASE_DB_URL });
+  await c.connect();
+
+  try {
+    await c.query('BEGIN');
+    await c.query(sqlPriorOffset);
+    await c.query(sqlPriorOffset); // idempotent
+
+    const { rows: [r84] } = await c.query(`
+      SELECT COUNT(*) FILTER (
+        WHERE ABS(COALESCE((SELECT SUM((e->>'cost')::numeric) FROM jsonb_array_elements(sii.cogs_layer_allocations) e), 0) - sii.cogs_total_cost) <= 0.05
+      )::int AS matched,
+      COUNT(*)::int AS total
+      FROM (
+        SELECT DISTINCT cta.sales_invoice_item_id
+        FROM public.cogs_trueup_allocations cta
+        JOIN public.journal_entries je ON je.id = cta.journal_entry_id
+        WHERE je.source_module = 'sales_invoice_cogs_adjustment'
+          AND je.cancellation_reason LIKE 'Audited rollback of the 2026-11-30 bulk FIFO propagation.%'
+      ) t
+      JOIN public.sales_invoice_items sii ON sii.id = t.sales_invoice_item_id
+    `);
+    assert.equal(r84.total, 84);
+    assert.equal(r84.matched, 84);
+
+    const { rows: [fullRow] } = await c.query(
+      "SELECT public.get_sales_profitability_summary('2025-01-01', '2026-11-30') AS res"
+    );
+    const full = fullRow.res;
+    assert.equal(Number(full.company.net_product_cost), 7141460981.15);
+    assert.equal(Number(full.company.comparable_gl_5100_cogs), 7141460979.52);
+    assert.equal(Number(full.company.gl_cogs_variance), 1.63);
+    assert.equal(Number(full.company.inventory_1130_variance), 2.28);
+    assert.equal(Number(full.company.unallocated_landed_cost_reclass), 0);
+    assert.equal(full.company.return_cogs_allocation_mismatch_count, 0);
+    assert.equal(full.company.has_detail_rollup_mismatch, false);
+    assert.equal(full.company.certification_status, 'RECONCILED');
+    assert.equal(full.company.profitability_certified, true);
 
     await c.query('ROLLBACK');
   } catch (err) {

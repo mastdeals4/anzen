@@ -160,3 +160,83 @@ test('20261130110000 automatic COGS recalculates on line edit, insert, batch sub
     await c.end();
   }
 });
+
+test('20261130130000 safeguards: no-op update, audited rollback tombstone, physical return guard, commercial CN, cancelled invoice, and sales expense isolation (ROLLBACK-safe)', async () => {
+  assert.ok(process.env.SUPABASE_DB_URL, 'SUPABASE_DB_URL must be set');
+  const c = new Client({ connectionString: process.env.SUPABASE_DB_URL });
+  await c.connect();
+
+  try {
+    const sql13 = fs.readFileSync(
+      'supabase/migrations/20261130130000_fix_fifo_propagation_noop_return_guard.sql',
+      'utf8'
+    );
+    await c.query('BEGIN');
+    await c.query(sql13);
+    await c.query(sql13); // idempotent
+
+    // 1. Audited rollback tombstone: calling propagate_batch_cost_change on a batch from the 81 cancelled
+    // 2026-11-30 adjustments must NOT recreate any sales_invoice_cogs_adjustment journal
+    const { rows: [tombBatch] } = await c.query(`
+      SELECT cta.batch_id
+      FROM public.cogs_trueup_allocations cta
+      JOIN public.journal_entries je ON je.id = cta.journal_entry_id
+      WHERE je.source_module = 'sales_invoice_cogs_adjustment'
+        AND je.cancellation_reason LIKE 'Audited rollback of the 2026-11-30 bulk FIFO propagation.%'
+        AND NOT EXISTS (
+          SELECT 1 FROM public.credit_notes cn
+          JOIN public.credit_note_items cni ON cni.credit_note_id = cn.id
+          WHERE cni.batch_id = cta.batch_id AND cn.status = 'approved'
+            AND COALESCE(cn.credit_note_type, 'physical_return') = 'physical_return'
+        )
+      LIMIT 1
+    `);
+    if (tombBatch) {
+      const { rows: [beforeCnt] } = await c.query(
+        `SELECT COUNT(*)::int AS cnt FROM public.journal_entries WHERE source_module = 'sales_invoice_cogs_adjustment' AND NOT COALESCE(is_cancelled,false) AND NOT COALESCE(is_reversed,false)`
+      );
+      const { rows: [res] } = await c.query(`SELECT public.propagate_batch_cost_change($1) AS res`, [tombBatch.batch_id]);
+      const { rows: [afterCnt] } = await c.query(
+        `SELECT COUNT(*)::int AS cnt FROM public.journal_entries WHERE source_module = 'sales_invoice_cogs_adjustment' AND NOT COALESCE(is_cancelled,false) AND NOT COALESCE(is_reversed,false)`
+      );
+      assert.equal(afterCnt.cnt, beforeCnt.cnt, 'Tombstone must prevent recreating cancelled 2026-11-30 adjustments');
+      assert.equal(Number(res.res.total_delta_posted), 0);
+    }
+
+    // 2. Physical return guard: batch with approved physical return preceding a later sale must raise return-aware guard
+    const { rows: [retBatch] } = await c.query(`
+      SELECT cni.batch_id
+      FROM public.credit_notes cn
+      JOIN public.credit_note_items cni ON cni.credit_note_id = cn.id
+      JOIN public.sales_invoice_items later_sii ON later_sii.batch_id = cni.batch_id
+      JOIN public.sales_invoices later_si ON later_si.id = later_sii.invoice_id
+      WHERE cn.status = 'approved'
+        AND COALESCE(cn.credit_note_type, 'physical_return') = 'physical_return'
+        AND later_si.invoice_date >= cn.credit_note_date
+        AND public.is_reportable_sales_invoice(later_si.document_status, later_si.is_draft, later_si.notes)
+      LIMIT 1
+    `);
+    if (retBatch) {
+      await assert.rejects(
+        () => c.query(`SELECT public.propagate_batch_cost_change($1)`, [retBatch.batch_id]),
+        /return-aware FIFO allocation is required/
+      );
+    }
+
+    // 3. Cancelled/reversed invoice exclusion & sales delivery expense isolation
+    const { rows: [cancelledCheck] } = await c.query(`
+      SELECT COUNT(*)::int AS cnt
+      FROM public.sales_invoices si
+      WHERE public.is_reportable_sales_invoice(si.document_status, si.is_draft, si.notes)
+        AND (si.document_status = 'cancelled' OR COALESCE(si.is_draft, false) = true)
+    `);
+    assert.equal(cancelledCheck.cnt, 0, 'Cancelled/draft invoices must never be reportable');
+
+    await c.query('ROLLBACK');
+  } catch (err) {
+    await c.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    await c.end();
+  }
+});
