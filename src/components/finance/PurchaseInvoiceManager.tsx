@@ -99,6 +99,9 @@ interface PurchaseInvoice {
   due_date: string | null;
   currency: string;
   exchange_rate: number;
+  fx_rate_id?: string | null;
+  fx_rate_source?: string | null;
+  fx_rate_date?: string | null;
   subtotal: number;
   tax_amount: number;
   stamp_duty_amount: number;
@@ -208,6 +211,9 @@ export function PurchaseInvoiceManager({ canManage, onPayInvoice, initialViewInv
     due_date: '',
     currency: 'IDR',
     exchange_rate: 1,
+    fx_rate_id: null as string | null,
+    fx_rate_source: '' as string,
+    fx_rate_date: '' as string,
     faktur_pajak_number: '',
     notes: '',
     document_urls: [] as string[],
@@ -866,6 +872,9 @@ export function PurchaseInvoiceManager({ canManage, onPayInvoice, initialViewInv
       due_date: invoice.due_date || '',
       currency: invoice.currency,
       exchange_rate: invoice.exchange_rate,
+      fx_rate_id: invoice.fx_rate_id || null,
+      fx_rate_source: invoice.fx_rate_source || '',
+      fx_rate_date: invoice.fx_rate_date || invoice.invoice_date || '',
       faktur_pajak_number: invoice.faktur_pajak_number || '',
       notes: invoice.notes || '',
       document_urls: invoice.document_urls || [],
@@ -965,19 +974,31 @@ export function PurchaseInvoiceManager({ canManage, onPayInvoice, initialViewInv
 
     // Validate & confirm exchange rate for foreign currency (no BCA dependency)
     let resolvedExchangeRate = formData.exchange_rate;
+    let resolvedFxRateId = formData.fx_rate_id || null;
+    let resolvedFxRateSource = formData.fx_rate_source || '';
+    let resolvedFxRateDate = formData.fx_rate_date || formData.invoice_date;
     if (formData.currency !== 'IDR') {
       if (!editingInvoice && (!rateExplicitlyConfirmed || resolvedExchangeRate <= 1)) {
         const prompted = await askForExchangeRate({
           fromCurrency: formData.currency,
           toCurrency: 'IDR',
           transactionDate: formData.invoice_date,
-          defaultRateType: 'SELL',
+          defaultRateType: null,
           contextLabel: 'Purchase Invoice',
           initialRate: resolvedExchangeRate > 1 ? resolvedExchangeRate : null,
         });
         if (!prompted) return;
         resolvedExchangeRate = prompted.rate;
-        setFormData(prev => ({ ...prev, exchange_rate: prompted.rate }));
+        resolvedFxRateId = prompted.fxRateId && /^[0-9a-f-]{36}$/i.test(prompted.fxRateId) ? prompted.fxRateId : null;
+        resolvedFxRateSource = prompted.rateSource;
+        resolvedFxRateDate = prompted.effectiveDate || formData.invoice_date;
+        setFormData(prev => ({
+          ...prev,
+          exchange_rate: prompted.rate,
+          fx_rate_id: resolvedFxRateId,
+          fx_rate_source: resolvedFxRateSource,
+          fx_rate_date: resolvedFxRateDate,
+        }));
         setRateExplicitlyConfirmed(true);
       }
       if (resolvedExchangeRate <= 1) {
@@ -1046,6 +1067,13 @@ export function PurchaseInvoiceManager({ canManage, onPayInvoice, initialViewInv
         due_date: formData.due_date || null,
         currency: formData.currency,
         exchange_rate: formData.currency === 'IDR' ? 1 : resolvedExchangeRate,
+        fx_rate_id: formData.currency === 'IDR' ? null : resolvedFxRateId,
+        fx_rate_source: formData.currency === 'IDR'
+          ? 'Functional Currency (IDR)'
+          : (resolvedFxRateSource.trim() || 'User-Confirmed Transaction Rate'),
+        fx_rate_date: formData.currency === 'IDR'
+          ? formData.invoice_date
+          : (resolvedFxRateDate || formData.invoice_date),
         subtotal: totals.subtotal,
         tax_amount: totals.ppnAmount,
         stamp_duty_amount: totals.stampDutyAmount,
@@ -1259,6 +1287,9 @@ export function PurchaseInvoiceManager({ canManage, onPayInvoice, initialViewInv
       due_date: '',
       currency: 'IDR',
       exchange_rate: 1,
+      fx_rate_id: null,
+      fx_rate_source: '',
+      fx_rate_date: '',
       faktur_pajak_number: '',
       notes: '',
       document_urls: [],
@@ -1693,7 +1724,13 @@ export function PurchaseInvoiceManager({ canManage, onPayInvoice, initialViewInv
                 <FloatingField label={`${t('purchaseInvoices.exchangeRate', 'Rate')} (${formData.currency})`} required span={4} filled={!!formData.exchange_rate}>
                   <input name="exchange_rate" aria-label="Exchange Rate" type="number" value={formData.exchange_rate}
                     onChange={(e) => {
-                      setFormData({ ...formData, exchange_rate: parseFloat(e.target.value) || 1 });
+                      setFormData({
+                        ...formData,
+                        exchange_rate: parseFloat(e.target.value) || 1,
+                        fx_rate_id: null,
+                        fx_rate_source: 'Manual / Transaction Document',
+                        fx_rate_date: formData.invoice_date,
+                      });
                       setRateExplicitlyConfirmed(true);
                     }}
                     min="1" step="0.01" required placeholder="18263"
@@ -1715,12 +1752,19 @@ export function PurchaseInvoiceManager({ canManage, onPayInvoice, initialViewInv
                         fromCurrency: formData.currency,
                         toCurrency: 'IDR',
                         transactionDate: formData.invoice_date,
-                        defaultRateType: 'SELL',
+                        defaultRateType: null,
                         contextLabel: 'Purchase Invoice',
                         initialRate: formData.exchange_rate > 1 ? formData.exchange_rate : null,
                       });
                       if (res) {
-                        setFormData(prev => ({ ...prev, exchange_rate: res.rate }));
+                        const validUuid = res.fxRateId && /^[0-9a-f-]{36}$/i.test(res.fxRateId) ? res.fxRateId : null;
+                        setFormData(prev => ({
+                          ...prev,
+                          exchange_rate: res.rate,
+                          fx_rate_id: validUuid,
+                          fx_rate_source: res.rateSource,
+                          fx_rate_date: res.effectiveDate || prev.invoice_date,
+                        }));
                         setRateExplicitlyConfirmed(true);
                       }
                     }}

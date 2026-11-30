@@ -9,6 +9,13 @@ ALTER TABLE public.purchase_invoices
   ADD COLUMN IF NOT EXISTS fx_rate_source text,
   ADD COLUMN IF NOT EXISTS fx_rate_date date;
 
+ALTER TABLE public.fx_exchange_rates
+  DROP CONSTRAINT IF EXISTS fx_exchange_rates_approval_status_check;
+
+ALTER TABLE public.fx_exchange_rates
+  ADD CONSTRAINT fx_exchange_rates_approval_status_check
+  CHECK (approval_status = ANY (ARRAY['pending'::text, 'approved'::text, 'confirmed'::text, 'rejected'::text, 'historical_recorded'::text]));
+
 -- ============================================================================
 -- 2. Replace post_purchase_invoice_journal(): dynamic transaction-date FX
 --    (no mandatory BCA_SELL prerequisite; preserves BCA_SELL for BCA-specific use)
@@ -40,25 +47,46 @@ BEGIN
   END IF;
 
   IF v_currency <> 'IDR' THEN
-    -- If an explicit fx_rate_id is selected, validate it is approved for this currency pair
+    -- If an explicit fx_rate_id is selected, validate it is authorized ('approved' or 'confirmed'),
+    -- passes maker-checker protection, and is not future-dated relative to invoice_date
     IF NEW.fx_rate_id IS NOT NULL THEN
-      SELECT id, rate, effective_date, rate_source, rate_type
+      SELECT id, rate, effective_date, rate_source, rate_type, approval_status, approved_by, created_by
         INTO v_fx_rec
         FROM public.fx_exchange_rates
        WHERE id = NEW.fx_rate_id
          AND UPPER(from_currency) = v_currency
          AND UPPER(to_currency) = 'IDR'
-         AND approval_status = 'approved'
+         AND approval_status IN ('approved', 'confirmed')
          AND rate > 0;
 
       IF v_fx_rec.id IS NULL THEN
-        RAISE EXCEPTION 'Selected fx_rate_id % is missing, unapproved, or invalid for %/IDR',
+        RAISE EXCEPTION 'Selected fx_rate_id % is missing, unapproved/unconfirmed, or invalid for %/IDR',
           NEW.fx_rate_id, v_currency
           USING ERRCODE = 'P0001';
       END IF;
 
+      IF v_fx_rec.approved_by IS NULL THEN
+        RAISE EXCEPTION 'Selected FX rate % lacks authorized approver/confirmer metadata',
+          NEW.fx_rate_id
+          USING ERRCODE = 'P0001';
+      END IF;
+
+      IF v_fx_rec.approval_status = 'approved'
+         AND v_fx_rec.created_by IS NOT NULL
+         AND v_fx_rec.approved_by = v_fx_rec.created_by THEN
+        RAISE EXCEPTION 'Maker-checker violation: approved FX rate % cannot be approved by its creator',
+          NEW.fx_rate_id
+          USING ERRCODE = 'P0001';
+      END IF;
+
+      IF v_fx_rec.effective_date > COALESCE(NEW.invoice_date, CURRENT_DATE) THEN
+        RAISE EXCEPTION 'Selected FX rate % is effective on %, which is future-dated relative to invoice date %',
+          NEW.fx_rate_id, v_fx_rec.effective_date, COALESCE(NEW.invoice_date, CURRENT_DATE)
+          USING ERRCODE = 'P0001';
+      END IF;
+
       IF COALESCE(v_rate, 0) > 0 AND ABS(v_rate - v_fx_rec.rate) > 0.0001 THEN
-        RAISE EXCEPTION 'Purchase invoice % exchange rate (%) does not match selected approved FX rate (%)',
+        RAISE EXCEPTION 'Purchase invoice % exchange rate (%) does not match selected authorized FX rate (%)',
           NEW.invoice_number, v_rate, v_fx_rec.rate
           USING ERRCODE = 'P0001';
       END IF;
@@ -68,7 +96,7 @@ BEGIN
       NEW.fx_rate_date := COALESCE(NEW.fx_rate_date, v_fx_rec.effective_date);
       NEW.fx_rate_source := COALESCE(
         NULLIF(btrim(NEW.fx_rate_source), ''),
-        COALESCE(v_fx_rec.rate_source, 'FX Registry') || ' (' || COALESCE(v_fx_rec.rate_type, 'approved') || ')'
+        COALESCE(v_fx_rec.rate_source, 'FX Registry') || ' (' || COALESCE(v_fx_rec.rate_type, v_fx_rec.approval_status) || ')'
       );
     ELSE
       -- User-confirmed manual / negotiated / non-BCA transaction rate: must be strictly positive.
@@ -86,13 +114,16 @@ BEGIN
         'User-Confirmed Transaction Rate'
       );
 
-      -- Link fx_rate_id only if an exact matching approved registry entry exists for this date and rate
+      -- Link fx_rate_id only if an exact matching authorized registry entry exists for this date and rate
       SELECT id INTO v_fx_rec
         FROM public.fx_exchange_rates
        WHERE UPPER(from_currency) = v_currency
          AND UPPER(to_currency) = 'IDR'
-         AND approval_status = 'approved'
+         AND approval_status IN ('approved', 'confirmed')
+         AND approved_by IS NOT NULL
+         AND NOT (approval_status = 'approved' AND created_by IS NOT NULL AND approved_by = created_by)
          AND effective_date = v_eff_date
+         AND effective_date <= COALESCE(NEW.invoice_date, CURRENT_DATE)
          AND ABS(rate - v_rate) <= 0.0001
        ORDER BY approved_at DESC NULLS LAST, created_at DESC
        LIMIT 1;

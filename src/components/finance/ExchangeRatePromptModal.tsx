@@ -11,6 +11,8 @@ export interface ExchangeRatePromptResult {
   rate: number;
   rateType: FxRateKind;
   rateSource: string;
+  effectiveDate?: string;
+  fxRateId?: string | null;
   usedSuggested: boolean;
 }
 
@@ -42,6 +44,8 @@ export function ExchangeRatePromptModal({
   const [selectedType, setSelectedType] = useState<FxRateKind>(defaultRateType || 'MID');
   const [actualRateInput, setActualRateInput] = useState<string>('');
   const [rateSourceInput, setRateSourceInput] = useState<string>('Manual / Transaction Document');
+  const [selectedQuoteDate, setSelectedQuoteDate] = useState<string | null>(null);
+  const [selectedQuoteId, setSelectedQuoteId] = useState<string | null>(null);
   const [usedSuggested, setUsedSuggested] = useState(false);
   const [validationError, setValidationError] = useState<string | null>(null);
 
@@ -50,6 +54,8 @@ export function ExchangeRatePromptModal({
     setSelectedType(defaultRateType || 'MID');
     setActualRateInput(initialRate && initialRate > 1 ? String(initialRate) : '');
     setRateSourceInput(initialRate && initialRate > 1 ? 'Transaction Rate' : 'Manual / Transaction Document');
+    setSelectedQuoteDate(null);
+    setSelectedQuoteId(null);
     setUsedSuggested(false);
     setValidationError(null);
 
@@ -88,6 +94,8 @@ export function ExchangeRatePromptModal({
     setActualRateInput(String(quote.rate));
     setSelectedType(quote.rateType);
     setRateSourceInput(`${quote.providerLabel} (${quote.effectiveDate})`);
+    setSelectedQuoteDate(quote.effectiveDate || transactionDate);
+    setSelectedQuoteId(quote.id || null);
     setUsedSuggested(true);
     setValidationError(null);
   };
@@ -103,6 +111,8 @@ export function ExchangeRatePromptModal({
       rate: parsed,
       rateType: selectedType,
       rateSource: rateSourceInput.trim() || 'Manual / Transaction Document',
+      effectiveDate: selectedQuoteDate || transactionDate,
+      fxRateId: selectedQuoteId,
       usedSuggested,
     });
   };
@@ -167,7 +177,7 @@ export function ExchangeRatePromptModal({
           <div className="bg-blue-50/70 border border-blue-200 rounded-xl p-3.5 space-y-2 text-xs">
             <div className="flex items-center justify-between">
               <span className="font-semibold text-blue-900">
-                Suggested Reference Rate ({selectedType})
+                Reference Only ({selectedType} — public MID / bank BUY &amp; SELL)
               </span>
               {loading && (
                 <span className="inline-flex items-center gap-1 text-blue-600">
@@ -237,7 +247,7 @@ export function ExchangeRatePromptModal({
           <div className="space-y-2.5">
             <div>
               <label className="block text-xs font-semibold text-slate-700 mb-1">
-                Actual Exchange Rate ({pair}) *
+                Actual Negotiated / Transaction-Date Rate ({pair}) *
               </label>
               <input
                 type="number"
@@ -245,6 +255,8 @@ export function ExchangeRatePromptModal({
                 value={actualRateInput}
                 onChange={(e) => {
                   setActualRateInput(e.target.value);
+                  setSelectedQuoteId(null);
+                  setSelectedQuoteDate(null);
                   setUsedSuggested(false);
                   setValidationError(null);
                 }}

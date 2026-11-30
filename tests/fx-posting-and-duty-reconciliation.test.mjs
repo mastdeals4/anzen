@@ -69,10 +69,82 @@ test('FX PI posting without BCA_SELL & deterministic BM duty adjustment edge cas
       ) VALUES (
         'PI-TEST-NONBCA-USD', $1, '2026-11-28', '2026-12-28', 'USD', 18210, $3,
         500, 0, 500, 'unpaid', $2
-      ) RETURNING id, journal_entry_id, fx_rate_id
+      ) RETURNING id, journal_entry_id, fx_rate_id, fx_rate_source, fx_rate_date::text AS fx_rate_date_str
     `, [supplier.id, admin.id, nonBcaRate.id]);
     assert.equal(piNonBca.fx_rate_id, nonBcaRate.id);
+    assert.equal(piNonBca.fx_rate_source, 'Bank Indonesia (BI_MID)');
+    assert.equal(piNonBca.fx_rate_date_str, '2026-11-28');
     assert.ok(piNonBca.journal_entry_id);
+
+    // -------------------------------------------------------------------------
+    // 2b. USD Purchase Invoice using 'confirmed' FX workspace rate + IDR/USD carrying check
+    // -------------------------------------------------------------------------
+    const { rows: [confirmedRate] } = await c.query(`
+      INSERT INTO fx_exchange_rates (
+        from_currency, to_currency, effective_date, rate_type, rate_source, rate, approval_status, approved_at, approved_by, created_by
+      ) VALUES (
+        'USD', 'IDR', '2026-11-28', 'MID', 'FX Workspace Confirmed', 18225, 'confirmed', now(), $1, $1
+      ) RETURNING id
+    `, [admin.id]);
+    const { rows: [piConfirmed] } = await c.query(`
+      INSERT INTO purchase_invoices (
+        invoice_number, supplier_id, invoice_date, due_date, currency, exchange_rate, fx_rate_id,
+        subtotal, tax_amount, total_amount, status, created_by
+      ) VALUES (
+        'PI-TEST-CONFIRMED-USD', $1, '2026-11-28', '2026-12-28', 'USD', 18225, $3,
+        400, 0, 400, 'unpaid', $2
+      ) RETURNING id, journal_entry_id, fx_rate_id, fx_rate_source, fx_rate_date
+    `, [supplier.id, admin.id, confirmedRate.id]);
+    assert.equal(piConfirmed.fx_rate_id, confirmedRate.id);
+    assert.equal(piConfirmed.fx_rate_source, 'FX Workspace Confirmed (MID)');
+    const { rows: [apLineConf] } = await c.query(`
+      SELECT transaction_currency, transaction_credit, credit
+        FROM journal_entry_lines
+       WHERE journal_entry_id = $1 AND account_id = $2
+    `, [piConfirmed.journal_entry_id, apAcc.id]);
+    assert.equal(apLineConf.transaction_currency, 'USD');
+    assert.equal(Number(apLineConf.transaction_credit), 400);
+    assert.equal(Number(apLineConf.credit), 7290000);
+
+    // -------------------------------------------------------------------------
+    // 2c. Reject future-dated registry rate & maker-checker self-approved 'approved' rate
+    // -------------------------------------------------------------------------
+    const { rows: [futureRate] } = await c.query(`
+      INSERT INTO fx_exchange_rates (
+        from_currency, to_currency, effective_date, rate_type, rate_source, rate, approval_status, approved_at, approved_by
+      ) VALUES (
+        'USD', 'IDR', '2026-12-15', 'MID', 'Future Rate', 18500, 'confirmed', now(), $1
+      ) RETURNING id
+    `, [admin.id]);
+    await c.query('SAVEPOINT sp_future_rate');
+    await assert.rejects(
+      () =>
+        c.query(`
+          INSERT INTO purchase_invoices (
+            invoice_number, supplier_id, invoice_date, due_date, currency, exchange_rate, fx_rate_id,
+            subtotal, tax_amount, total_amount, status, created_by
+          ) VALUES (
+            'PI-TEST-FUTURE-USD', $1, '2026-11-28', '2026-12-28', 'USD', 18500, $3,
+            100, 0, 100, 'unpaid', $2
+          )
+        `, [supplier.id, admin.id, futureRate.id]),
+      /future-dated relative to invoice date/
+    );
+    await c.query('ROLLBACK TO SAVEPOINT sp_future_rate');
+
+    await c.query('SAVEPOINT sp_maker_checker');
+    await assert.rejects(
+      () =>
+        c.query(`
+          INSERT INTO fx_exchange_rates (
+            from_currency, to_currency, effective_date, rate_type, rate_source, rate, approval_status, approved_at, approved_by, created_by
+          ) VALUES (
+            'USD', 'IDR', '2026-11-28', 'MID', 'Self Approved', 18240, 'approved', now(), $1, $1
+          )
+        `, [admin.id]),
+      /Maker-checker violation/
+    );
+    await c.query('ROLLBACK TO SAVEPOINT sp_maker_checker');
 
     // -------------------------------------------------------------------------
     // 3. Reject missing / invalid transaction rate
