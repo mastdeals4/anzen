@@ -71,6 +71,7 @@ interface LinkedExpense {
   expense_category: string;
   amount: number;
   expense_date: string;
+  approval_status?: string | null;
   description: string | null;
   voucher_number?: string | null;
   invoice_number?: string | null;
@@ -92,6 +93,8 @@ interface LinkedPettyCash {
   amount: number;
   description: string;
   transaction_date: string;
+  approval_status?: string | null;
+  finance_expense_id?: string | null;
   expense_category: string | null;
   include_in_landed_cost?: boolean | null;
 }
@@ -105,6 +108,7 @@ interface UnifiedLinkedItem {
   category: string;
   amount: number;
   date: string;
+  approval_status: string;
   description: string;
   include_in_landed_cost: boolean;
   isCapitalizable: boolean;
@@ -113,6 +117,7 @@ interface UnifiedLinkedItem {
   pib_ppn_amount?: number | null;
   pib_pph_amount?: number | null;
   rawExpense?: LinkedExpense;
+  rawPettyCash?: LinkedPettyCash;
 }
 
 export default function ImportContainers() {
@@ -134,6 +139,21 @@ export default function ImportContainers() {
   const [inclusionMap, setInclusionMap] = useState<Record<string, boolean>>({});
   const [savingInclusion, setSavingInclusion] = useState(false);
   const [expandedDescIds, setExpandedDescIds] = useState<Set<string>>(new Set());
+  const [propagationStats, setPropagationStats] = useState<{
+    batchCount: number;
+    lockedBatchCount: number;
+    allocatedTotal: number;
+    invoiceLineCount: number;
+  }>({ batchCount: 0, lockedBatchCount: 0, allocatedTotal: 0, invoiceLineCount: 0 });
+  const [editingLinkedItem, setEditingLinkedItem] = useState<UnifiedLinkedItem | null>(null);
+  const [linkedEditForm, setLinkedEditForm] = useState({
+    expense_category: '',
+    amount: 0,
+    date: '',
+    description: '',
+    include_in_landed_cost: false,
+  });
+  const [savingLinkedEdit, setSavingLinkedEdit] = useState(false);
   const [formData, setFormData] = useState({
     container_ref: '',
     supplier_id: '',
@@ -525,20 +545,20 @@ export default function ImportContainers() {
 
   const loadLinkedExpenses = async (containerId: string) => {
     try {
-      const [{ data: expData, error: expError }, { data: pcData, error: pcError }] = await Promise.all([
+      const [{ data: expData, error: expError }, { data: pcData, error: pcError }, { data: batchData }] = await Promise.all([
         supabase.from('finance_expenses').select('id, expense_category, amount, expense_date, approval_status, description, voucher_number, invoice_number, ppn_amount, pph_amount, stamp_duty_amount, bank_charges_amount, broker_items, include_in_landed_cost, pib_bm_amount, pib_ppn_amount, pib_pph_amount').eq('import_container_id', containerId).order('expense_date', { ascending: false }),
         supabase.from('petty_cash_transactions').select('id, transaction_number, transaction_type, amount, description, transaction_date, created_at, approval_status, finance_expense_id, expense_category, include_in_landed_cost').eq('import_container_id', containerId).order('transaction_date', { ascending: false }),
+        supabase.from('batches').select('id, import_cost_allocated, cost_locked').eq('import_container_id', containerId),
       ]);
       if (expError) throw expError;
       if (pcError) throw pcError;
 
       const states = await getEffectiveExpensePostingStates((expData || []).map(e => e.id));
       const activeExpenses = (expData || [])
-        .filter(e => isEffectiveExpensePosting(states.get(e.id)?.effective_posting_state))
-        .filter(e => isImportExpenseCategory(e.expense_category));
+        .filter(e => isEffectiveExpensePosting(states.get(e.id)?.effective_posting_state));
 
       const filteredPettyCash = (pcData || [])
-        .filter((pc: any) => !pc.expense_category || isImportExpenseCategory(pc.expense_category));
+        .filter((pc: any) => !pc.transaction_type || pc.transaction_type === 'expense');
 
       setLinkedExpenses(activeExpenses);
       setLinkedPettyCash(filteredPettyCash as LinkedPettyCash[]);
@@ -547,10 +567,28 @@ export default function ImportContainers() {
       for (const e of activeExpenses) map[e.id] = e.include_in_landed_cost === true;
       for (const pc of filteredPettyCash) map[pc.id] = pc.include_in_landed_cost === true;
       setInclusionMap(map);
+
+      const batchesList = batchData || [];
+      const batchIds = batchesList.map(b => b.id);
+      let invoiceLineCount = 0;
+      if (batchIds.length > 0) {
+        const { count } = await supabase
+          .from('sales_invoice_items')
+          .select('id', { count: 'exact', head: true })
+          .in('batch_id', batchIds);
+        invoiceLineCount = count || 0;
+      }
+      setPropagationStats({
+        batchCount: batchesList.length,
+        lockedBatchCount: batchesList.filter(b => b.cost_locked).length,
+        allocatedTotal: batchesList.reduce((s, b) => s + Number(b.import_cost_allocated || 0), 0),
+        invoiceLineCount,
+      });
     } catch {
       setLinkedExpenses([]);
       setLinkedPettyCash([]);
       setInclusionMap({});
+      setPropagationStats({ batchCount: 0, lockedBatchCount: 0, allocatedTotal: 0, invoiceLineCount: 0 });
     }
   };
 
@@ -562,6 +600,9 @@ export default function ImportContainers() {
       const table = source === 'expense' ? 'finance_expenses' : 'petty_cash_transactions';
       const { error } = await supabase.from(table).update({ include_in_landed_cost: checked }).eq('id', itemId);
       if (error) throw error;
+      if (editingContainer) {
+        await Promise.all([loadLinkedExpenses(editingContainer.id), fetchContainers()]);
+      }
     } catch (error: any) {
       setInclusionMap(prev => ({ ...prev, [itemId]: previousState }));
       if (editingContainer) {
@@ -589,6 +630,9 @@ export default function ImportContainers() {
           if (error) throw error;
         }
       }
+      if (editingContainer) {
+        await Promise.all([loadLinkedExpenses(editingContainer.id), fetchContainers()]);
+      }
     } catch (error: any) {
       setInclusionMap(previousInclusionMap);
       if (editingContainer) {
@@ -614,6 +658,9 @@ export default function ImportContainers() {
         const { error } = await supabase.from(table).update({ include_in_landed_cost: false }).eq('id', item.id);
         if (error) throw error;
       }
+      if (editingContainer) {
+        await Promise.all([loadLinkedExpenses(editingContainer.id), fetchContainers()]);
+      }
     } catch (error: any) {
       setInclusionMap(previousInclusionMap);
       if (editingContainer) {
@@ -622,6 +669,54 @@ export default function ImportContainers() {
       showToast({ type: 'error', title: t('common.error'), message: 'Failed to clear all: ' + (error?.message || 'Database update failed') });
     } finally {
       setSavingInclusion(false);
+    }
+  };
+
+  const openLinkedItemEditor = (item: UnifiedLinkedItem) => {
+    setEditingLinkedItem(item);
+    setLinkedEditForm({
+      expense_category: item.category || 'other_import',
+      amount: item.source === 'expense' && item.rawExpense ? Number(item.rawExpense.amount || 0) : Number(item.amount || 0),
+      date: (item.date || '').split('T')[0],
+      description: item.description || '',
+      include_in_landed_cost: item.include_in_landed_cost,
+    });
+  };
+
+  const handleSaveLinkedItemEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingLinkedItem || !editingContainer) return;
+    setSavingLinkedEdit(true);
+    try {
+      if (editingLinkedItem.source === 'expense') {
+        const updatePayload: Record<string, any> = {
+          expense_category: linkedEditForm.expense_category,
+          expense_date: linkedEditForm.date || editingLinkedItem.date,
+          description: linkedEditForm.description,
+          include_in_landed_cost: linkedEditForm.include_in_landed_cost,
+        };
+        if (editingLinkedItem.rawExpense && !editingLinkedItem.isPIB && !(editingLinkedItem.rawExpense.broker_items && editingLinkedItem.rawExpense.broker_items.length > 0)) {
+          updatePayload.amount = Number(linkedEditForm.amount || 0);
+        }
+        const { error } = await supabase.from('finance_expenses').update(updatePayload).eq('id', editingLinkedItem.id);
+        if (error) throw error;
+      } else {
+        const { error } = await supabase.from('petty_cash_transactions').update({
+          expense_category: linkedEditForm.expense_category,
+          amount: Number(linkedEditForm.amount || 0),
+          transaction_date: linkedEditForm.date || editingLinkedItem.date,
+          description: linkedEditForm.description,
+          include_in_landed_cost: linkedEditForm.include_in_landed_cost,
+        }).eq('id', editingLinkedItem.id);
+        if (error) throw error;
+      }
+      setEditingLinkedItem(null);
+      await Promise.all([loadLinkedExpenses(editingContainer.id), fetchContainers()]);
+      showToast({ type: 'success', title: t('common.saved') || 'Saved', message: 'Linked source voucher updated and container costs recalculated.' });
+    } catch (error: any) {
+      showToast({ type: 'error', title: t('common.error'), message: error?.message || 'Failed to update source voucher' });
+    } finally {
+      setSavingLinkedEdit(false);
     }
   };
 
@@ -699,6 +794,7 @@ export default function ImportContainers() {
         category: e.expense_category,
         amount: landedCostAmount,
         date: e.expense_date,
+        approval_status: e.approval_status || 'approved',
         description: isPIB ? `${e.description || 'PIB Import'} (Bea Masuk / Customs Duty)` : (e.description || ''),
         include_in_landed_cost: isPIB ? false : (inclusionMap[e.id] ?? (e.include_in_landed_cost === true)),
         isCapitalizable: isPIB ? false : isCapitalizableLandedCostCategory(e.expense_category, e.expense_date),
@@ -716,10 +812,12 @@ export default function ImportContainers() {
       category: pc.expense_category || pc.transaction_type,
       amount: Number(pc.amount || 0),
       date: pc.transaction_date,
+      approval_status: pc.approval_status || 'approved',
       description: pc.description || '',
       include_in_landed_cost: inclusionMap[pc.id] ?? (pc.include_in_landed_cost === true),
       isCapitalizable: isCapitalizableLandedCostCategory(pc.expense_category || pc.transaction_type, pc.transaction_date),
       isPIB: false,
+      rawPettyCash: pc,
     }))
   ];
 
@@ -1173,6 +1271,17 @@ export default function ImportContainers() {
                               <span className="font-semibold text-gray-800">
                                 {getCategoryLabel(item.category)}
                               </span>
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-semibold capitalize ${
+                                  item.approval_status === 'approved'
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : item.approval_status === 'rejected'
+                                    ? 'bg-red-100 text-red-700'
+                                    : 'bg-amber-100 text-amber-800'
+                                }`}
+                              >
+                                {item.approval_status}
+                              </span>
                               {item.category === 'bpom_ski_fees' ? (
                                 isChecked ? (
                                   <span
@@ -1217,23 +1326,33 @@ export default function ImportContainers() {
                               </div>
                             </div>
 
-                            <div className="text-right shrink-0 pl-2">
-                              <div
-                                className={`font-bold tabular-nums text-xs ${
-                                  isChecked
-                                    ? 'text-green-800'
-                                    : !item.isCapitalizable
-                                    ? 'text-purple-700'
-                                    : 'text-gray-400'
-                                }`}
-                              >
-                                {formatCurrency(item.amount, 'IDR')}
-                              </div>
-                              {item.date && (
-                                <div className="text-[10px] text-gray-400 tabular-nums">
-                                  {formatDate(item.date)}
+                            <div className="text-right shrink-0 pl-2 flex items-center gap-2">
+                              <div>
+                                <div
+                                  className={`font-bold tabular-nums text-xs ${
+                                    isChecked
+                                      ? 'text-green-800'
+                                      : !item.isCapitalizable
+                                      ? 'text-purple-700'
+                                      : 'text-gray-400'
+                                  }`}
+                                >
+                                  {formatCurrency(item.amount, 'IDR')}
                                 </div>
-                              )}
+                                {item.date && (
+                                  <div className="text-[10px] text-gray-400 tabular-nums">
+                                    {formatDate(item.date)}
+                                  </div>
+                                )}
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => openLinkedItemEditor(item)}
+                                className="p-1 text-blue-600 hover:text-blue-800 hover:bg-blue-50 rounded transition"
+                                title={`Edit source ${item.source === 'expense' ? 'finance expense' : 'petty cash'} (${item.referenceNumber})`}
+                              >
+                                <Edit className="w-3.5 h-3.5" />
+                              </button>
                             </div>
                           </div>
                         </div>
@@ -1248,6 +1367,24 @@ export default function ImportContainers() {
                         {formatCurrency(landedCostBreakdown.selectedLandedLinkedTotal, 'IDR')}
                       </span>
                     </div>
+                    {propagationStats.batchCount > 0 && (
+                      <div className="flex justify-between items-center bg-white/80 border border-green-200 px-2.5 py-1.5 rounded-md">
+                        <span className="font-medium text-green-950 flex items-center gap-1.5">
+                          {Math.abs(propagationStats.allocatedTotal - landedCostBreakdown.selectedLandedLinkedTotal) <= 1 ? (
+                            <CheckCircle className="w-3.5 h-3.5 text-emerald-600" />
+                          ) : (
+                            <AlertCircle className="w-3.5 h-3.5 text-amber-600" />
+                          )}
+                          Batch &amp; Invoice Propagation ({propagationStats.batchCount} batches
+                          {propagationStats.lockedBatchCount > 0 ? `, ${propagationStats.lockedBatchCount} cost-locked` : ''}, {propagationStats.invoiceLineCount} invoice lines):
+                        </span>
+                        <span className={`font-bold tabular-nums ${Math.abs(propagationStats.allocatedTotal - landedCostBreakdown.selectedLandedLinkedTotal) <= 1 ? 'text-emerald-700' : 'text-amber-700'}`}>
+                          {Math.abs(propagationStats.allocatedTotal - landedCostBreakdown.selectedLandedLinkedTotal) <= 1
+                            ? `Synced (${formatCurrency(propagationStats.allocatedTotal, 'IDR')})`
+                            : `Allocated ${formatCurrency(propagationStats.allocatedTotal, 'IDR')}`}
+                        </span>
+                      </div>
+                    )}
                     {landedCostBreakdown.excludedOperationalExpensesTotal > 0 && (
                       <div className="flex justify-between items-center text-purple-900 bg-purple-50/70 border border-purple-200 px-2.5 py-1 rounded-md">
                         <span className="font-medium flex items-center gap-1">
@@ -1356,6 +1493,105 @@ export default function ImportContainers() {
                   />
                 </FloatingField>
               </SapRow>
+            </form>
+          </Modal>
+        )}
+
+        {editingLinkedItem && (
+          <Modal
+            isOpen={!!editingLinkedItem}
+            onClose={() => !savingLinkedEdit && setEditingLinkedItem(null)}
+            title={`Edit ${editingLinkedItem.source === 'expense' ? 'Finance Expense' : 'Petty Cash'} (${editingLinkedItem.referenceNumber})`}
+            maxWidth="max-w-lg"
+            footer={
+              <>
+                <button
+                  type="button"
+                  onClick={() => setEditingLinkedItem(null)}
+                  disabled={savingLinkedEdit}
+                  className="px-4 py-1.5 text-xs font-medium text-gray-700 bg-white border border-gray-300 rounded-md hover:bg-gray-50 disabled:opacity-50"
+                >
+                  {t('common.cancel')}
+                </button>
+                <button
+                  type="submit"
+                  form="edit-linked-voucher-form"
+                  disabled={savingLinkedEdit}
+                  className="px-4 py-1.5 text-xs font-medium text-white bg-blue-600 rounded-md hover:bg-blue-700 disabled:opacity-50"
+                >
+                  {savingLinkedEdit ? 'Saving...' : 'Save & Recalculate'}
+                </button>
+              </>
+            }
+          >
+            <form id="edit-linked-voucher-form" onSubmit={handleSaveLinkedItemEdit} className="space-y-3 text-xs">
+              <div className="bg-blue-50/70 border border-blue-200 rounded-lg p-2.5 text-[11px] text-blue-900">
+                Edits the original {editingLinkedItem.source === 'expense' ? 'finance expense' : 'petty cash'} record directly without creating duplicate vouchers or duplicate journals. Container batches and historical invoice COGS recalculate automatically.
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label className="block font-medium text-gray-700 mb-1">Category</label>
+                  <select
+                    value={linkedEditForm.expense_category}
+                    onChange={(e) => setLinkedEditForm({ ...linkedEditForm, expense_category: e.target.value })}
+                    className="w-full rounded-md border border-gray-300 px-2.5 py-1.5 text-xs"
+                    disabled={editingLinkedItem.isPIB}
+                  >
+                    <option value="loading_import">Loading / Unloading (Import)</option>
+                    <option value="clearing_forwarding">Clearing &amp; Forwarding</option>
+                    <option value="freight_import">Freight (Import)</option>
+                    <option value="port_charges">Port Charges</option>
+                    <option value="container_handling">Container Handling</option>
+                    <option value="transport_import">Transportation (Import)</option>
+                    <option value="import_broker">Import Broker</option>
+                    <option value="bpom_ski_fees">BPOM / SKI Fees</option>
+                    <option value="other_import">Other Import Cost</option>
+                    <option value="pib_import">PIB Import</option>
+                    <option value="delivery_sales">Delivery (Sales)</option>
+                    <option value="loading_sales">Loading / Unloading (Sales)</option>
+                    <option value="staff_welfare">Staff Welfare</option>
+                    <option value="other">Other</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block font-medium text-gray-700 mb-1">Date</label>
+                  <input
+                    type="date"
+                    value={linkedEditForm.date}
+                    onChange={(e) => setLinkedEditForm({ ...linkedEditForm, date: e.target.value })}
+                    className="w-full rounded-md border border-gray-300 px-2.5 py-1.5 text-xs"
+                    required
+                  />
+                </div>
+              </div>
+              <div>
+                <label className="block font-medium text-gray-700 mb-1">Amount (IDR)</label>
+                <MoneyInput
+                  value={linkedEditForm.amount}
+                  onChange={(amount) => setLinkedEditForm({ ...linkedEditForm, amount })}
+                  disabled={editingLinkedItem.isPIB || !!(editingLinkedItem.rawExpense?.broker_items && editingLinkedItem.rawExpense.broker_items.length > 0)}
+                  className={FLOAT_INPUT}
+                />
+              </div>
+              <div>
+                <label className="block font-medium text-gray-700 mb-1">Description</label>
+                <textarea
+                  value={linkedEditForm.description}
+                  onChange={(e) => setLinkedEditForm({ ...linkedEditForm, description: e.target.value })}
+                  rows={2}
+                  className="w-full rounded-md border border-gray-300 px-2.5 py-1.5 text-xs"
+                />
+              </div>
+              <label className="flex items-center gap-2 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={linkedEditForm.include_in_landed_cost}
+                  onChange={(e) => setLinkedEditForm({ ...linkedEditForm, include_in_landed_cost: e.target.checked })}
+                  disabled={editingLinkedItem.isPIB}
+                  className="rounded border-gray-300 text-blue-600"
+                />
+                <span className="font-medium text-gray-800">Include in Container Landed Cost</span>
+              </label>
             </form>
           </Modal>
         )}
