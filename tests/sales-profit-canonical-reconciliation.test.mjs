@@ -407,11 +407,16 @@ test('20261130150000 get_inventory_valuation_as_of reconstructs historical stock
       assert.equal(Number(row.as_of_variance), 0, `${row.dt} as_of_variance`);
     }
 
-    // 2. Sep 2026: HM000004/2627 FX correction scoped to invoice_date -> variance 329,708.54 (down from -1.47B)
+    // 2. Sep & Oct 2026: source-linked effective dates (no arbitrary fallback dates)
     const { rows: [sep26] } = await c.query(
       "SELECT * FROM public.get_inventory_valuation_as_of('2026-09-30')"
     );
-    assert.equal(Number(sep26.as_of_variance), 229708.54);
+    assert.equal(Number(sep26.as_of_variance), -29896691.46);
+
+    const { rows: [oct26] } = await c.query(
+      "SELECT * FROM public.get_inventory_valuation_as_of('2026-10-31')"
+    );
+    assert.equal(Number(oct26.as_of_variance), -11673944.75);
 
     // 3. Nov 2026 & Full 2025-2026 remain RECONCILED with unchanged 2.28 variance
     const { rows: [nov26] } = await c.query(
