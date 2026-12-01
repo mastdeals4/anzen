@@ -659,3 +659,32 @@ test('20261130190000 get_inventory_reconciliation_as_of dynamically computes tim
     await c.end();
   }
 });
+
+test('20261130195000 LC-value weighting & finance_adjustment eliminate Sep 2025 kg-dilution residual', async () => {
+  const sql195 = fs.readFileSync(
+    'supabase/migrations/20261130195000_refine_source_date_weights_and_reconciliation.sql',
+    'utf8'
+  );
+  const c = new Client({ connectionString: process.env.SUPABASE_DB_URL });
+  await c.connect();
+  try {
+    await c.query('BEGIN');
+    await c.query(sql195);
+
+    const { rows: [sep25] } = await c.query("SELECT * FROM public.get_inventory_reconciliation_as_of('2025-09-30')");
+    assert.equal(Number(sep25.net_unexplained_variance), -2076886.08);
+
+    const { rows: [oct25] } = await c.query("SELECT * FROM public.get_inventory_reconciliation_as_of('2025-10-31')");
+    assert.equal(Number(oct25.net_unexplained_variance), -2061205.91);
+
+    const { rows: [nov26] } = await c.query("SELECT * FROM public.get_inventory_reconciliation_as_of('2026-11-30')");
+    assert.equal(Number(nov26.net_unexplained_variance), 2.28);
+
+    await c.query('ROLLBACK');
+  } catch (err) {
+    await c.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    await c.end();
+  }
+});
