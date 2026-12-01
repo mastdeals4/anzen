@@ -6,6 +6,7 @@ import { supabase } from '../lib/supabase';
 import { Save, Building2, Mail, DollarSign, Package, Users, Calendar, FileText, Download, Upload, X, CheckCircle, AlertCircle, Info } from 'lucide-react';
 import { GmailSettings } from '../components/crm/GmailSettings';
 import { GmailVisibilityPanel } from '../components/crm/GmailVisibilityPanel';
+import { CrmEmailRecipientSettings } from '../components/crm/settings/CrmEmailRecipientSettings';
 import { UserManagement } from '../components/settings/UserManagement';
 import { EmailTemplates } from '../components/settings/EmailTemplates';
 import { ExtractData } from '../components/settings/ExtractData';
@@ -74,7 +75,7 @@ export function Settings() {
     return 'company';
   };
 
-  const [activeTab, setActiveTab] = useState<'company' | 'users' | 'suppliers' | 'system' | 'financial' | 'gmail' | 'templates' | 'extract' | 'about'>(getDefaultTab());
+  const [activeTab, setActiveTab] = useState<'company' | 'users' | 'suppliers' | 'system' | 'financial' | 'gmail' | 'crm' | 'templates' | 'extract' | 'about'>(getDefaultTab());
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [settings, setSettings] = useState<AppSettings | null>(null);
@@ -753,6 +754,21 @@ export function Settings() {
               )}
               {(isAdmin || isSales) && (
                 <button
+                  onClick={() => setActiveTab('crm')}
+                  className={`px-6 py-3 text-sm font-medium border-b-2 transition ${
+                    activeTab === 'crm'
+                      ? 'border-blue-600 text-blue-600'
+                      : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300'
+                  }`}
+                >
+                  <div className="flex items-center gap-2">
+                    <Mail className="w-4 h-4" />
+                    CRM
+                  </div>
+                </button>
+              )}
+              {(isAdmin || isSales) && (
+                <button
                   onClick={() => setActiveTab('templates')}
                   className={`px-6 py-3 text-sm font-medium border-b-2 transition ${
                     activeTab === 'templates'
@@ -803,6 +819,10 @@ export function Settings() {
                 <GmailSettings />
                 <GmailVisibilityPanel />
               </div>
+            )}
+
+            {activeTab === 'crm' && (
+              <CrmEmailRecipientSettings />
             )}
 
             {activeTab === 'templates' && (

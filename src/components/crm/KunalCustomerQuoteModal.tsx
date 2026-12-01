@@ -13,6 +13,9 @@ import {
 } from '../../utils/emailFormatting';
 import { type CompanySnapshot, FALLBACK_COMPANY } from '../../types/company';
 import { sendPricingWorkflowEmail, type PricingEmailAttachment } from '../../services/pricingEmail';
+import { resolveInquiryReplyContext } from '../../utils/resolveInquiryReplyContext';
+import { mergeCustomerDefaultCc } from '../../utils/gmailReplyAll';
+import { loadCustomerDefaultCc } from '../../services/sourcingRecipients';
 import { getSignedUrlCached } from '../../utils/signedUrlCache';
 import { findBankedDocumentsForProductMake } from '../../services/crm/documentBankService';
 import { CustomerPriceHistoryCard } from '../pricing/CustomerPriceHistoryCard';
@@ -142,6 +145,11 @@ export function KunalCustomerQuoteModal({ isOpen, onClose, inquiry, option, opti
   const [resolvedCustomerId, setResolvedCustomerId] = useState<string | null>(null);
   const [resolvedProductId, setResolvedProductId] = useState<string | null>(null);
   const [bankModalOpen, setBankModalOpen] = useState(false);
+  const [replyThreadMeta, setReplyThreadMeta] = useState<{
+    threadId?: string;
+    inReplyTo?: string;
+    references?: string;
+  }>({});
 
   const handleAttachBankDoc = async (doc: any) => {
     try {
@@ -191,7 +199,7 @@ export function KunalCustomerQuoteModal({ isOpen, onClose, inquiry, option, opti
           .eq('inquiry_id', inquiry.id)
           .order('created_at', { ascending: false }),
         supabase.from('crm_inquiries')
-          .select('customer_id, product_name')
+          .select('customer_id, product_name, source_email_id')
           .eq('id', inquiry.id)
           .maybeSingle(),
       ]);
@@ -225,8 +233,44 @@ export function KunalCustomerQuoteModal({ isOpen, onClose, inquiry, option, opti
       setDocs(Array.from(mergedMap.values()));
       setSelectedDocs(new Set());
       setToEmail(inquiry.contact_email || '');
+      setCcEmail('');
       setSubject(buildSubject(inquiry));
       setBody(buildBody(inquiry, option, options, name, co));
+      setReplyThreadMeta({});
+
+      const [resolvedReply, customerDefaultCc] = await Promise.all([
+        resolveInquiryReplyContext({
+          inquiryId: inquiry.id,
+          sourceEmailId: (inquiry as any).source_email_id || inqResult.data?.source_email_id,
+          fallbackSubject: buildSubject(inquiry),
+        }).catch(() => null),
+        loadCustomerDefaultCc().catch(() => [] as string[]),
+      ]);
+
+      const selfMailboxAliases = ['sales@avira.co.id', 'crm@sapharmajaya.co.id', 'kunal@avira.co.id'];
+
+      if (resolvedReply) {
+        const finalTo = resolvedReply.to.length > 0 ? resolvedReply.to : parseRecipients(inquiry.contact_email || '');
+        const mergedCc = mergeCustomerDefaultCc(finalTo, resolvedReply.cc, customerDefaultCc, selfMailboxAliases);
+        if (resolvedReply.to.length > 0) setToEmail(resolvedReply.to.join(', '));
+        if (mergedCc.length > 0) {
+          setCcEmail(mergedCc.join(', '));
+          setShowCc(true);
+        }
+        if (resolvedReply.subject) setSubject(resolvedReply.subject);
+        setReplyThreadMeta({
+          threadId: resolvedReply.threadId,
+          inReplyTo: resolvedReply.inReplyTo,
+          references: resolvedReply.references,
+        });
+      } else if (customerDefaultCc.length > 0) {
+        const manualTo = parseRecipients(inquiry.contact_email || '');
+        const mergedManualCc = mergeCustomerDefaultCc(manualTo, [], customerDefaultCc, selfMailboxAliases);
+        if (mergedManualCc.length > 0) {
+          setCcEmail(mergedManualCc.join(', '));
+          setShowCc(true);
+        }
+      }
 
       if (inqResult.data?.customer_id) {
         setResolvedCustomerId(inqResult.data.customer_id);
@@ -292,6 +336,10 @@ export function KunalCustomerQuoteModal({ isOpen, onClose, inquiry, option, opti
         isHtml: true,
         senderName: userName,
         attachmentUrls: attachments,
+        inquiryId: inquiry.id,
+        threadId: replyThreadMeta.threadId,
+        inReplyTo: replyThreadMeta.inReplyTo,
+        references: replyThreadMeta.references,
       });
 
       if (!result.success) {

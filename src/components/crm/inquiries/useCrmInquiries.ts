@@ -1,5 +1,10 @@
 import { useState, useEffect, useCallback } from 'react';
 import { supabase } from '../../../lib/supabase';
+import {
+  getJakartaDateBounds,
+  INQUIRY_PAGE_SIZE,
+  type InquiryDateRangePreset,
+} from './inquiryDateRange';
 
 export interface Inquiry {
   id: string;
@@ -17,6 +22,7 @@ export interface Inquiry {
   contact_phone: string | null;
   email_subject: string | null;
   mail_subject?: string | null;
+  source_email_id?: string | null;
   status: string;
   pipeline_status?: string;
   assigned_to?: string | null;
@@ -87,11 +93,40 @@ export interface Inquiry {
   [key: string]: any;
 }
 
-/**
- * Explicit column selection to prevent massive payload over-fetching.
- * Heavy columns like `email_body` and large JSON attachments are excluded
- * from the operational workspace query.
- */
+export interface InquiryKpiCounts {
+  total: number;
+  active: number;
+  needsAttention: number;
+  waitingIndia: number;
+  waitingCustomer: number;
+  priceReady: number;
+  quoteSent: number;
+  followupDue: number;
+  closed: number;
+}
+
+export interface InquiryQueryParams {
+  datePreset: InquiryDateRangePreset;
+  page: number;
+  pageSize: number;
+  search: string;
+  statusFilter: string;
+  assignedTo: string;
+  sortBy: 'inquiry_date' | 'created_at' | 'inquiry_number' | 'company_name' | 'product_name';
+  sortDir: 'asc' | 'desc';
+}
+
+export const DEFAULT_INQUIRY_QUERY_PARAMS: InquiryQueryParams = {
+  datePreset: 'last_7_days',
+  page: 1,
+  pageSize: INQUIRY_PAGE_SIZE,
+  search: '',
+  statusFilter: 'all',
+  assignedTo: 'all',
+  sortBy: 'inquiry_date',
+  sortDir: 'desc',
+};
+
 export const CRM_INQUIRY_SELECT_FIELDS = `
   id, inquiry_number, inquiry_date, product_name, specification, quantity,
   company_name, customer_id, contact_person, contact_email, contact_phone,
@@ -106,19 +141,169 @@ export const CRM_INQUIRY_SELECT_FIELDS = `
   sample_required, sample_sent, sample_sent_at, sample_sent_date, price_required,
   price_quoted, price_quoted_date, price_sent_at, agency_letter_required,
   agency_letter_sent_at, others_required, others_sent_at, mail_subject, email_subject,
-  is_multi_product, has_items, crm_contact_id, kunal_pricing_requested_at,
+  source_email_id, is_multi_product, has_items, crm_contact_id, kunal_pricing_requested_at,
   kunal_pricing_requested_by, kunal_pricing_note, sent_to_india, sent_to_india_at,
   sent_to_india_by, sales_member_id, target_price, estimated_value, quoted_price,
   quoted_currency, accepted_pricing_option_id,
   user_profiles:assigned_to (full_name)
 `;
 
-// Module-level singleton state for zero-duplicate in-flight requests & caching
-let cachedInquiries: Inquiry[] | null = null;
+const KPI_SELECT_FIELDS = `
+  id, status, pipeline_status, quote_sent_at, price_quoted,
+  last_sourcing_sent_at, source_status, price_ready, kunal_price_status,
+  supplier_name, purchase_price, next_follow_up
+`;
+
+export function buildInquiryQueryKey(params: InquiryQueryParams): string {
+  return JSON.stringify([
+    params.datePreset,
+    params.page,
+    params.pageSize,
+    params.search.trim().toLowerCase(),
+    params.statusFilter,
+    params.assignedTo,
+    params.sortBy,
+    params.sortDir,
+  ]);
+}
+
+export function computeKpiCounts(rows: Array<Record<string, any>>): InquiryKpiCounts {
+  const now = Date.now();
+  const tomorrow = now + 86400000;
+  let total = 0;
+  let active = 0;
+  let needsAttention = 0;
+  let waitingIndia = 0;
+  let waitingCustomer = 0;
+  let priceReady = 0;
+  let quoteSent = 0;
+  let followupDue = 0;
+  let closed = 0;
+
+  for (const row of rows) {
+    total++;
+    const stage = String(row.pipeline_status || row.status || 'new').toLowerCase();
+    const isClosed = ['won', 'lost', 'closed'].includes(stage);
+    const isQuoted = Boolean(row.quote_sent_at) || row.price_quoted === true || stage === 'quoted' || stage === 'quote_sent';
+    const isReady = row.price_ready === true || row.kunal_price_status === 'price_received';
+    const hasSupplierSent = Boolean(row.last_sourcing_sent_at) || row.source_status === 'waiting_supplier' || stage === 'sourcing';
+    const isNeedsReview = row.kunal_price_status === 'needs_review' || row.status === 'needs_review';
+    const genuinelyNeedsAction =
+      !isClosed &&
+      (isNeedsReview ||
+        isReady ||
+        (Boolean(row.next_follow_up) && new Date(row.next_follow_up).getTime() <= tomorrow) ||
+        (!row.supplier_name && !row.purchase_price && !hasSupplierSent));
+
+    if (isClosed) {
+      closed++;
+    } else {
+      active++;
+      if (genuinelyNeedsAction) needsAttention++;
+      if (hasSupplierSent || row.source_status === 'waiting_supplier' || stage === 'sourcing' || (!row.supplier_name && !row.purchase_price)) {
+        waitingIndia++;
+      }
+      if (isQuoted) {
+        waitingCustomer++;
+        quoteSent++;
+      }
+      if (isReady && !isQuoted) {
+        priceReady++;
+      }
+      if (row.next_follow_up && new Date(row.next_follow_up).getTime() <= tomorrow) {
+        followupDue++;
+      }
+    }
+  }
+
+  return { total, active, needsAttention, waitingIndia, waitingCustomer, priceReady, quoteSent, followupDue, closed };
+}
+
+function applyBaseFilters(query: any, params: InquiryQueryParams) {
+  const { startDate, endDate } = getJakartaDateBounds(params.datePreset);
+  if (startDate) query = query.gte('inquiry_date', startDate);
+  if (endDate) query = query.lte('inquiry_date', endDate);
+
+  const q = params.search.trim();
+  if (q) {
+    const safeQ = q.replace(/[%_,]/g, ' ').trim();
+    if (safeQ) {
+      query = query.or(
+        `inquiry_number.ilike.%${safeQ}%,company_name.ilike.%${safeQ}%,product_name.ilike.%${safeQ}%,supplier_name.ilike.%${safeQ}%,contact_person.ilike.%${safeQ}%`
+      );
+    }
+  }
+
+  if (params.assignedTo !== 'all') {
+    if (params.assignedTo === 'unassigned') {
+      query = query.is('assigned_to', null);
+    } else {
+      query = query.eq('assigned_to', params.assignedTo);
+    }
+  }
+
+  return query;
+}
+
+function applyStatusFilter(query: any, statusFilter: string) {
+  const tomorrowIso = new Date(Date.now() + 86400000).toISOString();
+  switch (statusFilter) {
+    case 'active':
+      return query.not('pipeline_status', 'in', '(won,lost,closed)');
+    case 'closed':
+      return query.in('pipeline_status', ['won', 'lost', 'closed']);
+    case 'price_ready':
+      return query
+        .not('pipeline_status', 'in', '(won,lost,closed)')
+        .or('price_ready.eq.true,kunal_price_status.eq.price_received')
+        .is('quote_sent_at', null);
+    case 'quote_sent':
+    case 'waiting_customer':
+      return query
+        .not('pipeline_status', 'in', '(won,lost,closed)')
+        .or('quote_sent_at.not.is.null,pipeline_status.eq.quoted');
+    case 'waiting_india':
+    case 'waiting_supplier':
+      return query
+        .not('pipeline_status', 'in', '(won,lost,closed)')
+        .or('source_status.eq.waiting_supplier,pipeline_status.eq.sourcing,and(supplier_name.is.null,purchase_price.is.null)');
+    case 'needs_sourcing':
+      return query
+        .not('pipeline_status', 'in', '(won,lost,closed)')
+        .or('supplier_name.is.null,source_status.eq.needs_sourcing');
+    case 'needs_review':
+      return query.eq('kunal_price_status', 'needs_review');
+    case 'followup_due':
+      return query
+        .not('pipeline_status', 'in', '(won,lost,closed)')
+        .lte('next_follow_up', tomorrowIso);
+    case 'needs_attention':
+    case 'needs_action':
+      return query
+        .not('pipeline_status', 'in', '(won,lost,closed)')
+        .or(`kunal_price_status.eq.needs_review,price_ready.eq.true,next_follow_up.lte.${tomorrowIso},and(supplier_name.is.null,purchase_price.is.null)`);
+    case 'all':
+    default:
+      return query;
+  }
+}
+
+interface QueryCacheEntry {
+  rows: Inquiry[];
+  totalCount: number;
+  kpiCounts: InquiryKpiCounts;
+  fetchedAt: number;
+}
+
+const queryCache = new Map<string, QueryCacheEntry>();
+const inFlightRequests = new Map<string, Promise<Inquiry[]>>();
+let activeParams: InquiryQueryParams = { ...DEFAULT_INQUIRY_QUERY_PARAMS };
+let activeRows: Inquiry[] = [];
+let activeTotalCount: number = 0;
+let activeKpiCounts: InquiryKpiCounts = computeKpiCounts([]);
+let latestRequestSeq = 0;
 let cachedStaffList: Array<{ id: string; full_name: string }> | null = null;
-let inFlightInquiryPromise: Promise<Inquiry[]> | null = null;
 let inFlightStaffPromise: Promise<Array<{ id: string; full_name: string }>> | null = null;
-let lastFetchedAt: number = 0;
 let lastError: string | null = null;
 const subscribers = new Set<() => void>();
 
@@ -132,56 +317,127 @@ function notifySubscribers() {
   });
 }
 
-/**
- * Authoritative inquiry fetcher with in-flight deduplication and cache retention.
- */
-export async function fetchInquiries(options?: { force?: boolean }): Promise<Inquiry[]> {
-  const force = options?.force ?? false;
-  const now = Date.now();
-
-  // Return cached result if fresh and not forced
-  if (!force && cachedInquiries !== null && now - lastFetchedAt < 30_000) {
-    return cachedInquiries;
-  }
-
-  // Deduplicate in-flight requests across concurrent callers (e.g. StrictMode, CRM.tsx + Workspace)
-  if (inFlightInquiryPromise) {
-    return inFlightInquiryPromise;
-  }
-
-  inFlightInquiryPromise = (async () => {
-    try {
-      const { data, error } = await supabase
-        .from('crm_inquiries')
-        .select(CRM_INQUIRY_SELECT_FIELDS)
-        .order('created_at', { ascending: false });
-
-      if (error) {
-        throw error;
-      }
-
-      cachedInquiries = (data as unknown as Inquiry[]) || [];
-      lastFetchedAt = Date.now();
-      lastError = null;
-      notifySubscribers();
-      return cachedInquiries;
-    } catch (err: any) {
-      console.error('[useCrmInquiries] Error loading inquiries:', err);
-      lastError = err?.message || 'Failed to load inquiries';
-      // PRESERVE previous cached inquiries on error so UI does not flash empty or zero counts!
-      notifySubscribers();
-      throw err;
-    } finally {
-      inFlightInquiryPromise = null;
-    }
-  })();
-
-  return inFlightInquiryPromise;
+export function resetInquiriesCacheForTesting(): void {
+  queryCache.clear();
+  inFlightRequests.clear();
+  activeParams = { ...DEFAULT_INQUIRY_QUERY_PARAMS };
+  activeRows = [];
+  activeTotalCount = 0;
+  activeKpiCounts = computeKpiCounts([]);
+  latestRequestSeq = 0;
+  lastError = null;
 }
 
 /**
- * Fetch staff list with caching and in-flight deduplication.
+ * Authoritative inquiry fetcher with full server-side filtering, sorting,
+ * pagination, per-filter-key caching, single-flight deduplication, and stale-response protection.
  */
+export async function fetchInquiries(options?: Partial<InquiryQueryParams> & { force?: boolean }): Promise<Inquiry[]> {
+  const force = options?.force ?? false;
+  const nextParams: InquiryQueryParams = {
+    ...activeParams,
+    ...(options?.datePreset !== undefined ? { datePreset: options.datePreset } : {}),
+    ...(options?.page !== undefined ? { page: Math.max(1, options.page) } : {}),
+    ...(options?.pageSize !== undefined ? { pageSize: options.pageSize } : {}),
+    ...(options?.search !== undefined ? { search: options.search } : {}),
+    ...(options?.statusFilter !== undefined ? { statusFilter: options.statusFilter } : {}),
+    ...(options?.assignedTo !== undefined ? { assignedTo: options.assignedTo } : {}),
+    ...(options?.sortBy !== undefined ? { sortBy: options.sortBy } : {}),
+    ...(options?.sortDir !== undefined ? { sortDir: options.sortDir } : {}),
+  };
+
+  activeParams = nextParams;
+  const queryKey = buildInquiryQueryKey(nextParams);
+  const now = Date.now();
+
+  const cached = queryCache.get(queryKey);
+  if (!force && cached && now - cached.fetchedAt < 30_000) {
+    latestRequestSeq++;
+    activeRows = cached.rows;
+    activeTotalCount = cached.totalCount;
+    activeKpiCounts = cached.kpiCounts;
+    lastError = null;
+    notifySubscribers();
+    return cached.rows;
+  }
+
+  const existingInFlight = inFlightRequests.get(queryKey);
+  if (existingInFlight) {
+    return existingInFlight;
+  }
+
+  const mySeq = ++latestRequestSeq;
+
+  const from = (nextParams.page - 1) * nextParams.pageSize;
+  const to = from + nextParams.pageSize - 1;
+
+  const promise = (async () => {
+    try {
+      let listQuery = applyBaseFilters(
+        supabase.from('crm_inquiries').select(CRM_INQUIRY_SELECT_FIELDS, { count: 'exact' }),
+        nextParams
+      );
+      listQuery = applyStatusFilter(listQuery, nextParams.statusFilter);
+      listQuery = listQuery.order(nextParams.sortBy, { ascending: nextParams.sortDir === 'asc' });
+      if (nextParams.sortBy !== 'created_at') {
+        listQuery = listQuery.order('created_at', { ascending: false });
+      }
+      listQuery = listQuery.range(from, to);
+
+      const { data, count, error } = await listQuery;
+      if (error) throw error;
+
+      const rows = (data as unknown as Inquiry[]) || [];
+      const totalCount = typeof count === 'number' ? count : rows.length;
+
+      // Compute KPI counts across ALL matching rows in the active date/search/staff scope
+      let kpiCounts: InquiryKpiCounts;
+      if (totalCount <= nextParams.pageSize && nextParams.statusFilter === 'all') {
+        kpiCounts = computeKpiCounts(rows);
+      } else {
+        const kpiQuery = applyBaseFilters(
+          supabase.from('crm_inquiries').select(KPI_SELECT_FIELDS),
+          nextParams
+        );
+        const { data: kpiRows } = await kpiQuery;
+        kpiCounts = computeKpiCounts((kpiRows as Array<Record<string, any>>) || rows);
+      }
+
+      const entry: QueryCacheEntry = {
+        rows,
+        totalCount,
+        kpiCounts,
+        fetchedAt: Date.now(),
+      };
+      queryCache.set(queryKey, entry);
+      inFlightRequests.delete(queryKey);
+
+      // Guard against stale responses overwriting a newer filter/page selection
+      if (mySeq === latestRequestSeq) {
+        activeRows = rows;
+        activeTotalCount = totalCount;
+        activeKpiCounts = kpiCounts;
+        lastError = null;
+        notifySubscribers();
+      }
+      return rows;
+    } catch (err: any) {
+      inFlightRequests.delete(queryKey);
+      console.error('[useCrmInquiries] Error loading inquiries:', err);
+      if (mySeq === latestRequestSeq) {
+        lastError = err?.message || 'Failed to load inquiries';
+        notifySubscribers();
+      }
+      throw err;
+    } finally {
+      inFlightRequests.delete(queryKey);
+    }
+  })();
+
+  inFlightRequests.set(queryKey, promise);
+  return promise;
+}
+
 export async function fetchStaffList(options?: { force?: boolean }): Promise<Array<{ id: string; full_name: string }>> {
   if (!options?.force && cachedStaffList !== null) {
     return cachedStaffList;
@@ -198,13 +454,7 @@ export async function fetchStaffList(options?: { force?: boolean }): Promise<Arr
         .order('full_name', { ascending: true });
 
       if (error) throw error;
-      if (Array.isArray(data)) {
-        cachedStaffList = data;
-      } else if (data && typeof data === 'object') {
-        cachedStaffList = [data as any];
-      } else {
-        cachedStaffList = [];
-      }
+      cachedStaffList = Array.isArray(data) ? data : data ? [data as any] : [];
       notifySubscribers();
       return cachedStaffList;
     } catch (err) {
@@ -219,48 +469,47 @@ export async function fetchStaffList(options?: { force?: boolean }): Promise<Arr
 }
 
 export function invalidateInquiriesCache(): void {
-  lastFetchedAt = 0;
+  queryCache.clear();
 }
 
 export function updateCachedInquiry(updated: Partial<Inquiry> & { id: string }): void {
-  if (!cachedInquiries) return;
-  cachedInquiries = cachedInquiries.map((inq) =>
-    inq.id === updated.id ? { ...inq, ...updated } : inq
-  );
+  activeRows = activeRows.map((inq) => (inq.id === updated.id ? { ...inq, ...updated } : inq));
+  for (const [k, entry] of queryCache.entries()) {
+    queryCache.set(k, {
+      ...entry,
+      rows: entry.rows.map((inq) => (inq.id === updated.id ? { ...inq, ...updated } : inq)),
+    });
+  }
   notifySubscribers();
 }
 
-/**
- * Shared React hook for CRM Inquiries data access.
- * Guarantees that only ONE network request is made even when multiple components
- * (or React StrictMode double mounts) request inquiries simultaneously.
- */
 export function useCrmInquiries() {
   const [, setTick] = useState(0);
-  const [loading, setLoading] = useState<boolean>(!cachedInquiries);
+  const [loading, setLoading] = useState<boolean>(activeRows.length === 0);
 
   useEffect(() => {
     let isMounted = true;
     const onChange = () => {
       if (isMounted) {
-        setLoading(Boolean(inFlightInquiryPromise));
+        setLoading(inFlightRequests.size > 0);
         setTick((t) => t + 1);
       }
     };
 
     subscribers.add(onChange);
 
-    // Initial load if not cached or currently fetching
-    if (!cachedInquiries) {
+    const activeKey = buildInquiryQueryKey(activeParams);
+    if (!queryCache.has(activeKey)) {
       setLoading(true);
       fetchInquiries()
         .catch(() => {})
         .finally(() => {
           if (isMounted) setLoading(false);
         });
-    } else if (inFlightInquiryPromise) {
+    } else if (inFlightRequests.has(activeKey)) {
       setLoading(true);
-      inFlightInquiryPromise
+      inFlightRequests
+        .get(activeKey)!
         .catch(() => {})
         .finally(() => {
           if (isMounted) setLoading(false);
@@ -277,11 +526,11 @@ export function useCrmInquiries() {
     };
   }, []);
 
-  const refresh = useCallback(async (opts?: { force?: boolean }) => {
+  const refresh = useCallback(async (opts?: Partial<InquiryQueryParams> & { force?: boolean }) => {
     setLoading(true);
     try {
       await Promise.allSettled([
-        fetchInquiries({ force: opts?.force ?? true }),
+        fetchInquiries({ force: opts?.force ?? true, ...opts }),
         fetchStaffList({ force: opts?.force ?? false }),
       ]);
     } finally {
@@ -289,8 +538,50 @@ export function useCrmInquiries() {
     }
   }, []);
 
+  const setDatePreset = useCallback(async (datePreset: InquiryDateRangePreset) => {
+    setLoading(true);
+    try {
+      await fetchInquiries({ force: true, datePreset, page: 1 });
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  const setPage = useCallback(async (page: number) => {
+    setLoading(true);
+    try {
+      await fetchInquiries({ force: true, page });
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  const setQueryFilters = useCallback(
+    async (partial: Partial<Omit<InquiryQueryParams, 'pageSize'>>) => {
+      setLoading(true);
+      try {
+        await fetchInquiries({ force: true, page: 1, ...partial });
+      } finally {
+        setLoading(false);
+      }
+    },
+    []
+  );
+
+  const totalPages = Math.max(1, Math.ceil(activeTotalCount / activeParams.pageSize));
+
   return {
-    inquiries: cachedInquiries || [],
+    inquiries: activeRows,
+    totalCount: activeTotalCount,
+    kpiCounts: activeKpiCounts,
+    page: activeParams.page,
+    pageSize: activeParams.pageSize,
+    totalPages,
+    datePreset: activeParams.datePreset,
+    queryParams: activeParams,
+    setDatePreset,
+    setPage,
+    setQueryFilters,
     staffList: cachedStaffList || [],
     loading,
     error: lastError,

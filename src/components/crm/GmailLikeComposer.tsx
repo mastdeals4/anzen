@@ -10,6 +10,9 @@ import { buildNormalizedBaseKey, buildUniqueDocumentNames } from '../../utils/do
 import { escapeHtml, buildCompanySignature, buildIndiaRfqEmail, buildIndiaRfqSubject, buildChinaRfqEmail, buildChinaRfqSubject } from '../../utils/emailFormatting';
 import { type CompanySnapshot, FALLBACK_COMPANY } from '../../types/company';
 import { uploadOptimizedFile } from '../../services/storage/uploadOptimizationService';
+import { resolveInquiryReplyContext } from '../../utils/resolveInquiryReplyContext';
+import { mergeCustomerDefaultCc } from '../../utils/gmailReplyAll';
+import { loadCustomerDefaultCc } from '../../services/sourcingRecipients';
 
 interface Inquiry {
   id: string;
@@ -23,6 +26,7 @@ interface Inquiry {
   supplier_name?: string | null;
   supplier_country?: string | null;
   email_subject?: string | null;
+  source_email_id?: string | null;
   mail_subject?: string | null;
   offered_price?: number | null;
   offered_price_currency?: string;
@@ -69,12 +73,15 @@ interface GmailLikeComposerProps {
   mode?: 'price' | 'coa' | 'general' | 'india' | 'china';
   defaultTo?: string;   // overrides inquiry.contact_email (used by india / china mode)
   defaultCc?: string;   // pre-fills CC field (used by india mode)
+  defaultBcc?: string;  // pre-fills BCC field (used by india / china mode)
   replyTo?: {
     email_id: string;
     subject: string;
     from_email: string;
     body: string;
     threadId?: string;
+    inReplyTo?: string;
+    references?: string;
   };
 }
 
@@ -222,7 +229,7 @@ function buildPriceTable(items: Inquiry[]): string {
   </table>`;
 }
 
-export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 'general', defaultTo, defaultCc, replyTo }: GmailLikeComposerProps) {
+export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 'general', defaultTo, defaultCc, defaultBcc, replyTo }: GmailLikeComposerProps) {
   // All inquiries to include (multi-product support)
   const allInquiries = inquiries && inquiries.length > 0 ? inquiries : [inquiry];
 
@@ -249,6 +256,11 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
     activityId?: string | null;
   } | null>(null);
   const [companyCo, setCompanyCo] = useState<CompanySnapshot>(FALLBACK_COMPANY);
+  const [replyThreadMeta, setReplyThreadMeta] = useState<{
+    threadId?: string;
+    inReplyTo?: string;
+    references?: string;
+  }>({});
 
   // CRM docs panel
   const [crmDocs, setCrmDocs] = useState<CrmDoc[]>([]);
@@ -276,6 +288,14 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
     loadTemplates();
     setToEmail(defaultTo ?? inquiry.contact_email ?? '');
     setCcEmail(defaultCc ?? '');
+    setBccEmail(defaultBcc ?? '');
+    setShowCc(Boolean(defaultCc));
+    setShowBcc(Boolean(defaultBcc));
+    setReplyThreadMeta({
+      threadId: replyTo?.threadId || undefined,
+      inReplyTo: replyTo?.inReplyTo || undefined,
+      references: replyTo?.references || undefined,
+    });
     setSelectedCrmDocs(new Set());
     setAttachments([]);
 
@@ -332,7 +352,54 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
     }
 
     const initialiseComposer = async () => {
-      const [userName, docs] = await Promise.all([loadUserInfo(), loadCrmDocs()]);
+      const [userName, docs, resolvedReply, customerDefaultCc] = await Promise.all([
+        loadUserInfo(),
+        loadCrmDocs(),
+        !replyTo && (mode === 'price' || mode === 'coa')
+          ? resolveInquiryReplyContext({
+              inquiryId: inquiry.id,
+              sourceEmailId: inquiry.source_email_id,
+              fallbackSubject: buildSubject(inquiry, mode, replyTo),
+            }).catch(() => null)
+          : Promise.resolve(null),
+        !replyTo && (mode === 'price' || mode === 'coa')
+          ? loadCustomerDefaultCc().catch(() => [] as string[])
+          : Promise.resolve([] as string[]),
+      ]);
+
+      const selfMailboxAliases = ['sales@avira.co.id', 'crm@sapharmajaya.co.id', 'kunal@avira.co.id'];
+
+      if (resolvedReply) {
+        const finalTo = !defaultTo && resolvedReply.to.length > 0
+          ? resolvedReply.to
+          : parseEmailRecipients(defaultTo ?? inquiry.contact_email ?? '');
+        const baseCc = !defaultCc ? resolvedReply.cc : parseEmailRecipients(defaultCc);
+        const mergedCc = mergeCustomerDefaultCc(finalTo, baseCc, customerDefaultCc, selfMailboxAliases);
+
+        if (resolvedReply.to.length > 0 && !defaultTo) {
+          setToEmail(resolvedReply.to.join(', '));
+        }
+        if (mergedCc.length > 0 && !defaultCc) {
+          setCcEmail(mergedCc.join(', '));
+          setShowCc(true);
+        }
+        if (resolvedReply.subject) {
+          setSubject(resolvedReply.subject);
+        }
+        setReplyThreadMeta({
+          threadId: resolvedReply.threadId,
+          inReplyTo: resolvedReply.inReplyTo,
+          references: resolvedReply.references,
+        });
+      } else if (!replyTo && (mode === 'price' || mode === 'coa') && customerDefaultCc.length > 0 && !defaultCc) {
+        const manualTo = parseEmailRecipients(defaultTo ?? inquiry.contact_email ?? '');
+        const mergedManualCc = mergeCustomerDefaultCc(manualTo, [], customerDefaultCc, selfMailboxAliases);
+        if (mergedManualCc.length > 0) {
+          setCcEmail(mergedManualCc.join(', '));
+          setShowCc(true);
+        }
+      }
+
       if (replyTo) {
         const quotedBody = `<br><br><div style="border-left:3px solid #e2e8f0;padding-left:12px;margin-left:8px;color:#64748b"><p><strong>${replyTo.from_email} wrote:</strong></p>${replyTo.body}</div>`;
         logEmailHtmlEvidence('Generated reply body before inserting into editor', quotedBody, { mode, inquiryIds: allInquiries.map(i => i.id) });
@@ -705,7 +772,9 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
             inquiryId: inquiry.id,
             senderName: currentUserName,
             attachmentUrls,
-            threadId: replyTo?.threadId || undefined,
+            threadId: replyThreadMeta.threadId || replyTo?.threadId || undefined,
+            inReplyTo: replyThreadMeta.inReplyTo || replyTo?.inReplyTo || undefined,
+            references: replyThreadMeta.references || replyTo?.references || undefined,
           },
         });
 
@@ -738,6 +807,15 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
         ...uploadedFiles.map(f => f.storagePath),
         ...selectedDocList.map(d => d.storage_path),
       ];
+
+      if (activeDelivery?.messageId || activeDelivery?.threadId) {
+        await supabase.from('email_inquiry_links').insert({
+          gmail_message_id: activeDelivery.messageId,
+          gmail_thread_id: activeDelivery.threadId,
+          inquiry_id: inquiry.id,
+          link_type: mode === 'price' ? 'customer_quote' : 'generic',
+        }).then(() => {}, () => {});
+      }
 
       const { data: campaign, error: campaignError } = await supabase
         .from('bulk_email_campaigns')

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { supabase } from '../../../lib/supabase';
 import { showToast } from '../../ToastNotification';
@@ -127,6 +127,15 @@ export function CrmInquiriesWorkspace({
   // Authoritative shared inquiry & staff loading (single network query with in-flight deduplication)
   const {
     inquiries: rawInquiries,
+    totalCount,
+    kpiCounts: serverKpiCounts,
+    page,
+    pageSize,
+    totalPages,
+    datePreset,
+    setDatePreset,
+    setPage,
+    setQueryFilters,
     staffList,
     loading,
     error,
@@ -224,62 +233,8 @@ export function CrmInquiriesWorkspace({
     }
   }, [initialInquiryId, inquiries]);
 
-  // Dataset-wide KPI Counters across all 357 inquiries
-  const kpis = useMemo(() => {
-    const total = inquiries.length;
-    let active = 0;
-    let needsAttention = 0;
-    let waitingIndia = 0;
-    let waitingCustomer = 0;
-    let priceReady = 0;
-    let quoteSent = 0;
-    let followupDue = 0;
-    let closed = 0;
-
-    const now = Date.now();
-    const tomorrow = now + 86400000;
-
-    for (const inq of inquiries) {
-      const stage = (inq.pipeline_status || inq.status || '').toLowerCase();
-      const isClosed = ['won', 'lost', 'closed'].includes(stage);
-      const isQuoted = Boolean(inq.quote_sent_at) || stage === 'quoted' || stage === 'price_submitted';
-      const isReady = inq.price_ready === true || inq.kunal_price_status === 'price_received';
-
-      if (isClosed) {
-        closed++;
-      } else {
-        active++;
-        if (inq.genuinelyNeedsAction) needsAttention++;
-        if (inq.waitingFor === 'Supplier' || inq.source_status === 'waiting_supplier' || stage === 'sourcing' || (!inq.supplier_name && !inq.purchase_price)) {
-          waitingIndia++;
-        }
-        if (inq.waitingFor === 'Customer' || isQuoted) {
-          waitingCustomer++;
-        }
-        if (isReady && !isQuoted) {
-          priceReady++;
-        }
-        if (isQuoted) {
-          quoteSent++;
-        }
-        if (inq.next_follow_up && new Date(inq.next_follow_up).getTime() <= tomorrow) {
-          followupDue++;
-        }
-      }
-    }
-
-    return {
-      total,
-      active,
-      needsAttention,
-      waitingIndia,
-      waitingCustomer,
-      priceReady,
-      quoteSent,
-      followupDue,
-      closed,
-    };
-  }, [inquiries]);
+  // KPI Counters across ALL matching rows in the active date/search/staff scope (server-backed)
+  const kpis = serverKpiCounts;
 
   // Historical Analytics (contractual tokens: Archive / Historical Inquiries, historicalMetrics, productsCount, customersCount)
   const historicalMetrics = useMemo(() => {
@@ -394,6 +349,7 @@ export function CrmInquiriesWorkspace({
 
   const handleFilterClick = (filter: InquiryFilter) => {
     setQuickFilter(filter);
+    setQueryFilters({ statusFilter: filter }).catch(() => {});
     const newParams = new URLSearchParams(searchParams);
     if (filter === 'all') {
       newParams.delete('filter');
@@ -402,6 +358,19 @@ export function CrmInquiriesWorkspace({
     }
     setSearchParams(newParams, { replace: true });
   };
+
+  const hasMountedFilterRef = useRef(false);
+  useEffect(() => {
+    if (!hasMountedFilterRef.current) {
+      hasMountedFilterRef.current = true;
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setQueryFilters({ search: searchQuery, assignedTo: assignedStaffFilter }).catch(() => {});
+    }, 200);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchQuery, assignedStaffFilter]);
 
   return (
     <div className="space-y-3">
@@ -501,6 +470,27 @@ export function CrmInquiriesWorkspace({
             ))}
           </select>
 
+          <div className="inline-flex rounded-md border border-slate-200 bg-slate-100 p-0.5 text-xs font-medium shrink-0" role="group" aria-label="Inquiry Date Range">
+            {([
+              { id: 'last_7_days', label: 'Last 7 Days' },
+              { id: 'this_month', label: 'This Month' },
+              { id: 'all_history', label: 'All History' },
+            ] as const).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setDatePreset(opt.id)}
+                className={`px-2 py-1 rounded transition ${
+                  datePreset === opt.id
+                    ? 'bg-white text-blue-700 font-semibold shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
           <button
             onClick={loadInquiries}
             disabled={loading}
@@ -566,6 +556,27 @@ export function CrmInquiriesWorkspace({
           <AlertTriangle className="w-6 h-6 mx-auto mb-2 text-red-600" />
           <p className="text-sm font-semibold text-red-800 mb-1">Failed to load inquiries</p>
           <p className="text-xs text-red-600 mb-3">{error}</p>
+          <div className="inline-flex rounded-md border border-slate-200 bg-slate-100 p-0.5 text-xs font-medium shrink-0" role="group" aria-label="Inquiry Date Range">
+            {([
+              { id: 'last_7_days', label: 'Last 7 Days' },
+              { id: 'this_month', label: 'This Month' },
+              { id: 'all_history', label: 'All History' },
+            ] as const).map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                onClick={() => setDatePreset(opt.id)}
+                className={`px-2 py-1 rounded transition ${
+                  datePreset === opt.id
+                    ? 'bg-white text-blue-700 font-semibold shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
           <button
             onClick={loadInquiries}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-red-600 text-white rounded text-xs font-semibold hover:bg-red-700 transition"
@@ -587,15 +598,42 @@ export function CrmInquiriesWorkspace({
           />
         </div>
       ) : (
-        /* Excel-Style Operational Inquiry Workspace (Preserving all 357 rows) */
-        <InquiryTableExcel
-          inquiries={filteredInquiries as any}
-          onRefresh={loadInquiries}
-          canManage={canManage}
-          onAddInquiry={onAddInquiry}
-          onOpenDrawer={handleOpenInquiryDrawer}
-          onOpenCustomer={onOpenCustomer}
-        />
+        /* Excel-Style Operational Inquiry Workspace */
+        <>
+          <InquiryTableExcel
+            inquiries={filteredInquiries as any}
+            onRefresh={loadInquiries}
+            canManage={canManage}
+            onAddInquiry={onAddInquiry}
+            onOpenDrawer={handleOpenInquiryDrawer}
+            onOpenCustomer={onOpenCustomer}
+          />
+          {totalCount > pageSize && (
+            <div className="flex items-center justify-between px-3 py-2 bg-white border border-slate-200 rounded-md text-xs text-slate-600">
+              <span>
+                Showing {(page - 1) * pageSize + 1}–{Math.min(page * pageSize, totalCount)} of {totalCount} inquiries (Page {page} of {totalPages})
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={page <= 1 || loading}
+                  onClick={() => setPage(page - 1)}
+                  className="px-2.5 py-1 border border-slate-300 rounded bg-white hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed font-medium"
+                >
+                  Previous
+                </button>
+                <button
+                  type="button"
+                  disabled={page >= totalPages || loading}
+                  onClick={() => setPage(page + 1)}
+                  className="px-2.5 py-1 border border-slate-300 rounded bg-white hover:bg-slate-50 disabled:opacity-40 disabled:cursor-not-allowed font-medium"
+                >
+                  Next
+                </button>
+              </div>
+            </div>
+          )}
+        </>
       )}
 
       {/* Inquiry Right-Side Drawer Overlay */}

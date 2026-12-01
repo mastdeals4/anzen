@@ -45,6 +45,10 @@ export interface PricingEmailRequest {
   recordThread?: boolean;
   requiredSenderEmail?: string;
   module?: 'crm' | 'pricing';
+  inquiryId?: string;
+  threadId?: string;
+  inReplyTo?: string;
+  references?: string;
 }
 
 export interface PricingEmailResult {
@@ -109,6 +113,10 @@ export async function sendPricingWorkflowEmail(req: PricingEmailRequest): Promis
         body: req.body,
         senderName: req.senderName || '',
         isHtml: req.isHtml ?? true,
+        inquiryId: req.inquiryId || undefined,
+        threadId: req.threadId || undefined,
+        inReplyTo: req.inReplyTo || undefined,
+        references: req.references || undefined,
         attachmentUrls: (req.attachmentUrls || []).map(a => ({
           url: a.url,
           storagePath: a.storagePath,

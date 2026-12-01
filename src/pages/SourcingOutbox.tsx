@@ -376,6 +376,7 @@ export function SourcingOutbox() {
   const [crmComposerRows, setCrmComposerRows] = useState<Inquiry[]>([]);
   const [crmComposerDefaultTo, setCrmComposerDefaultTo] = useState('');
   const [crmComposerDefaultCc, setCrmComposerDefaultCc] = useState('');
+  const [crmComposerDefaultBcc, setCrmComposerDefaultBcc] = useState('');
 
   useEffect(() => {
     supabase
@@ -1221,7 +1222,8 @@ export function SourcingOutbox() {
     }
     setCrmComposerRows(indiaSelected);
     setCrmComposerDefaultTo(recipients.to.join(', '));
-    setCrmComposerDefaultCc(recipients.cc.length > 0 ? recipients.cc.join(', ') : 'devansh@shubham.co.in');
+    setCrmComposerDefaultCc(recipients.cc.join(', '));
+    setCrmComposerDefaultBcc(recipients.bcc.join(', '));
     setCrmComposerMode('india');
     setCrmComposerOpen(true);
   };
@@ -1245,6 +1247,7 @@ export function SourcingOutbox() {
     setCrmComposerRows(chinaSelected);
     setCrmComposerDefaultTo(recipients.to.join(', '));
     setCrmComposerDefaultCc(recipients.cc.join(', '));
+    setCrmComposerDefaultBcc(recipients.bcc.join(', '));
     setCrmComposerMode('china');
     setCrmComposerOpen(true);
   };
@@ -2301,6 +2304,7 @@ export function SourcingOutbox() {
             mode={crmComposerMode}
             defaultTo={crmComposerDefaultTo}
             defaultCc={crmComposerDefaultCc}
+            defaultBcc={crmComposerDefaultBcc}
           />
         )}
       </div>

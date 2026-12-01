@@ -221,6 +221,7 @@ export function InquiryTableExcel({
   const [emailMode, setEmailMode] = useState<'price' | 'coa' | 'general' | 'india' | 'china'>('general');
   const [indiaDefaultTo, setIndiaDefaultTo] = useState('');
   const [indiaDefaultCc, setIndiaDefaultCc] = useState('');
+  const [indiaDefaultBcc, setIndiaDefaultBcc] = useState('');
   const [logCallModalOpen, setLogCallModalOpen] = useState(false);
   const [callNotes, setCallNotes] = useState('');
   const [followUpModalOpen, setFollowUpModalOpen] = useState(false);
@@ -1885,7 +1886,8 @@ export function InquiryTableExcel({
     setSelectedInquiryForEmail(indiaSelected[0]);
     setSelectedInquiriesForEmail(expandedRows);
     setIndiaDefaultTo(recipients.to.join(', '));
-    setIndiaDefaultCc(recipients.cc.length > 0 ? recipients.cc.join(', ') : 'devansh@shubham.co.in');
+    setIndiaDefaultCc(recipients.cc.join(', '));
+    setIndiaDefaultBcc(recipients.bcc.join(', '));
     setEmailMode('india');
     setEmailModalOpen(true);
   };
@@ -1930,6 +1932,7 @@ export function InquiryTableExcel({
     setSelectedInquiriesForEmail(expandedRows);
     setIndiaDefaultTo(recipients.to.join(', '));
     setIndiaDefaultCc(recipients.cc.join(', '));
+    setIndiaDefaultBcc(recipients.bcc.join(', '));
     setEmailMode('china');
     setEmailModalOpen(true);
   };
@@ -3769,7 +3772,8 @@ export function InquiryTableExcel({
           }
           mode={emailMode}
           defaultTo={(emailMode === 'india' || emailMode === 'china') ? indiaDefaultTo : undefined}
-          defaultCc={emailMode === 'india' ? indiaDefaultCc : undefined}
+          defaultCc={(emailMode === 'india' || emailMode === 'china') ? indiaDefaultCc : undefined}
+          defaultBcc={(emailMode === 'india' || emailMode === 'china') ? indiaDefaultBcc : undefined}
         />
       )}
 

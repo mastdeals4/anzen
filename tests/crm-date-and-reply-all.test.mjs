@@ -1,0 +1,86 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import ts from 'typescript';
+import fs from 'node:fs';
+import path from 'node:path';
+
+async function loadTsModule(relPath) {
+  const abs = path.resolve(relPath);
+  const src = fs.readFileSync(abs, 'utf8');
+  const transpiled = ts.transpileModule(src, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  return import(`data:text/javascript;base64,${Buffer.from(transpiled).toString('base64')}`);
+}
+
+test('Asia/Jakarta date bounds handle midnight UTC+7 boundaries and presets', async () => {
+  const { getJakartaDateBounds } = await loadTsModule('src/components/crm/inquiries/inquiryDateRange.ts');
+
+  // 2026-12-01T16:59:59Z = 2026-12-01 23:59:59 Asia/Jakarta
+  const beforeMidnight = new Date('2026-12-01T16:59:59.000Z');
+  assert.deepEqual(getJakartaDateBounds('last_7_days', beforeMidnight), {
+    startDate: '2026-11-25',
+    endDate: '2026-12-01',
+  });
+  assert.deepEqual(getJakartaDateBounds('this_month', beforeMidnight), {
+    startDate: '2026-12-01',
+    endDate: '2026-12-01',
+  });
+
+  // 2026-12-01T17:00:00Z = 2026-12-02 00:00:00 Asia/Jakarta
+  const atMidnight = new Date('2026-12-01T17:00:00.000Z');
+  assert.deepEqual(getJakartaDateBounds('last_7_days', atMidnight), {
+    startDate: '2026-11-26',
+    endDate: '2026-12-02',
+  });
+  assert.deepEqual(getJakartaDateBounds('this_month', atMidnight), {
+    startDate: '2026-12-01',
+    endDate: '2026-12-02',
+  });
+  assert.deepEqual(getJakartaDateBounds('all_history', atMidnight), {
+    startDate: null,
+    endDate: null,
+  });
+});
+
+test('computeGmailReplyAllRecipients handles Reply-To, multiple To/CC, self aliases, duplicates, and excludes BCC', async () => {
+  const { computeGmailReplyAllRecipients, buildReplySubject, buildReplyHeaders } = await loadTsModule('src/utils/gmailReplyAll.ts');
+
+  const res = computeGmailReplyAllRecipients({
+    from: 'Ms Wulan <wulan@kalbe.co.id>',
+    replyTo: 'procurement@kalbe.co.id',
+    to: 'Sales Avira <sales@avira.co.id>, buyer2@kalbe.co.id',
+    cc: 'WULAN@kalbe.co.id, finance@kalbe.co.id, crm@sapharmajaya.co.id, finance@kalbe.co.id',
+    selfEmails: ['sales@avira.co.id', 'crm@sapharmajaya.co.id', 'kunal@avira.co.id'],
+  });
+
+  assert.deepEqual(res.to, ['procurement@kalbe.co.id']);
+  assert.deepEqual(res.cc, ['buyer2@kalbe.co.id', 'WULAN@kalbe.co.id', 'finance@kalbe.co.id']);
+
+  assert.equal(buildReplySubject('RFQ Oxomemazine 50 kg', 'Fallback'), 'Re: RFQ Oxomemazine 50 kg');
+  assert.equal(buildReplySubject('Re: RFQ Oxomemazine 50 kg', 'Fallback'), 'Re: RFQ Oxomemazine 50 kg');
+
+  const headers = buildReplyHeaders('<msg-2@mail.gmail.com>', '<msg-1@mail.gmail.com>');
+  assert.equal(headers.inReplyTo, '<msg-2@mail.gmail.com>');
+  assert.equal(headers.references, '<msg-1@mail.gmail.com> <msg-2@mail.gmail.com>');
+});
+
+test('mergeCustomerDefaultCc skips duplicates in To/CC and self aliases (case-insensitive)', async () => {
+  const { mergeCustomerDefaultCc } = await loadTsModule('src/utils/gmailReplyAll.ts');
+
+  const mergedReply = mergeCustomerDefaultCc(
+    ['buyer@kalbe.co.id'],
+    ['ops@kalbe.co.id'],
+    ['BUYER@kalbe.co.id', 'ops@kalbe.co.id', 'sales@avira.co.id', 'manager@avira.co.id', 'Manager@Avira.co.id'],
+    ['sales@avira.co.id', 'crm@sapharmajaya.co.id']
+  );
+  assert.deepEqual(mergedReply, ['ops@kalbe.co.id', 'manager@avira.co.id']);
+
+  const mergedManual = mergeCustomerDefaultCc(
+    ['manual@kalbe.co.id'],
+    [],
+    ['manager@avira.co.id', 'director@avira.co.id', 'manual@kalbe.co.id'],
+    ['sales@avira.co.id']
+  );
+  assert.deepEqual(mergedManual, ['manager@avira.co.id', 'director@avira.co.id']);
+});

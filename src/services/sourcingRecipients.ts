@@ -1,13 +1,14 @@
 import { supabase } from '../lib/supabase';
 
 /**
- * Sourcing recipients are managed in sourcing_email_recipients.
+ * Sourcing & CRM email recipients are managed in sourcing_email_recipients.
  */
 
 export type SourcingRoute = 'india' | 'china' | 'local';
+export type EmailRecipientRoute = SourcingRoute | 'customer';
 
 export interface RouteRecipients {
-  route: SourcingRoute;
+  route: EmailRecipientRoute;
   to: string[];
   cc: string[];
   bcc: string[];
@@ -19,9 +20,23 @@ export function isValidEmail(value: string): boolean {
   return EMAIL_RE.test(value.trim());
 }
 
-export function recipientConfigurationError(route: SourcingRoute): string {
+export function normalizeUniqueEmails(values: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of values) {
+    const email = (raw || '').trim();
+    if (!isValidEmail(email)) continue;
+    const lower = email.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    out.push(email);
+  }
+  return out;
+}
+
+export function recipientConfigurationError(route: EmailRecipientRoute): string {
   const routeLabel = route.charAt(0).toUpperCase() + route.slice(1);
-  return `${routeLabel} sourcing recipients are not configured. Ask an admin or manager to configure them in Sourcing Outbox.`;
+  return `${routeLabel} email recipients are not configured. Ask an admin or manager to configure them in Settings > CRM.`;
 }
 
 export const DEFAULT_INDIA_TO = [
@@ -31,39 +46,37 @@ export const DEFAULT_INDIA_TO = [
   'devansh@shubham.co.in',
 ];
 
-function emptyRecipients(route: SourcingRoute): RouteRecipients {
+function emptyRecipients(route: EmailRecipientRoute): RouteRecipients {
   if (route === 'india') {
     return { route: 'india', to: [...DEFAULT_INDIA_TO], cc: [], bcc: [] };
   }
   return { route, to: [], cc: [], bcc: [] };
 }
 
-export async function loadAllRouteRecipients(): Promise<Record<SourcingRoute, RouteRecipients>> {
-  const blank: Record<SourcingRoute, RouteRecipients> = {
+export async function loadAllRouteRecipients(): Promise<Record<EmailRecipientRoute, RouteRecipients>> {
+  const blank: Record<EmailRecipientRoute, RouteRecipients> = {
     india: emptyRecipients('india'),
     china: emptyRecipients('china'),
     local: emptyRecipients('local'),
+    customer: emptyRecipients('customer'),
   };
   try {
     const { data, error } = await supabase
       .from('sourcing_email_recipients')
       .select('route,to_emails,cc_emails,bcc_emails');
     if (error || !data) return blank;
-    for (const r of data as Array<{ route: SourcingRoute; to_emails: string[] | null; cc_emails: string[] | null; bcc_emails: string[] | null }>) {
-      if (r.route === 'india' || r.route === 'china' || r.route === 'local') {
-        const toList = (r.to_emails || []).filter(isValidEmail);
-        if (r.route === 'india') {
-          for (const email of DEFAULT_INDIA_TO) {
-            if (!toList.some(e => e.toLowerCase() === email.toLowerCase())) {
-              toList.push(email);
-            }
-          }
-        }
+    for (const r of data as Array<{
+      route: EmailRecipientRoute;
+      to_emails: string[] | null;
+      cc_emails: string[] | null;
+      bcc_emails: string[] | null;
+    }>) {
+      if (r.route === 'india' || r.route === 'china' || r.route === 'local' || r.route === 'customer') {
         blank[r.route] = {
           route: r.route,
-          to: toList,
-          cc: (r.cc_emails || []).filter(isValidEmail),
-          bcc: (r.bcc_emails || []).filter(isValidEmail),
+          to: normalizeUniqueEmails(r.to_emails || []),
+          cc: normalizeUniqueEmails(r.cc_emails || []),
+          bcc: normalizeUniqueEmails(r.bcc_emails || []),
         };
       }
     }
@@ -73,18 +86,38 @@ export async function loadAllRouteRecipients(): Promise<Record<SourcingRoute, Ro
   }
 }
 
-export async function saveRouteRecipients(rec: RouteRecipients, actorId: string | null = null): Promise<{ ok: boolean; error?: string }> {
+export async function loadCustomerDefaultCc(): Promise<string[]> {
+  try {
+    const { data, error } = await supabase
+      .from('sourcing_email_recipients')
+      .select('cc_emails')
+      .eq('route', 'customer')
+      .maybeSingle();
+    if (error || !data) return [];
+    return normalizeUniqueEmails((data as { cc_emails?: string[] | null }).cc_emails || []);
+  } catch {
+    return [];
+  }
+}
+
+export async function saveRouteRecipients(
+  rec: RouteRecipients,
+  actorId: string | null = null
+): Promise<{ ok: boolean; error?: string }> {
   try {
     const { error } = await supabase
       .from('sourcing_email_recipients')
-      .upsert({
-        route: rec.route,
-        to_emails: rec.to.filter(isValidEmail),
-        cc_emails: rec.cc.filter(isValidEmail),
-        bcc_emails: rec.bcc.filter(isValidEmail),
-        updated_by: actorId,
-        updated_at: new Date().toISOString(),
-      }, { onConflict: 'route' });
+      .upsert(
+        {
+          route: rec.route,
+          to_emails: normalizeUniqueEmails(rec.to),
+          cc_emails: normalizeUniqueEmails(rec.cc),
+          bcc_emails: normalizeUniqueEmails(rec.bcc),
+          updated_by: actorId,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'route' }
+      );
     if (error) return { ok: false, error: error.message };
     return { ok: true };
   } catch (err) {
