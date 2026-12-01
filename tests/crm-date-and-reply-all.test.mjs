@@ -193,3 +193,52 @@ test('selectVerifiedGmailCandidate handles single match, ambiguous threads, and 
   );
   assert.deepEqual(missing, { status: 'not_found' });
 });
+
+test('gmailInboxFormatting formats Asia/Jakarta timestamps, builds archived-aware search queries, and deduplicates paginated pages', async () => {
+  const {
+    parseEmailParticipant,
+    parseEmailParticipantList,
+    formatJakartaDateTime,
+    buildGmailSearchQuery,
+    mergePaginatedConversations,
+  } = await loadTsModule('src/utils/gmailInboxFormatting.ts');
+
+  const p = parseEmailParticipant('Maria Monica <purchasing.bahanaktif@erela.id>');
+  assert.deepEqual(p, {
+    name: 'Maria Monica',
+    email: 'purchasing.bahanaktif@erela.id',
+    display: 'Maria Monica <purchasing.bahanaktif@erela.id>',
+  });
+
+  const list = parseEmailParticipantList(
+    '"Operations, PT SAPJ" <ops@sapharmajaya.co.id>, accounts@avira.co.id, accounts@avira.co.id'
+  );
+  assert.equal(list.length, 2);
+  assert.equal(list[0].email, 'ops@sapharmajaya.co.id');
+  assert.equal(list[1].email, 'accounts@avira.co.id');
+
+  // 2026-11-27T09:28:12Z -> 27 Nov 2026, 16:28 WIB
+  assert.equal(formatJakartaDateTime('2026-11-27T09:28:12.000Z'), '27 Nov 2026, 16:28 WIB');
+
+  assert.equal(buildGmailSearchQuery('', 'inbox', false), 'in:inbox');
+  assert.equal(buildGmailSearchQuery('', 'sent', false), 'in:sent');
+  assert.equal(buildGmailSearchQuery('Oxomemazine', 'inbox', true), 'Oxomemazine');
+  assert.equal(buildGmailSearchQuery('Oxomemazine', 'sent', true), 'in:sent (Oxomemazine)');
+
+  const page1 = [
+    { id: 'email-m1', gmailMessageId: 'm1', timestamp: '2026-12-01T10:00:00Z' },
+    { id: 'email-m2', gmailMessageId: 'm2', timestamp: '2026-11-29T10:00:00Z' },
+  ];
+  const page2 = [
+    { id: 'email-m2', gmailMessageId: 'm2', timestamp: '2026-11-29T10:00:00Z' },
+    { id: 'email-m3', gmailMessageId: 'm3', timestamp: '2026-11-20T10:00:00Z' },
+  ];
+  const page3 = [
+    { id: 'email-m4', gmailMessageId: 'm4', timestamp: '2026-11-05T10:00:00Z' },
+  ];
+  const merged = mergePaginatedConversations(mergePaginatedConversations(page1, page2), page3);
+  assert.deepEqual(
+    merged.map((m) => m.gmailMessageId),
+    ['m1', 'm2', 'm3', 'm4']
+  );
+});

@@ -96,19 +96,46 @@ function getAttachments(payload: any): Array<{ filename: string; mimeType: strin
   return out;
 }
 
+function parseSingleAddress(raw: string): { name: string; email: string } {
+  const value = (raw || "").trim();
+  const match = value.match(/^(.*?)\s*<([^<>@\s]+@[^<>@\s]+)>$/);
+  if (!match) return { name: "", email: value };
+  return {
+    name: match[1].replace(/^["']|["']$/g, "").trim(),
+    email: match[2].trim(),
+  };
+}
+
 function safeMessage(message: any, matchedInquiryId: string | null) {
   const headers = message.payload?.headers || [];
   const attachments = getAttachments(message.payload);
+  const rawFrom = getHeader(headers, "from");
+  const parsedFrom = parseSingleAddress(rawFrom);
+  const rawTo = getHeader(headers, "to");
+  const rawCc = getHeader(headers, "cc");
+  const rawBcc = getHeader(headers, "bcc");
+  const rawReplyTo = getHeader(headers, "reply-to");
+  const labels = message.labelIds || [];
+  const internalDateMs = message.internalDate ? Number(message.internalDate) : null;
+
   return {
     messageId: message.id,
     threadId: message.threadId,
-    from: getHeader(headers, "from"),
-    to: getHeader(headers, "to"),
+    from: rawFrom,
+    fromName: parsedFrom.name || parsedFrom.email,
+    fromEmail: parsedFrom.email,
+    to: rawTo,
+    toEmail: rawTo,
+    cc: rawCc,
+    bcc: rawBcc,
+    replyTo: rawReplyTo,
     subject: getHeader(headers, "subject") || "(No Subject)",
-    date: getHeader(headers, "date") || (message.internalDate ? new Date(Number(message.internalDate)).toISOString() : null),
+    date: internalDateMs ? new Date(internalDateMs).toISOString() : (getHeader(headers, "date") || null),
+    internalDateMs,
     snippet: message.snippet || "",
     hasAttachments: attachments.length > 0,
-    labels: message.labelIds || [],
+    isUnread: labels.includes("UNREAD"),
+    labels,
     matchedInquiryId,
   };
 }
@@ -206,15 +233,26 @@ Deno.serve(async (req: Request) => {
 
     let matched = new Map<string, string | null>();
     if (ids.length > 0) {
-      const { data: linked } = await supabase
-        .from("crm_email_inbox")
-        .select("message_id,converted_to_inquiry")
-        .in("message_id", ids);
+      const [{ data: linked }, { data: inquiryLinks }] = await Promise.all([
+        supabase
+          .from("crm_email_inbox")
+          .select("message_id,converted_to_inquiry")
+          .in("message_id", ids),
+        supabase
+          .from("email_inquiry_links")
+          .select("gmail_message_id,inquiry_id")
+          .in("gmail_message_id", ids),
+      ]);
       matched = new Map((linked || []).map((row: any) => [row.message_id, row.converted_to_inquiry || null]));
+      for (const row of inquiryLinks || []) {
+        if (row.gmail_message_id && row.inquiry_id && !matched.get(row.gmail_message_id)) {
+          matched.set(row.gmail_message_id, row.inquiry_id);
+        }
+      }
     }
 
     const messages = await Promise.all(ids.map(async (id: string) => {
-      const msgUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(id)}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Subject&metadataHeaders=Date`;
+      const msgUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(id)}?format=metadata&metadataHeaders=From&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=Bcc&metadataHeaders=Reply-To&metadataHeaders=Subject&metadataHeaders=Date`;
       const response = await fetch(msgUrl, { headers: { Authorization: `Bearer ${accessToken}` } });
       if (!response.ok) return null;
       const message = await response.json();
@@ -225,6 +263,7 @@ Deno.serve(async (req: Request) => {
       success: true,
       emailAddress: connection.email_address,
       nextPageToken: listData.nextPageToken || null,
+      resultSizeEstimate: listData.resultSizeEstimate ?? null,
       messages: messages.filter(Boolean),
     });
   } catch (error) {

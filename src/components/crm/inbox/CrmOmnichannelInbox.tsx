@@ -54,6 +54,12 @@ import {
 } from './QuickActionModals';
 import { PhoneMatchingService, PhoneMatchCandidate } from '../../../services/crm/phoneMatchingService';
 import { ProductDocumentItem } from '../../../services/crm/erpCommunicationsService';
+import {
+  buildGmailSearchQuery,
+  formatJakartaDateTime,
+  mergePaginatedConversations,
+  parseEmailParticipant,
+} from '../../../utils/gmailInboxFormatting';
 
 export type ChannelFilter = 'all' | 'email' | 'whatsapp' | 'unlinked';
 export type ActiveMailbox = 'sales@avira.co.id' | 'kunal@avira.co.id';
@@ -65,6 +71,10 @@ export interface InboxConversation {
   senderName: string;
   senderAddress: string;
   recipientAddress?: string;
+  ccAddress?: string;
+  bccAddress?: string;
+  replyToAddress?: string;
+  hasAttachments?: boolean;
   subject: string;
   snippet: string;
   timestamp: string;
@@ -98,7 +108,10 @@ export interface ThreadMessage {
   from: string;
   to?: string;
   cc?: string;
+  bcc?: string;
+  replyTo?: string;
   date: string | null;
+  internalDateMs?: number | null;
   subject?: string;
   body: string;
   bodyHtml?: string;
@@ -178,6 +191,9 @@ export function CrmOmnichannelInbox({
   );
 
   const [searchQuery, setSearchQuery] = useState('');
+  const [activeGmailSearch, setActiveGmailSearch] = useState('');
+  const [gmailNextPageToken, setGmailNextPageToken] = useState<string | null>(null);
+  const [loadingMoreGmail, setLoadingMoreGmail] = useState(false);
   const [loadingList, setLoadingList] = useState(true);
   const [listError, setListError] = useState<string | null>(null);
 
@@ -412,7 +428,8 @@ export function CrmOmnichannelInbox({
             fromEmail,
             fromName,
             id: conv.gmailMessageId || conv.id,
-          },
+            threadId: conv.gmailThreadId,
+          } as any,
           parsedResult
         );
       }
@@ -427,71 +444,123 @@ export function CrmOmnichannelInbox({
     }
   };
 
+  const fetchGmailPage = async (opts: {
+    searchText?: string;
+    pageToken?: string | null;
+  }): Promise<{ items: InboxConversation[]; nextPageToken: string | null }> => {
+    const trimmedSearch = (opts.searchText ?? activeGmailSearch).trim();
+    const isSearchMode = trimmedSearch.length > 0;
+    const gmailQuery = buildGmailSearchQuery(trimmedSearch, folderFilter, isSearchMode);
+
+    const { data: gmailData, error: gmailError } = await supabase.functions.invoke(
+      'gmail-inbox-list',
+      {
+        body: {
+          account: activeMailbox === 'kunal@avira.co.id' ? 'pricing' : 'crm',
+          emailAddress: activeMailbox,
+          query: gmailQuery,
+          maxResults: 30,
+          pageToken: opts.pageToken || undefined,
+        },
+      }
+    );
+
+    if (gmailError || !gmailData?.success || !Array.isArray(gmailData.messages)) {
+      return { items: [], nextPageToken: null };
+    }
+
+    const messageIds = gmailData.messages.map((m: any) => m.messageId).filter(Boolean);
+    const linkMap = new Map<string, any>();
+
+    if (messageIds.length > 0) {
+      const [{ data: linkedReviews }, { data: directLinks }] = await Promise.all([
+        supabase
+          .from('kunal_ai_email_reviews')
+          .select(
+            'gmail_message_id, matched_inquiry_id, crm_inquiries:matched_inquiry_id(id, inquiry_number, product_name, company_name, customer_id)'
+          )
+          .in('gmail_message_id', messageIds),
+        supabase
+          .from('email_inquiry_links')
+          .select(
+            'gmail_message_id, inquiry_id, crm_inquiries:inquiry_id(id, inquiry_number, product_name, company_name, customer_id)'
+          )
+          .in('gmail_message_id', messageIds),
+      ]);
+
+      (linkedReviews || []).forEach((r: any) => {
+        if (r.gmail_message_id && r.crm_inquiries) {
+          linkMap.set(r.gmail_message_id, r.crm_inquiries);
+        }
+      });
+      (directLinks || []).forEach((r: any) => {
+        if (r.gmail_message_id && r.crm_inquiries && !linkMap.has(r.gmail_message_id)) {
+          linkMap.set(r.gmail_message_id, r.crm_inquiries);
+        }
+      });
+    }
+
+    const mapped: InboxConversation[] = [];
+    for (const m of gmailData.messages) {
+      const inq = linkMap.get(m.messageId);
+      const parsedFrom = parseEmailParticipant(m.from || '');
+      const senderName = m.fromName || parsedFrom.name || parsedFrom.email || m.from || '(Unknown Sender)';
+      const senderAddress = m.fromEmail || parsedFrom.email || '';
+      const labels: string[] = Array.isArray(m.labels) ? m.labels : [];
+      const isOutbound =
+        folderFilter === 'sent' ||
+        labels.includes('SENT') ||
+        senderAddress.toLowerCase() === activeMailbox.toLowerCase();
+
+      mapped.push({
+        id: `email-${m.messageId || m.threadId}`,
+        channel: 'email',
+        direction: isOutbound ? 'outbound' : 'inbound',
+        mailboxAccount: activeMailbox,
+        senderName,
+        senderAddress,
+        recipientAddress: m.to || m.toEmail || '',
+        ccAddress: m.cc || '',
+        bccAddress: m.bcc || '',
+        replyToAddress: m.replyTo || '',
+        hasAttachments: Boolean(m.hasAttachments),
+        subject: m.subject || '(No Subject)',
+        snippet: m.snippet || '',
+        timestamp: m.date || new Date().toISOString(),
+        unread: m.isUnread ?? labels.includes('UNREAD'),
+        needsAction: false,
+        inquiryId: inq ? inq.id : null,
+        inquiryNumber: inq ? inq.inquiry_number : null,
+        productName: inq ? inq.product_name : null,
+        customerName: inq ? inq.company_name : null,
+        customerId: inq ? inq.customer_id : null,
+        gmailMessageId: m.messageId,
+        gmailThreadId: m.threadId,
+      });
+    }
+
+    return {
+      items: mapped,
+      nextPageToken: gmailData.nextPageToken || null,
+    };
+  };
+
   // Load conversations list
-  const loadConversations = async () => {
+  const loadConversations = async (overrideSearch?: string) => {
     setLoadingList(true);
     setListError(null);
+    const effectiveSearch = overrideSearch !== undefined ? overrideSearch : activeGmailSearch;
     try {
       const items: InboxConversation[] = [];
 
       // 1. Fetch Email conversations from Gmail API via edge function based on activeMailbox & folder
       try {
-        const gmailQuery = folderFilter === 'sent' ? 'in:sent' : 'in:inbox';
-        const { data: gmailData, error: gmailError } = await supabase.functions.invoke(
-          'gmail-inbox-list',
-          {
-            body: {
-              account: activeMailbox === 'kunal@avira.co.id' ? 'pricing' : 'crm',
-              emailAddress: activeMailbox,
-              query: gmailQuery,
-              maxResults: 40,
-            },
-          }
-        );
-
-        if (!gmailError && gmailData?.success && Array.isArray(gmailData.messages)) {
-          const messageIds = gmailData.messages.map((m: any) => m.messageId).filter(Boolean);
-          const { data: linkedReviews } = await supabase
-            .from('kunal_ai_email_reviews')
-            .select(
-              'gmail_message_id, matched_inquiry_id, crm_inquiries:matched_inquiry_id(id, inquiry_number, product_name, company_name, customer_id)'
-            )
-            .in('gmail_message_id', messageIds);
-
-          const linkMap = new Map();
-          (linkedReviews || []).forEach((r: any) => {
-            if (r.gmail_message_id && r.crm_inquiries) {
-              linkMap.set(r.gmail_message_id, r.crm_inquiries);
-            }
-          });
-
-          for (const m of gmailData.messages) {
-            const inq = linkMap.get(m.messageId);
-            items.push({
-              id: `email-${m.messageId || m.threadId}`,
-              channel: 'email',
-              direction: folderFilter === 'sent' ? 'outbound' : 'inbound',
-              mailboxAccount: activeMailbox,
-              senderName: m.fromName || m.fromEmail || '',
-              senderAddress: m.fromEmail || '',
-              recipientAddress: m.toEmail || '',
-              subject: m.subject || '(No Subject)',
-              snippet: m.snippet || '',
-              timestamp: m.date || new Date().toISOString(),
-              unread: m.isUnread ?? false,
-              needsAction: false,
-              inquiryId: inq ? inq.id : null,
-              inquiryNumber: inq ? inq.inquiry_number : null,
-              productName: inq ? inq.product_name : null,
-              customerName: inq ? inq.company_name : null,
-              customerId: inq ? inq.customer_id : null,
-              gmailMessageId: m.messageId,
-              gmailThreadId: m.threadId,
-            });
-          }
-        }
+        const gmailPage = await fetchGmailPage({ searchText: effectiveSearch, pageToken: null });
+        items.push(...gmailPage.items);
+        setGmailNextPageToken(gmailPage.nextPageToken);
       } catch (gErr) {
         console.warn('[CrmOmnichannelInbox] Gmail fetch notice:', gErr);
+        setGmailNextPageToken(null);
       }
 
       // 2. Fetch WhatsApp & Canonical ERP conversations from enquiry_conversations
@@ -679,6 +748,31 @@ export function CrmOmnichannelInbox({
     }
   };
 
+  const loadOlderGmail = async () => {
+    if (!gmailNextPageToken || loadingMoreGmail || loadingList) return;
+    setLoadingMoreGmail(true);
+    try {
+      const nextPage = await fetchGmailPage({
+        searchText: activeGmailSearch,
+        pageToken: gmailNextPageToken,
+      });
+      setGmailNextPageToken(nextPage.nextPageToken);
+      if (nextPage.items.length > 0) {
+        setConversations((prev) => mergePaginatedConversations(prev, nextPage.items));
+      }
+    } catch (err) {
+      console.warn('[CrmOmnichannelInbox] Load older Gmail failed:', err);
+    } finally {
+      setLoadingMoreGmail(false);
+    }
+  };
+
+  const handleRunGmailSearch = async (queryValue?: string) => {
+    const trimmed = (queryValue ?? searchQuery).trim();
+    setActiveGmailSearch(trimmed);
+    await loadConversations(trimmed);
+  };
+
   useEffect(() => {
     loadConversations();
   }, [activeMailbox, folderFilter]);
@@ -731,7 +825,7 @@ export function CrmOmnichannelInbox({
         return false;
       }
 
-      if (c.channel === 'email') {
+      if (c.channel === 'email' && !activeGmailSearch) {
         if (folderFilter === 'inbox' && c.direction === 'outbound') return false;
         if (folderFilter === 'sent' && c.direction !== 'outbound') return false;
       }
@@ -741,10 +835,16 @@ export function CrmOmnichannelInbox({
       if (channelFilter === 'unlinked' && c.inquiryId) return false;
 
       if (searchQuery.trim()) {
+        // Items already returned by server-side Gmail search for this query match full mailbox content
+        if (c.channel === 'email' && activeGmailSearch.trim() === searchQuery.trim()) {
+          return true;
+        }
         const q = searchQuery.toLowerCase();
         const matchesText =
           c.senderName.toLowerCase().includes(q) ||
           c.senderAddress.toLowerCase().includes(q) ||
+          (c.recipientAddress && c.recipientAddress.toLowerCase().includes(q)) ||
+          (c.ccAddress && c.ccAddress.toLowerCase().includes(q)) ||
           c.subject.toLowerCase().includes(q) ||
           c.snippet.toLowerCase().includes(q) ||
           (c.inquiryNumber && c.inquiryNumber.toLowerCase().includes(q)) ||
@@ -755,7 +855,7 @@ export function CrmOmnichannelInbox({
 
       return true;
     });
-  }, [conversations, activeMailbox, folderFilter, channelFilter, searchQuery, showTestThreads]);
+  }, [conversations, activeMailbox, folderFilter, channelFilter, searchQuery, activeGmailSearch, showTestThreads]);
 
   const selectedConversation = useMemo(() => {
     return conversations.find((c) => c.id === selectedId) || null;
@@ -952,25 +1052,36 @@ export function CrmOmnichannelInbox({
             } else if (!data?.success) {
               fetchError = data?.error || data?.code || 'Gmail message not found';
             } else if (Array.isArray(data.thread_messages) && data.thread_messages.length > 0) {
-              fetchedMsgs = data.thread_messages.map((m: any) => ({
-                id: m.messageId,
-                from: m.from,
-                to: m.to,
-                cc: m.cc,
-                date: m.date,
-                subject: m.subject,
-                body: m.bodyText || m.body || m.snippet || '(No body text)',
-                bodyHtml: m.bodyHtml,
-                snippet: m.snippet,
-                attachments: m.attachments || [],
-                direction: [
-                  'sales@avira.co.id',
-                  'sales@sapharmajaya.co.id',
-                  'kunal@avira.co.id',
-                ].some((internal) => (m.from || '').toLowerCase().includes(internal))
-                  ? 'outbound'
-                  : 'inbound',
-              }));
+              fetchedMsgs = data.thread_messages
+                .map((m: any) => ({
+                  id: m.messageId,
+                  from: m.from,
+                  to: m.to,
+                  cc: m.cc,
+                  bcc: m.bcc,
+                  replyTo: m.replyTo,
+                  date: m.date,
+                  internalDateMs: m.internalDateMs ?? (m.date ? new Date(m.date).getTime() : null),
+                  subject: m.subject,
+                  body: m.bodyText || m.body || m.snippet || '(No body text)',
+                  bodyHtml: m.bodyHtml,
+                  snippet: m.snippet,
+                  attachments: m.attachments || [],
+                  direction: [
+                    'sales@avira.co.id',
+                    'sales@sapharmajaya.co.id',
+                    'kunal@avira.co.id',
+                    'ops@sapharmajaya.co.id',
+                    'accounts@avira.co.id',
+                  ].some((internal) => (m.from || '').toLowerCase().includes(internal))
+                    ? ('outbound' as const)
+                    : ('inbound' as const),
+                }))
+                .sort((a: ThreadMessage, b: ThreadMessage) => {
+                  const ta = a.internalDateMs ?? (a.date ? new Date(a.date).getTime() : 0);
+                  const tb = b.internalDateMs ?? (b.date ? new Date(b.date).getTime() : 0);
+                  return ta - tb;
+                });
             }
           } catch (invokeErr: any) {
             fetchError = invokeErr.message || 'Error connecting to Gmail service';
@@ -1477,7 +1588,7 @@ export function CrmOmnichannelInbox({
 
         {/* Sync Button */}
         <button
-          onClick={loadConversations}
+          onClick={() => loadConversations()}
           disabled={loadingList}
           className="inline-flex items-center gap-1 px-2.5 py-1 bg-white hover:bg-gray-100 text-gray-700 border border-gray-300 rounded text-xs font-semibold shadow-2xs cursor-pointer transition"
           title="Refresh Messages"
@@ -1507,22 +1618,65 @@ export function CrmOmnichannelInbox({
             />
           ) : (
             <div className="w-full flex flex-col bg-white flex-1 overflow-hidden">
-            {/* Search Box */}
-            <div className="p-2 border-b border-gray-200 bg-gray-50/50">
-              <div className="relative">
-                <Search className="w-3.5 h-3.5 text-gray-400 absolute left-2.5 top-2.5" />
-                <input
-                type="text"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search sender, subject, product..."
-                className="w-full pl-8 pr-3 py-1.5 text-xs bg-white border border-gray-200 rounded-md focus:outline-blue-500"
-              />
+            {/* Search Box (searches connected Gmail mailbox including archived/older emails) */}
+            <div className="p-2 border-b border-gray-200 bg-gray-50/50 space-y-1.5">
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  handleRunGmailSearch();
+                }}
+                className="flex items-center gap-1"
+              >
+                <div className="relative flex-1">
+                  <Search className="w-3.5 h-3.5 text-gray-400 absolute left-2.5 top-2" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Search Gmail (sender, subject, product...)"
+                    className="w-full pl-8 pr-7 py-1.5 text-xs bg-white border border-gray-200 rounded-md focus:outline-blue-500"
+                  />
+                  {(searchQuery || activeGmailSearch) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearchQuery('');
+                        setActiveGmailSearch('');
+                        loadConversations('');
+                      }}
+                      className="absolute right-2 top-1.5 text-gray-400 hover:text-gray-600"
+                      title="Clear search"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+                <button
+                  type="submit"
+                  disabled={loadingList}
+                  className="px-2.5 py-1.5 text-xs font-semibold bg-blue-600 hover:bg-blue-700 text-white rounded-md cursor-pointer disabled:opacity-50"
+                >
+                  Search
+                </button>
+              </form>
+              {activeGmailSearch && (
+                <div className="text-[10px] text-blue-700 bg-blue-50 border border-blue-200 rounded px-2 py-0.5 flex items-center justify-between">
+                  <span className="truncate">Gmail search: &ldquo;{activeGmailSearch}&rdquo;</span>
+                  <span className="text-[9px] text-blue-600 shrink-0 ml-1">incl. archived</span>
+                </div>
+              )}
             </div>
-          </div>
 
           {/* List Items */}
-          <div className="flex-1 overflow-y-auto divide-y divide-gray-100">
+          <div
+            onScroll={(e) => {
+              const el = e.currentTarget;
+              if (el.scrollHeight - el.scrollTop - el.clientHeight < 80 && gmailNextPageToken && !loadingMoreGmail) {
+                loadOlderGmail();
+              }
+            }}
+            className="flex-1 overflow-y-auto divide-y divide-gray-100"
+          >
             {loadingList && conversations.length === 0 && (
               <div className="p-8 text-center text-xs text-gray-500">
                 <RefreshCw className="w-4 h-4 animate-spin mx-auto mb-2 text-blue-600" />
@@ -1536,7 +1690,7 @@ export function CrmOmnichannelInbox({
                 <p className="font-semibold text-red-800 mb-1">Failed to load communications</p>
                 <p className="text-red-600 mb-3">{listError}</p>
                 <button
-                  onClick={loadConversations}
+                  onClick={() => loadConversations()}
                   className="inline-flex items-center gap-1.5 px-3 py-1 bg-red-600 text-white rounded text-xs font-semibold hover:bg-red-700 transition"
                 >
                   <RefreshCw className="w-3 h-3" /> Retry
@@ -1564,10 +1718,16 @@ export function CrmOmnichannelInbox({
                       : 'hover:bg-gray-50 border-l-3 border-transparent'
                   }`}
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 min-w-0">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-start gap-1.5 min-w-0">
+                      {conv.unread && (
+                        <span
+                          className="w-2 h-2 rounded-full bg-blue-600 mt-1.5 shrink-0"
+                          title="Unread"
+                        />
+                      )}
                       <span
-                        className={`p-1 rounded flex-shrink-0 ${
+                        className={`p-1 rounded flex-shrink-0 mt-0.5 ${
                           isEmail ? 'bg-blue-100 text-blue-700' : 'bg-emerald-100 text-emerald-700'
                         }`}
                         title={isEmail ? 'Gmail' : 'WhatsApp'}
@@ -1578,30 +1738,51 @@ export function CrmOmnichannelInbox({
                           <MessageSquare className="w-3 h-3" />
                         )}
                       </span>
-                      <span
-                        className={`font-semibold truncate ${isSelected ? 'text-blue-950 font-bold' : 'text-gray-900'}`}
-                      >
-                        {conv.senderName}
-                      </span>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1 min-w-0">
+                          <span
+                            className={`truncate ${
+                              conv.unread || isSelected ? 'font-bold text-gray-950' : 'font-semibold text-gray-900'
+                            }`}
+                          >
+                            {conv.senderName || conv.senderAddress || '(Unknown Sender)'}
+                          </span>
+                        </div>
+                        {conv.senderAddress && (
+                          <div className="text-[10px] text-gray-500 truncate">
+                            {conv.senderAddress}
+                          </div>
+                        )}
+                      </div>
                     </div>
 
                     <div className="flex items-center gap-1 flex-shrink-0">
+                      {conv.hasAttachments && (
+                        <span title="Has attachments">
+                          <Paperclip className="w-3 h-3 text-gray-400" />
+                        </span>
+                      )}
                       {conv.channel === 'whatsapp' && conv.language && (
                         <span className="text-[9px] font-bold px-1 py-0.2 rounded border bg-emerald-50 text-emerald-700 border-emerald-200">
                           {conv.language.toUpperCase()}
                         </span>
                       )}
-                      <span className="text-[10px] text-gray-400 whitespace-nowrap">
-                        {new Date(conv.timestamp).toLocaleDateString([], {
-                          month: 'short',
-                          day: 'numeric',
-                        })}
+                      <span className="text-[10px] text-gray-500 whitespace-nowrap">
+                        {formatJakartaDateTime(conv.timestamp)}
                       </span>
                     </div>
                   </div>
 
+                  {isEmail && conv.recipientAddress && (
+                    <div className="text-[10px] text-gray-500 truncate">
+                      <span className="font-medium text-gray-600">To:</span> {conv.recipientAddress}
+                    </div>
+                  )}
+
                   <div
-                    className={`truncate text-[11px] ${isSelected ? 'text-gray-900 font-medium' : 'text-gray-700'}`}
+                    className={`truncate text-[11px] ${
+                      conv.unread || isSelected ? 'text-gray-950 font-semibold' : 'text-gray-800 font-medium'
+                    }`}
                   >
                     {conv.subject}
                   </div>
@@ -1631,6 +1812,26 @@ export function CrmOmnichannelInbox({
                 </div>
               );
             })}
+
+            {gmailNextPageToken && (
+              <div className="p-3 text-center bg-gray-50/70">
+                <button
+                  type="button"
+                  onClick={loadOlderGmail}
+                  disabled={loadingMoreGmail}
+                  className="w-full py-1.5 px-3 text-xs font-semibold text-blue-700 bg-white hover:bg-blue-50 border border-blue-200 rounded-md shadow-2xs cursor-pointer disabled:opacity-50 flex items-center justify-center gap-1.5"
+                >
+                  {loadingMoreGmail ? (
+                    <>
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                      <span>Loading older emails...</span>
+                    </>
+                  ) : (
+                    <span>Load Older Emails</span>
+                  )}
+                </button>
+              </div>
+            )}
             </div>
           </div>
         )}
@@ -1678,75 +1879,131 @@ export function CrmOmnichannelInbox({
             />
           ) : (
             <div className="flex-1 flex flex-col overflow-hidden">
-              {/* Header Action Bar */}
-              <div className="p-3 border-b border-gray-200 bg-gray-50 flex items-center justify-between gap-3 flex-wrap">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <span className="text-sm font-bold text-gray-900 truncate">
-                      {selectedConversation.subject}
-                    </span>
-                    <span
-                      className={`text-[9px] font-bold px-1.5 py-0.5 rounded border uppercase ${
-                        selectedConversation.channel === 'email'
-                          ? 'bg-blue-50 text-blue-700 border-blue-200'
-                          : 'bg-emerald-50 text-emerald-700 border-emerald-200'
-                      }`}
-                    >
-                      {selectedConversation.channel}
-                    </span>
-                  </div>
-                  <div className="text-[11px] text-gray-600 flex items-center gap-2 mt-0.5">
-                    <span>
-                      From:{' '}
-                      <strong className="text-gray-900">{selectedConversation.senderName}</strong> (
-                      {selectedConversation.senderAddress})
-                    </span>
-                    {selectedConversation.customerName && (
-                      <span>
-                        • Customer:{' '}
-                        <strong className="text-gray-900">
-                          {selectedConversation.customerName}
-                        </strong>
-                      </span>
-                    )}
-                  </div>
-                </div>
+              {/* Header Action Bar + Full Visible Email Metadata */}
+              {(() => {
+                const latestMsg = threadMessages.length > 0 ? threadMessages[threadMessages.length - 1] : null;
+                const headerFrom = latestMsg?.from || (
+                  selectedConversation.senderName && selectedConversation.senderAddress
+                    ? `${selectedConversation.senderName} <${selectedConversation.senderAddress}>`
+                    : selectedConversation.senderAddress || selectedConversation.senderName
+                );
+                const headerTo = latestMsg?.to || selectedConversation.recipientAddress || '';
+                const headerCc = latestMsg?.cc || selectedConversation.ccAddress || '';
+                const headerBcc = latestMsg?.bcc || selectedConversation.bccAddress || '';
+                const headerReplyTo = latestMsg?.replyTo || selectedConversation.replyToAddress || '';
+                const showReplyTo =
+                  headerReplyTo &&
+                  parseEmailParticipant(headerReplyTo).email.toLowerCase() !==
+                    parseEmailParticipant(headerFrom).email.toLowerCase();
+                const headerDate = formatJakartaDateTime(
+                  latestMsg?.internalDateMs ?? latestMsg?.date ?? selectedConversation.timestamp
+                );
+                const headerMailbox = selectedConversation.mailboxAccount || activeMailbox;
 
-                <div className="flex items-center gap-2 flex-wrap">
-                  {selectedConversation.inquiryId ? (
-                    <button
-                      onClick={() =>
-                        onOpenInquiry && onOpenInquiry(selectedConversation.inquiryId!)
-                      }
-                      className="px-2.5 py-1 bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold rounded shadow-2xs flex items-center gap-1 cursor-pointer"
-                    >
-                      <ExternalLink className="w-3 h-3" />
-                      <span>Inquiry #{selectedConversation.inquiryNumber}</span>
-                    </button>
-                  ) : (
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        onClick={() => handleExtractAndCreate(selectedConversation)}
-                        disabled={isExtractingAi}
-                        className="px-2.5 py-1 bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-700 hover:to-indigo-700 text-white text-xs font-semibold rounded shadow-2xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
-                        title="Extract products, quantities, specifications using AI"
-                      >
-                        <Sparkles
-                          className={`w-3.5 h-3.5 ${isExtractingAi ? 'animate-spin' : ''}`}
-                        />
-                        <span>AI Extract & Create</span>
-                      </button>
-                      <button
-                        onClick={() => setShowLinkDialog(true)}
-                        className="px-2.5 py-1 bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold rounded shadow-2xs flex items-center gap-1 cursor-pointer"
-                      >
-                        <LinkIcon className="w-3 h-3" />
-                        <span>Link</span>
-                      </button>
+                return (
+                  <div className="p-3 border-b border-gray-200 bg-gray-50 flex items-start justify-between gap-3 flex-wrap">
+                    <div className="min-w-0 flex-1 space-y-1">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-sm font-bold text-gray-900 break-words">
+                          {selectedConversation.subject}
+                        </span>
+                        <span
+                          className={`text-[9px] font-bold px-1.5 py-0.5 rounded border uppercase ${
+                            selectedConversation.channel === 'email'
+                              ? 'bg-blue-50 text-blue-700 border-blue-200'
+                              : 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                          }`}
+                        >
+                          {selectedConversation.channel}
+                        </span>
+                        {selectedConversation.customerName && (
+                          <span className="text-[11px] text-gray-600">
+                            • Customer:{' '}
+                            <strong className="text-gray-900">
+                              {selectedConversation.customerName}
+                            </strong>
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="text-[11px] text-gray-700 space-y-0.5 leading-snug">
+                        <div className="break-words">
+                          <span className="font-semibold text-gray-500">From:</span>{' '}
+                          <span className="font-medium text-gray-900">{headerFrom || 'N/A'}</span>
+                        </div>
+                        {showReplyTo && (
+                          <div className="break-words">
+                            <span className="font-semibold text-gray-500">Reply-To:</span>{' '}
+                            <span className="text-gray-900">{headerReplyTo}</span>
+                          </div>
+                        )}
+                        {headerTo && (
+                          <div className="break-words">
+                            <span className="font-semibold text-gray-500">To:</span>{' '}
+                            <span className="text-gray-900">{headerTo}</span>
+                          </div>
+                        )}
+                        {headerCc && (
+                          <div className="break-words">
+                            <span className="font-semibold text-gray-500">CC:</span>{' '}
+                            <span className="text-gray-900">{headerCc}</span>
+                          </div>
+                        )}
+                        {headerBcc && (
+                          <div className="break-words">
+                            <span className="font-semibold text-gray-500">BCC:</span>{' '}
+                            <span className="text-gray-900">{headerBcc}</span>
+                          </div>
+                        )}
+                        <div className="flex items-center gap-3 flex-wrap text-[10.5px] text-gray-600 pt-0.5">
+                          <span>
+                            <span className="font-semibold text-gray-500">Date:</span> {headerDate}
+                          </span>
+                          <span>
+                            <span className="font-semibold text-gray-500">Mailbox:</span>{' '}
+                            <span className="font-mono text-gray-800">{headerMailbox}</span>
+                          </span>
+                        </div>
+                      </div>
                     </div>
-                  )}
-                </div>
-              </div>
+
+                    <div className="flex items-center gap-2 flex-wrap shrink-0">
+                      {selectedConversation.inquiryId ? (
+                        <button
+                          onClick={() =>
+                            onOpenInquiry && onOpenInquiry(selectedConversation.inquiryId!)
+                          }
+                          className="px-2.5 py-1 bg-blue-600 hover:bg-blue-700 text-white text-xs font-semibold rounded shadow-2xs flex items-center gap-1 cursor-pointer"
+                        >
+                          <ExternalLink className="w-3 h-3" />
+                          <span>Inquiry #{selectedConversation.inquiryNumber}</span>
+                        </button>
+                      ) : (
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            onClick={() => handleExtractAndCreate(selectedConversation)}
+                            disabled={isExtractingAi}
+                            className="px-2.5 py-1 bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-700 hover:to-indigo-700 text-white text-xs font-semibold rounded shadow-2xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                            title="Extract products, quantities, specifications using AI"
+                          >
+                            <Sparkles
+                              className={`w-3.5 h-3.5 ${isExtractingAi ? 'animate-spin' : ''}`}
+                            />
+                            <span>AI Extract & Create</span>
+                          </button>
+                          <button
+                            onClick={() => setShowLinkDialog(true)}
+                            className="px-2.5 py-1 bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold rounded shadow-2xs flex items-center gap-1 cursor-pointer"
+                          >
+                            <LinkIcon className="w-3 h-3" />
+                            <span>Link</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
 
               {/* Compact Collapsible AI Intelligence Pill */}
               {Boolean(selectedConversation.latestSummary || selectedConversation.intent) && (
@@ -1897,27 +2154,81 @@ export function CrmOmnichannelInbox({
                   }
 
                   // Render Email Cards
+                  const isLatest = idx === threadMessages.length - 1;
+                  const showMsgReplyTo =
+                    msg.replyTo &&
+                    parseEmailParticipant(msg.replyTo).email.toLowerCase() !==
+                      parseEmailParticipant(msg.from).email.toLowerCase();
+
                   return (
                     <div
                       key={msg.id || idx}
-                      className="border border-gray-200 rounded-lg bg-white shadow-2xs overflow-hidden"
+                      className={`border rounded-lg bg-white shadow-2xs overflow-hidden ${
+                        isLatest ? 'border-blue-300 ring-1 ring-blue-100' : 'border-gray-200'
+                      }`}
                     >
                       <div
                         onClick={() =>
                           setExpandedMsgIds((prev) => ({ ...prev, [msg.id]: !prev[msg.id] }))
                         }
-                        className="p-3 bg-gray-50/60 hover:bg-gray-50 flex items-center justify-between gap-3 cursor-pointer select-none"
+                        className={`p-3 flex items-start justify-between gap-3 cursor-pointer select-none ${
+                          isOutbound ? 'bg-slate-50 hover:bg-slate-100/70' : 'bg-gray-50/60 hover:bg-gray-50'
+                        }`}
                       >
-                        <div className="flex items-center gap-2 min-w-0">
-                          <div className="w-6 h-6 rounded-full bg-blue-100 text-blue-800 font-bold text-[10px] flex items-center justify-center flex-shrink-0">
+                        <div className="flex items-start gap-2 min-w-0 flex-1">
+                          <div
+                            className={`w-6 h-6 rounded-full font-bold text-[10px] flex items-center justify-center flex-shrink-0 mt-0.5 ${
+                              isOutbound
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : 'bg-blue-100 text-blue-800'
+                            }`}
+                          >
                             {msg.from.slice(0, 1).toUpperCase()}
                           </div>
-                          <div className="min-w-0">
-                            <span className="font-semibold text-xs text-gray-900 truncate block">
-                              {msg.from}
-                            </span>
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="font-semibold text-xs text-gray-900 break-all">
+                                {msg.from}
+                              </span>
+                              <span
+                                className={`text-[9px] font-bold px-1.5 py-0.2 rounded border uppercase ${
+                                  isOutbound
+                                    ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                    : 'bg-blue-50 text-blue-700 border-blue-200'
+                                }`}
+                              >
+                                {isOutbound ? 'Outgoing' : 'Incoming'}
+                              </span>
+                              {isLatest && (
+                                <span className="text-[9px] font-bold px-1.5 py-0.2 rounded bg-blue-600 text-white uppercase">
+                                  Latest
+                                </span>
+                              )}
+                            </div>
+
+                            {showMsgReplyTo && (
+                              <div className="text-[10.5px] text-gray-600 break-words">
+                                <span className="font-semibold text-gray-500">Reply-To:</span> {msg.replyTo}
+                              </div>
+                            )}
+                            {msg.to && (
+                              <div className="text-[10.5px] text-gray-600 break-words">
+                                <span className="font-semibold text-gray-500">To:</span> {msg.to}
+                              </div>
+                            )}
+                            {msg.cc && (
+                              <div className="text-[10.5px] text-gray-600 break-words">
+                                <span className="font-semibold text-gray-500">CC:</span> {msg.cc}
+                              </div>
+                            )}
+                            {msg.bcc && (
+                              <div className="text-[10.5px] text-gray-600 break-words">
+                                <span className="font-semibold text-gray-500">BCC:</span> {msg.bcc}
+                              </div>
+                            )}
+
                             {!isExpanded && (
-                              <span className="text-[11px] text-gray-500 truncate block font-sans">
+                              <span className="text-[11px] text-gray-500 truncate block font-sans pt-0.5">
                                 {msg.snippet || msg.body?.slice(0, 80)}
                               </span>
                             )}
@@ -1925,15 +2236,8 @@ export function CrmOmnichannelInbox({
                         </div>
 
                         <div className="flex items-center gap-2 flex-shrink-0">
-                          <span className="text-[10px] text-gray-400">
-                            {msg.date
-                              ? new Date(msg.date).toLocaleString([], {
-                                  month: 'short',
-                                  day: 'numeric',
-                                  hour: '2-digit',
-                                  minute: '2-digit',
-                                })
-                              : 'N/A'}
+                          <span className="text-[10px] text-gray-500 whitespace-nowrap">
+                            {formatJakartaDateTime(msg.internalDateMs ?? msg.date)}
                           </span>
                           {isExpanded ? (
                             <ChevronUp className="w-3.5 h-3.5 text-gray-400" />

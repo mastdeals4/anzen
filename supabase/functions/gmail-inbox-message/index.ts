@@ -148,6 +148,7 @@ function extractPayload(payload: any) {
 function safeMessage(message: any, matchedInquiryId: string | null) {
   const headers = message?.payload?.headers || [];
   const extracted = extractPayload(message?.payload);
+  const internalDateMs = message?.internalDate ? Number(message.internalDate) : null;
   return {
     messageId: message?.id,
     threadId: message?.threadId,
@@ -155,11 +156,13 @@ function safeMessage(message: any, matchedInquiryId: string | null) {
     replyTo: getHeader(headers, "reply-to"),
     to: getHeader(headers, "to"),
     cc: getHeader(headers, "cc"),
+    bcc: getHeader(headers, "bcc"),
     rfcMessageId: getHeader(headers, "message-id"),
     inReplyTo: getHeader(headers, "in-reply-to"),
     references: getHeader(headers, "references"),
     subject: getHeader(headers, "subject") || "(No Subject)",
-    date: getHeader(headers, "date") || (message?.internalDate ? new Date(Number(message.internalDate)).toISOString() : null),
+    date: internalDateMs ? new Date(internalDateMs).toISOString() : (getHeader(headers, "date") || null),
+    internalDateMs,
     snippet: message?.snippet || "",
     body: extracted.body,
     bodyHtml: extracted.bodyHtml,
