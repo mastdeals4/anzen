@@ -84,3 +84,112 @@ test('mergeCustomerDefaultCc skips duplicates in To/CC and self aliases (case-in
   );
   assert.deepEqual(mergedManual, ['manager@avira.co.id', 'director@avira.co.id']);
 });
+
+test('INQ-26-0143 exact regression: Reply-All excludes all company aliases, keeps Erela CC, and sets threading headers', async () => {
+  const {
+    DEFAULT_COMPANY_SELF_EMAILS,
+    computeGmailReplyAllRecipients,
+    buildReplyHeaders,
+    buildReplySubject,
+    mergeCustomerDefaultCc,
+  } = await loadTsModule('src/utils/gmailReplyAll.ts');
+
+  const res = computeGmailReplyAllRecipients({
+    from: 'Maria Monica <purchasing.bahanaktif@erela.id>',
+    replyTo: '',
+    to: '"Operations Shubham Anzen Pharma Jaya) <ops@sapharmajaya.co.id>" <ops@sapharmajaya.co.id>, "Accounts Avira Parama Farma) <accounts@avira.co.id>" <accounts@avira.co.id>, "Sales (PT. Avira Parama Farma)" <sales@avira.co.id>',
+    cc: 'Otniel Agus Kristanto <otniel@erela.id>, Dessy Yovita Siswanto <dessy.ys@erela.id>',
+    selfEmails: [...DEFAULT_COMPANY_SELF_EMAILS],
+  });
+
+  assert.deepEqual(res.to, ['purchasing.bahanaktif@erela.id']);
+  assert.deepEqual(res.cc, ['otniel@erela.id', 'dessy.ys@erela.id']);
+
+  const mergedCc = mergeCustomerDefaultCc(
+    res.to,
+    res.cc,
+    ['OTNIEL@erela.id', 'sales@avira.co.id', 'cc.support@avira.co.id'],
+    [...DEFAULT_COMPANY_SELF_EMAILS]
+  );
+  assert.deepEqual(mergedCc, ['otniel@erela.id', 'dessy.ys@erela.id', 'cc.support@avira.co.id']);
+
+  const headers = buildReplyHeaders(
+    '<TYZPR06MB507351E4FB0D39CDE4D15C8893412@TYZPR06MB5073.apcprd06.prod.outlook.com>',
+    undefined
+  );
+  assert.equal(
+    headers.inReplyTo,
+    '<TYZPR06MB507351E4FB0D39CDE4D15C8893412@TYZPR06MB5073.apcprd06.prod.outlook.com>'
+  );
+  assert.equal(
+    headers.references,
+    '<TYZPR06MB507351E4FB0D39CDE4D15C8893412@TYZPR06MB5073.apcprd06.prod.outlook.com>'
+  );
+  assert.equal(buildReplySubject('Oxomemazine', 'Fallback'), 'Re: Oxomemazine');
+});
+
+test('selectVerifiedGmailCandidate handles single match, ambiguous threads, and missing matches', async () => {
+  const { selectVerifiedGmailCandidate } = await loadTsModule('src/utils/gmailReplyAll.ts');
+
+  const single = selectVerifiedGmailCandidate(
+    [
+      {
+        messageId: '1a21c558bf008ad4',
+        threadId: '1a21c558bf008ad4',
+        from: 'Maria Monica <purchasing.bahanaktif@erela.id>',
+        subject: 'Oxomemazine',
+        internalDateMs: 1795771692000,
+      },
+      {
+        messageId: 'other-msg',
+        threadId: 'other-thread',
+        from: 'other@erela.id',
+        subject: 'Oxomemazine',
+        internalDateMs: 1795771700000,
+      },
+    ],
+    'purchasing.bahanaktif@erela.id',
+    'Oxomemazine'
+  );
+  assert.equal(single.status, 'found');
+  if (single.status === 'found') {
+    assert.equal(single.candidate.threadId, '1a21c558bf008ad4');
+  }
+
+  const ambiguous = selectVerifiedGmailCandidate(
+    [
+      {
+        messageId: 'm1',
+        threadId: 't1',
+        from: 'Maria Monica <purchasing.bahanaktif@erela.id>',
+        subject: 'Oxomemazine',
+        internalDateMs: 1000,
+      },
+      {
+        messageId: 'm2',
+        threadId: 't2',
+        from: 'purchasing.bahanaktif@erela.id',
+        subject: 'Re: Oxomemazine',
+        internalDateMs: 2000,
+      },
+    ],
+    'purchasing.bahanaktif@erela.id',
+    'Oxomemazine'
+  );
+  assert.deepEqual(ambiguous, { status: 'ambiguous', count: 2 });
+
+  const missing = selectVerifiedGmailCandidate(
+    [
+      {
+        messageId: 'm3',
+        threadId: 't3',
+        from: 'purchasing.bahanaktif@erela.id',
+        subject: 'Different Product',
+        internalDateMs: 1000,
+      },
+    ],
+    'purchasing.bahanaktif@erela.id',
+    'Oxomemazine'
+  );
+  assert.deepEqual(missing, { status: 'not_found' });
+});

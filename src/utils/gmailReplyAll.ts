@@ -1,3 +1,80 @@
+export const DEFAULT_COMPANY_SELF_EMAILS: readonly string[] = [
+  'sales@avira.co.id',
+  'sales@sapharmajaya.co.id',
+  'crm@sapharmajaya.co.id',
+  'kunal@avira.co.id',
+  'ops@sapharmajaya.co.id',
+  'ops@avira.co.id',
+  'accounts@avira.co.id',
+  'pharmacist@avira.co.id',
+  'office@avira.co.id',
+];
+
+/**
+ * Normalizes a subject string for comparison by trimming, collapsing whitespace,
+ * and stripping leading Re:/Fwd: prefixes.
+ */
+export function normalizeSubjectForMatch(subject: string | null | undefined): string {
+  let s = (subject || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  while (/^(re|fw|fwd)\s*:\s*/i.test(s)) {
+    s = s.replace(/^(re|fw|fwd)\s*:\s*/i, '').trim();
+  }
+  return s;
+}
+
+export interface GmailCandidateHeaderCheck {
+  messageId: string;
+  threadId: string;
+  from?: string | null;
+  replyTo?: string | null;
+  subject?: string | null;
+  internalDateMs?: number | null;
+}
+
+/**
+ * Filters candidate Gmail messages by strict sender email AND subject match.
+ * Returns `{ status: 'found', candidate }` only when a single thread matches;
+ * returns `{ status: 'ambiguous' }` if multiple distinct threads match;
+ * returns `{ status: 'not_found' }` if none match.
+ */
+export function selectVerifiedGmailCandidate<T extends GmailCandidateHeaderCheck>(
+  candidates: T[],
+  expectedFromEmail: string,
+  expectedSubject: string
+): { status: 'found'; candidate: T } | { status: 'ambiguous'; count: number } | { status: 'not_found' } {
+  const targetEmail = extractEmailAddresses(expectedFromEmail)[0]?.toLowerCase() || '';
+  const targetSubject = normalizeSubjectForMatch(expectedSubject);
+  if (!targetEmail || !targetSubject) {
+    return { status: 'not_found' };
+  }
+
+  const verified = candidates.filter((c) => {
+    const senderEmails = [
+      ...extractEmailAddresses(c.from),
+      ...extractEmailAddresses(c.replyTo),
+    ].map((e) => e.toLowerCase());
+    if (!senderEmails.includes(targetEmail)) return false;
+
+    const candSubject = normalizeSubjectForMatch(c.subject);
+    return candSubject === targetSubject;
+  });
+
+  if (verified.length === 0) {
+    return { status: 'not_found' };
+  }
+
+  const distinctThreads = new Set(verified.map((c) => c.threadId || c.messageId));
+  if (distinctThreads.size > 1) {
+    return { status: 'ambiguous', count: distinctThreads.size };
+  }
+
+  // Single thread: pick the earliest inbound message from the customer in that thread
+  const sorted = [...verified].sort(
+    (a, b) => (a.internalDateMs ?? Number.MAX_SAFE_INTEGER) - (b.internalDateMs ?? Number.MAX_SAFE_INTEGER)
+  );
+  return { status: 'found', candidate: sorted[0] };
+}
+
 /**
  * Extracts individual email addresses from raw header strings or arrays
  * (supports "Display Name <user@domain.com>" and comma/semicolon-separated lists).

@@ -10,8 +10,8 @@ import { buildNormalizedBaseKey, buildUniqueDocumentNames } from '../../utils/do
 import { escapeHtml, buildCompanySignature, buildIndiaRfqEmail, buildIndiaRfqSubject, buildChinaRfqEmail, buildChinaRfqSubject } from '../../utils/emailFormatting';
 import { type CompanySnapshot, FALLBACK_COMPANY } from '../../types/company';
 import { uploadOptimizedFile } from '../../services/storage/uploadOptimizationService';
-import { resolveInquiryReplyContext } from '../../utils/resolveInquiryReplyContext';
-import { mergeCustomerDefaultCc } from '../../utils/gmailReplyAll';
+import { resolveInquiryReplyContext, type ReplyContextLookupReason } from '../../utils/resolveInquiryReplyContext';
+import { DEFAULT_COMPANY_SELF_EMAILS, mergeCustomerDefaultCc } from '../../utils/gmailReplyAll';
 import { loadCustomerDefaultCc } from '../../services/sourcingRecipients';
 
 interface Inquiry {
@@ -28,6 +28,8 @@ interface Inquiry {
   email_subject?: string | null;
   source_email_id?: string | null;
   mail_subject?: string | null;
+  inquiry_date?: string | null;
+  created_at?: string | null;
   offered_price?: number | null;
   offered_price_currency?: string;
   purchase_price?: number | null;
@@ -261,6 +263,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
     inReplyTo?: string;
     references?: string;
   }>({});
+  const [replyLookupReason, setReplyLookupReason] = useState<ReplyContextLookupReason | null>(null);
 
   // CRM docs panel
   const [crmDocs, setCrmDocs] = useState<CrmDoc[]>([]);
@@ -351,6 +354,9 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
       setSubject(buildSubject(inquiry, mode, replyTo));
     }
 
+    setReplyThreadMeta({});
+    setReplyLookupReason(null);
+
     const initialiseComposer = async () => {
       const [userName, docs, resolvedReply, customerDefaultCc] = await Promise.all([
         loadUserInfo(),
@@ -360,6 +366,10 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
               inquiryId: inquiry.id,
               sourceEmailId: inquiry.source_email_id,
               fallbackSubject: buildSubject(inquiry, mode, replyTo),
+              subjectHint: inquiry.mail_subject || inquiry.email_subject,
+              contactEmail: inquiry.contact_email,
+              inquiryDate: inquiry.inquiry_date || inquiry.created_at,
+              selfEmails: DEFAULT_COMPANY_SELF_EMAILS,
             }).catch(() => null)
           : Promise.resolve(null),
         !replyTo && (mode === 'price' || mode === 'coa')
@@ -367,14 +377,12 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
           : Promise.resolve([] as string[]),
       ]);
 
-      const selfMailboxAliases = ['sales@avira.co.id', 'crm@sapharmajaya.co.id', 'kunal@avira.co.id'];
-
-      if (resolvedReply) {
+      if (resolvedReply?.found) {
         const finalTo = !defaultTo && resolvedReply.to.length > 0
           ? resolvedReply.to
           : parseEmailRecipients(defaultTo ?? inquiry.contact_email ?? '');
         const baseCc = !defaultCc ? resolvedReply.cc : parseEmailRecipients(defaultCc);
-        const mergedCc = mergeCustomerDefaultCc(finalTo, baseCc, customerDefaultCc, selfMailboxAliases);
+        const mergedCc = mergeCustomerDefaultCc(finalTo, baseCc, customerDefaultCc, [...DEFAULT_COMPANY_SELF_EMAILS]);
 
         if (resolvedReply.to.length > 0 && !defaultTo) {
           setToEmail(resolvedReply.to.join(', '));
@@ -391,12 +399,16 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
           inReplyTo: resolvedReply.inReplyTo,
           references: resolvedReply.references,
         });
-      } else if (!replyTo && (mode === 'price' || mode === 'coa') && customerDefaultCc.length > 0 && !defaultCc) {
-        const manualTo = parseEmailRecipients(defaultTo ?? inquiry.contact_email ?? '');
-        const mergedManualCc = mergeCustomerDefaultCc(manualTo, [], customerDefaultCc, selfMailboxAliases);
-        if (mergedManualCc.length > 0) {
-          setCcEmail(mergedManualCc.join(', '));
-          setShowCc(true);
+        setReplyLookupReason('found');
+      } else if (!replyTo && (mode === 'price' || mode === 'coa')) {
+        setReplyLookupReason(resolvedReply?.reason || 'not_found');
+        if (customerDefaultCc.length > 0 && !defaultCc) {
+          const manualTo = parseEmailRecipients(defaultTo ?? inquiry.contact_email ?? '');
+          const mergedManualCc = mergeCustomerDefaultCc(manualTo, [], customerDefaultCc, [...DEFAULT_COMPANY_SELF_EMAILS]);
+          if (mergedManualCc.length > 0) {
+            setCcEmail(mergedManualCc.join(', '));
+            setShowCc(true);
+          }
         }
       }
 
@@ -1116,12 +1128,24 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
               </span>
             </div>
 
+            {/* Reply-All / Threading status notice */}
+            {!replyTo && (mode === 'price' || mode === 'coa') && replyLookupReason && replyLookupReason !== 'found' && (
+              <div className="flex items-start gap-2 px-4 py-2 bg-amber-50 border-b border-amber-200 text-xs text-amber-800">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+                <span>
+                  {replyLookupReason === 'ambiguous'
+                    ? 'Multiple matching Gmail conversations were found for this customer and subject. Starting a new email instead of guessing — please verify To and CC recipients.'
+                    : 'Original Gmail conversation could not be found. Sending as a new email (not threaded) — please verify To and CC recipients.'}
+                </span>
+              </div>
+            )}
+
             {/* Fields */}
             <div className="border-b border-gray-100">
               <div className="flex items-center px-4 py-1.5 border-b border-gray-100">
                 <span className="text-xs text-gray-500 w-8 shrink-0">To</span>
-                <input name="to_email" aria-label="Recipients" type="email" value={toEmail} onChange={e => setToEmail(e.target.value)}
-                  className="flex-1 text-sm outline-none py-1 text-gray-900 placeholder-gray-400" placeholder="Recipients" />
+                <input name="to_email" aria-label="Recipients" type="text" value={toEmail} onChange={e => setToEmail(e.target.value)}
+                  className="flex-1 text-sm outline-none py-1 text-gray-900 placeholder-gray-400" placeholder="Recipients (comma-separated)" />
                 <div className="flex gap-2 ml-2 shrink-0">
                   <button onClick={() => setShowCc(s => !s)} className="text-xs text-gray-500 hover:text-gray-700">Cc</button>
                   <button onClick={() => setShowBcc(s => !s)} className="text-xs text-gray-500 hover:text-gray-700">Bcc</button>

@@ -215,6 +215,9 @@ Deno.serve(async (req: Request) => {
     let threadId = String(body.threadId || url.searchParams.get("threadId") || "");
     const conversationId = String(body.conversationId || url.searchParams.get("conversationId") || "");
     const inquiryId = String(body.inquiryId || url.searchParams.get("inquiryId") || "");
+    const searchSubject = String(body.searchSubject || url.searchParams.get("searchSubject") || "").trim();
+    const searchFromEmail = String(body.searchFromEmail || url.searchParams.get("searchFromEmail") || "").trim().toLowerCase();
+    const searchBeforeDate = String(body.searchBeforeDate || url.searchParams.get("searchBeforeDate") || "").trim();
     const includeThread = body.includeThread === true || url.searchParams.get("includeThread") === "true";
     const explicitConnectionId = String(body.connectionId || url.searchParams.get("connectionId") || "");
 
@@ -250,8 +253,8 @@ Deno.serve(async (req: Request) => {
       }
     }
 
-    if (!messageId && !threadId && !conversationId) {
-      return json({ success: false, code: "MISSING_MESSAGE_ID", error: "Missing messageId or threadId" }, 400);
+    if (!messageId && !threadId && !conversationId && !(searchSubject && searchFromEmail)) {
+      return json({ success: false, code: "MISSING_MESSAGE_ID", error: "Missing messageId, threadId, or searchSubject+searchFromEmail" }, 400);
     }
 
     let targetAccountEmail = String(
@@ -324,6 +327,28 @@ Deno.serve(async (req: Request) => {
     let foundData: any = null;
     let isThreadResult = false;
     let fetchErrorText = "";
+    let ambiguousMatchCount = 0;
+
+    const normalizeSubj = (s: string) => {
+      let out = s.trim().toLowerCase().replace(/\s+/g, " ");
+      while (/^(re|fw|fwd)\s*:\s*/i.test(out)) {
+        out = out.replace(/^(re|fw|fwd)\s*:\s*/i, "").trim();
+      }
+      return out;
+    };
+
+    const extractEmails = (raw: string): string[] => {
+      if (!raw) return [];
+      const out: string[] = [];
+      for (const part of raw.split(/[,;]+/)) {
+        const trimmed = part.trim();
+        if (!trimmed) continue;
+        const m = trimmed.match(/<([^<>\s]+@[^<>\s]+)>/);
+        const email = (m ? m[1] : trimmed).trim().toLowerCase();
+        if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) out.push(email);
+      }
+      return out;
+    };
 
     for (const conn of candidateConnections) {
       try {
@@ -359,9 +384,87 @@ Deno.serve(async (req: Request) => {
             fetchErrorText = await resp.text();
           }
         }
+
+        // Fallback read-only search when no messageId/threadId is stored on the inquiry
+        if (!messageId && !threadId && searchSubject && searchFromEmail) {
+          const cleanSubject = searchSubject.replace(/"/g, "").trim();
+          const cleanFrom = extractEmails(searchFromEmail)[0] || searchFromEmail;
+          let dateFilter = "";
+          if (/^\d{4}-\d{2}-\d{2}/.test(searchBeforeDate)) {
+            const baseDate = new Date(`${searchBeforeDate.slice(0, 10)}T00:00:00Z`);
+            if (!Number.isNaN(baseDate.getTime())) {
+              // Add 2-day buffer to account for UTC+7 timezone vs UTC email dates
+              baseDate.setUTCDate(baseDate.getUTCDate() + 2);
+              dateFilter = ` before:${baseDate.toISOString().slice(0, 10)}`;
+            }
+          }
+          const query = `from:(${cleanFrom}) subject:"${cleanSubject}"${dateFilter}`;
+          const listResp = await fetch(
+            `https://gmail.googleapis.com/gmail/v1/users/me/messages?q=${encodeURIComponent(query)}&maxResults=10`,
+            { headers: { Authorization: `Bearer ${accessToken}` } }
+          );
+          if (listResp.ok) {
+            const listData = await listResp.json();
+            const candidates: Array<{ id: string; threadId: string; internalDate: number }> = [];
+            const expectedNormSubj = normalizeSubj(searchSubject);
+
+            for (const item of (listData.messages || [])) {
+              const metaResp = await fetch(
+                `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(item.id)}?format=metadata&metadataHeaders=From&metadataHeaders=Reply-To&metadataHeaders=Subject`,
+                { headers: { Authorization: `Bearer ${accessToken}` } }
+              );
+              if (!metaResp.ok) continue;
+              const meta = await metaResp.json();
+              const hdrs = meta?.payload?.headers || [];
+              const candSenders = [
+                ...extractEmails(getHeader(hdrs, "from")),
+                ...extractEmails(getHeader(hdrs, "reply-to")),
+              ];
+              const candSubj = normalizeSubj(getHeader(hdrs, "subject"));
+              if (candSenders.includes(cleanFrom) && candSubj === expectedNormSubj) {
+                candidates.push({
+                  id: meta.id,
+                  threadId: meta.threadId || meta.id,
+                  internalDate: Number(meta.internalDate || 0),
+                });
+              }
+            }
+
+            const distinctThreads = new Set(candidates.map(c => c.threadId));
+            if (distinctThreads.size > 1) {
+              ambiguousMatchCount = distinctThreads.size;
+              break;
+            }
+            if (distinctThreads.size === 1) {
+              candidates.sort((a, b) => a.internalDate - b.internalDate);
+              const bestId = candidates[0].id;
+              const fullResp = await fetch(
+                `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(bestId)}?format=full`,
+                { headers: { Authorization: `Bearer ${accessToken}` } }
+              );
+              if (fullResp.ok) {
+                foundData = await fullResp.json();
+                activeConnection = conn;
+                isThreadResult = false;
+                break;
+              }
+            }
+          } else if (listResp.status !== 404) {
+            fetchErrorText = await listResp.text();
+          }
+        }
       } catch (err: any) {
         console.warn(`[gmail-inbox-message] Error checking connection ${conn.email_address}:`, err);
       }
+    }
+
+    if (ambiguousMatchCount > 1) {
+      return json({
+        success: false,
+        code: "AMBIGUOUS_MATCH",
+        candidateCount: ambiguousMatchCount,
+        error: "Multiple matching Gmail conversations found for this sender and subject.",
+      }, 200);
     }
 
     if (!foundData || !activeConnection) {

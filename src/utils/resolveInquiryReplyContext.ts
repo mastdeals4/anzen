@@ -1,11 +1,22 @@
 import { supabase } from '../lib/supabase';
 import {
+  DEFAULT_COMPANY_SELF_EMAILS,
   buildReplyHeaders,
   buildReplySubject,
   computeGmailReplyAllRecipients,
+  extractEmailAddresses,
 } from './gmailReplyAll';
 
+export type ReplyContextLookupReason =
+  | 'found'
+  | 'no_link_or_search_criteria'
+  | 'not_found'
+  | 'ambiguous'
+  | 'lookup_error';
+
 export interface ResolvedInquiryReplyContext {
+  found: boolean;
+  reason: ReplyContextLookupReason;
   to: string[];
   cc: string[];
   subject: string;
@@ -13,27 +24,37 @@ export interface ResolvedInquiryReplyContext {
   inReplyTo?: string;
   references?: string;
   sourceEmailId?: string;
+  gmailMessageId?: string;
 }
-
-const DEFAULT_SALES_SELF_EMAILS = [
-  'sales@avira.co.id',
-  'crm@sapharmajaya.co.id',
-  'kunal@avira.co.id',
-];
 
 /**
  * Resolves Reply-All recipients and Gmail threading headers for an inquiry
- * that originated from an email. Returns null for manual inquiries with no
- * linked source email or Gmail thread.
+ * that originated from an email. Uses linked IDs when present, and falls back
+ * to a strict read-only Gmail search by sender email + subject + date when
+ * source_email_id / link rows are missing.
  */
 export async function resolveInquiryReplyContext(params: {
   inquiryId: string;
   sourceEmailId?: string | null;
   fallbackSubject: string;
-  selfEmails?: string[];
-}): Promise<ResolvedInquiryReplyContext | null> {
-  const { inquiryId, sourceEmailId, fallbackSubject, selfEmails } = params;
-  const selfList = selfEmails && selfEmails.length > 0 ? selfEmails : DEFAULT_SALES_SELF_EMAILS;
+  subjectHint?: string | null;
+  contactEmail?: string | null;
+  inquiryDate?: string | null;
+  selfEmails?: readonly string[];
+}): Promise<ResolvedInquiryReplyContext> {
+  const {
+    inquiryId,
+    sourceEmailId,
+    fallbackSubject,
+    subjectHint,
+    contactEmail,
+    inquiryDate,
+    selfEmails,
+  } = params;
+  const selfList =
+    selfEmails && selfEmails.length > 0
+      ? selfEmails.map((e) => e.trim().toLowerCase())
+      : [...DEFAULT_COMPANY_SELF_EMAILS];
 
   let inboxRow: any = null;
   if (sourceEmailId) {
@@ -87,28 +108,48 @@ export async function resolveInquiryReplyContext(params: {
     }
   }
 
-  if (!inboxRow && !gmailMessageId && !gmailThreadId) {
-    return null;
+  const searchFromEmail = extractEmailAddresses(contactEmail)[0]?.toLowerCase() || '';
+  const searchSubject = (subjectHint || '').trim();
+  const canSearchFallback = !gmailMessageId && !gmailThreadId && Boolean(searchFromEmail && searchSubject);
+
+  if (!inboxRow && !gmailMessageId && !gmailThreadId && !canSearchFallback) {
+    return {
+      found: false,
+      reason: 'no_link_or_search_criteria',
+      to: [],
+      cc: [],
+      subject: fallbackSubject,
+    };
   }
 
-  // Fetch live Gmail headers (Reply-To, To, CC, Message-ID, References) when available
+  // Fetch live Gmail headers (Reply-To, To, CC, Message-ID, References)
   let liveMsg: any = null;
-  if (gmailMessageId || gmailThreadId) {
+  let lookupReason: ReplyContextLookupReason = 'not_found';
+
+  if (gmailMessageId || gmailThreadId || canSearchFallback) {
     try {
-      const { data: msgData } = await supabase.functions.invoke('gmail-inbox-message', {
+      const { data: msgData, error: invokeError } = await supabase.functions.invoke('gmail-inbox-message', {
         body: {
           account: 'crm',
           emailAddress: 'sales@avira.co.id',
           messageId: gmailMessageId || undefined,
           threadId: gmailThreadId || undefined,
+          searchSubject: canSearchFallback ? searchSubject : undefined,
+          searchFromEmail: canSearchFallback ? searchFromEmail : undefined,
+          searchBeforeDate: canSearchFallback && inquiryDate ? inquiryDate : undefined,
           includeThread: true,
         },
       });
-      if (msgData?.success) {
+
+      if (invokeError) {
+        lookupReason = 'lookup_error';
+      } else if (msgData?.code === 'AMBIGUOUS_MATCH') {
+        lookupReason = 'ambiguous';
+      } else if (msgData?.success) {
         if (Array.isArray(msgData.thread_messages) && msgData.thread_messages.length > 0) {
-          // Prefer the matching message, or the latest message in the thread
+          const targetId = gmailMessageId || msgData.message?.messageId;
           liveMsg =
-            msgData.thread_messages.find((m: any) => m.messageId === gmailMessageId) ||
+            msgData.thread_messages.find((m: any) => m.messageId === targetId) ||
             msgData.thread_messages[msgData.thread_messages.length - 1];
         } else if (msgData.message) {
           liveMsg = msgData.message;
@@ -116,7 +157,18 @@ export async function resolveInquiryReplyContext(params: {
       }
     } catch (err) {
       console.warn('[resolveInquiryReplyContext] Live Gmail header fetch skipped:', err);
+      lookupReason = 'lookup_error';
     }
+  }
+
+  if (!liveMsg && !inboxRow) {
+    return {
+      found: false,
+      reason: lookupReason,
+      to: [],
+      cc: [],
+      subject: fallbackSubject,
+    };
   }
 
   const from = liveMsg?.from || inboxRow?.from_email || '';
@@ -139,6 +191,8 @@ export async function resolveInquiryReplyContext(params: {
   const subject = buildReplySubject(liveMsg?.subject || inboxRow?.subject, fallbackSubject);
 
   return {
+    found: true,
+    reason: 'found',
     to: recipients.to,
     cc: recipients.cc,
     subject,
@@ -146,5 +200,6 @@ export async function resolveInquiryReplyContext(params: {
     inReplyTo: headers.inReplyTo,
     references: headers.references,
     sourceEmailId: inboxRow?.id,
+    gmailMessageId: liveMsg?.messageId || gmailMessageId || undefined,
   };
 }

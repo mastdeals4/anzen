@@ -13,8 +13,8 @@ import {
 } from '../../utils/emailFormatting';
 import { type CompanySnapshot, FALLBACK_COMPANY } from '../../types/company';
 import { sendPricingWorkflowEmail, type PricingEmailAttachment } from '../../services/pricingEmail';
-import { resolveInquiryReplyContext } from '../../utils/resolveInquiryReplyContext';
-import { mergeCustomerDefaultCc } from '../../utils/gmailReplyAll';
+import { resolveInquiryReplyContext, type ReplyContextLookupReason } from '../../utils/resolveInquiryReplyContext';
+import { DEFAULT_COMPANY_SELF_EMAILS, mergeCustomerDefaultCc } from '../../utils/gmailReplyAll';
 import { loadCustomerDefaultCc } from '../../services/sourcingRecipients';
 import { getSignedUrlCached } from '../../utils/signedUrlCache';
 import { findBankedDocumentsForProductMake } from '../../services/crm/documentBankService';
@@ -29,6 +29,10 @@ export interface CustomerQuoteInquiry {
   product_name: string;
   quantity: string | null;
   email_subject?: string | null;
+  mail_subject?: string | null;
+  source_email_id?: string | null;
+  inquiry_date?: string | null;
+  created_at?: string | null;
   contact_email?: string | null;
   company_name?: string | null;
 }
@@ -150,6 +154,7 @@ export function KunalCustomerQuoteModal({ isOpen, onClose, inquiry, option, opti
     inReplyTo?: string;
     references?: string;
   }>({});
+  const [replyLookupReason, setReplyLookupReason] = useState<ReplyContextLookupReason | null>(null);
 
   const handleAttachBankDoc = async (doc: any) => {
     try {
@@ -199,7 +204,7 @@ export function KunalCustomerQuoteModal({ isOpen, onClose, inquiry, option, opti
           .eq('inquiry_id', inquiry.id)
           .order('created_at', { ascending: false }),
         supabase.from('crm_inquiries')
-          .select('customer_id, product_name, source_email_id')
+          .select('customer_id, product_name, source_email_id, mail_subject, email_subject, inquiry_date, created_at')
           .eq('id', inquiry.id)
           .maybeSingle(),
       ]);
@@ -237,21 +242,24 @@ export function KunalCustomerQuoteModal({ isOpen, onClose, inquiry, option, opti
       setSubject(buildSubject(inquiry));
       setBody(buildBody(inquiry, option, options, name, co));
       setReplyThreadMeta({});
+      setReplyLookupReason(null);
 
       const [resolvedReply, customerDefaultCc] = await Promise.all([
         resolveInquiryReplyContext({
           inquiryId: inquiry.id,
-          sourceEmailId: (inquiry as any).source_email_id || inqResult.data?.source_email_id,
+          sourceEmailId: inquiry.source_email_id || inqResult.data?.source_email_id,
           fallbackSubject: buildSubject(inquiry),
+          subjectHint: inquiry.mail_subject || inqResult.data?.mail_subject || inquiry.email_subject || inqResult.data?.email_subject,
+          contactEmail: inquiry.contact_email,
+          inquiryDate: inquiry.inquiry_date || inqResult.data?.inquiry_date || inquiry.created_at || inqResult.data?.created_at,
+          selfEmails: DEFAULT_COMPANY_SELF_EMAILS,
         }).catch(() => null),
         loadCustomerDefaultCc().catch(() => [] as string[]),
       ]);
 
-      const selfMailboxAliases = ['sales@avira.co.id', 'crm@sapharmajaya.co.id', 'kunal@avira.co.id'];
-
-      if (resolvedReply) {
+      if (resolvedReply?.found) {
         const finalTo = resolvedReply.to.length > 0 ? resolvedReply.to : parseRecipients(inquiry.contact_email || '');
-        const mergedCc = mergeCustomerDefaultCc(finalTo, resolvedReply.cc, customerDefaultCc, selfMailboxAliases);
+        const mergedCc = mergeCustomerDefaultCc(finalTo, resolvedReply.cc, customerDefaultCc, [...DEFAULT_COMPANY_SELF_EMAILS]);
         if (resolvedReply.to.length > 0) setToEmail(resolvedReply.to.join(', '));
         if (mergedCc.length > 0) {
           setCcEmail(mergedCc.join(', '));
@@ -263,12 +271,16 @@ export function KunalCustomerQuoteModal({ isOpen, onClose, inquiry, option, opti
           inReplyTo: resolvedReply.inReplyTo,
           references: resolvedReply.references,
         });
-      } else if (customerDefaultCc.length > 0) {
-        const manualTo = parseRecipients(inquiry.contact_email || '');
-        const mergedManualCc = mergeCustomerDefaultCc(manualTo, [], customerDefaultCc, selfMailboxAliases);
-        if (mergedManualCc.length > 0) {
-          setCcEmail(mergedManualCc.join(', '));
-          setShowCc(true);
+        setReplyLookupReason('found');
+      } else {
+        setReplyLookupReason(resolvedReply?.reason || 'not_found');
+        if (customerDefaultCc.length > 0) {
+          const manualTo = parseRecipients(inquiry.contact_email || '');
+          const mergedManualCc = mergeCustomerDefaultCc(manualTo, [], customerDefaultCc, [...DEFAULT_COMPANY_SELF_EMAILS]);
+          if (mergedManualCc.length > 0) {
+            setCcEmail(mergedManualCc.join(', '));
+            setShowCc(true);
+          }
         }
       }
 
@@ -400,6 +412,13 @@ export function KunalCustomerQuoteModal({ isOpen, onClose, inquiry, option, opti
         </div>
 
         <div className="px-5 py-4 space-y-3">
+          {replyLookupReason && replyLookupReason !== 'found' && (
+            <div className="px-3 py-2 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800">
+              {replyLookupReason === 'ambiguous'
+                ? 'Multiple matching Gmail conversations were found for this customer and subject. Starting a new email instead of guessing — please verify To and CC recipients.'
+                : 'Original Gmail conversation could not be found. Sending as a new email (not threaded) — please verify To and CC recipients.'}
+            </div>
+          )}
           <SapRow>
             <FloatingField label="To" filled={!!toEmail} span={12}
               right={

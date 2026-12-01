@@ -317,6 +317,7 @@ export function CRM() {
       fromEmail: string;
       fromName: string;
       id?: string;
+      threadId?: string;
     },
     parsed?: any,
   ) => {
@@ -370,6 +371,8 @@ export function CRM() {
       email_body: msg.body || null,
       remarks: parsed?.remarks || '',
       source_email_id: resolvedSourceEmailUuid,
+      external_gmail_message_id: msg.id && !isValidUuid(msg.id) ? msg.id : null,
+      external_gmail_thread_id: msg.threadId || null,
       is_multi_product: products.length > 1,
       products: products.map((p: any) => ({
         productName: p.productName || '',
@@ -516,10 +519,21 @@ export function CRM() {
 
         if (error) throw error;
       } else {
-        const { items, products, is_multi_product, ...restFormData } = formData;
+        const {
+          items,
+          products,
+          is_multi_product,
+          external_gmail_message_id,
+          external_gmail_thread_id,
+          ...restFormData
+        } = formData;
         const multiProducts = (items && items.length > 0) ? items : (products && products.length > 0 ? products : []);
         const rawSourceEmailId = formData.source_email_id || prefillInquiry?.source_email_id;
         const sourceEmailId = isValidUuid(rawSourceEmailId) ? rawSourceEmailId : null;
+        const externalGmailMessageId: string | null =
+          external_gmail_message_id || prefillInquiry?.external_gmail_message_id || null;
+        const externalGmailThreadId: string | null =
+          external_gmail_thread_id || prefillInquiry?.external_gmail_thread_id || null;
 
         let createdInquiryId: string | null = createdInquiryIdRef.current;
 
@@ -628,6 +642,20 @@ export function CRM() {
             }
           } catch (e) {
             console.warn('Failed linking source email to new inquiry:', e);
+          }
+        }
+
+        if (externalGmailMessageId && createdInquiryId) {
+          try {
+            await supabase.from('email_inquiry_links').insert({
+              inquiry_id: createdInquiryId,
+              gmail_message_id: externalGmailMessageId,
+              gmail_thread_id: externalGmailThreadId || null,
+              link_type: 'customer_inquiry',
+              created_by: user.id,
+            });
+          } catch (e) {
+            console.warn('Failed linking external Gmail message to new inquiry:', e);
           }
         }
       }
