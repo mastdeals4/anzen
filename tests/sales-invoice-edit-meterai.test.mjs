@@ -56,15 +56,14 @@ test('3. Edit Invoice action is available for existing posted invoices in table 
 });
 
 test('4. Controlled adjustment workflow preserves original journal entry and payment history', () => {
-  // In handleSubmit for posted invoice, we update sales_invoices header amounts
-  // rather than deleting and recreating the journal entry via update_sales_invoice_atomic
+  // In handleSubmit for posted invoice, we call revise_posted_sales_invoice RPC
+  // atomically rather than deleting and recreating the journal entry
   assert.match(salesSource, /if \(editingInvoice\) \{/);
   assert.match(salesSource, /if \(isPostedInvoice\(editingInvoice\)\) \{/);
-  assert.match(salesSource, /from\('sales_invoices'\)\s*\.update\(\{/);
-  assert.match(salesSource, /stamp_duty_amount:\s*stampDuty/);
-  assert.match(salesSource, /total_amount:\s*total/);
-  assert.match(salesSource, /payment_status:\s*nextPaymentStatus/);
-  assert.match(salesSource, /balance_amount:\s*newBalance/);
+  assert.match(salesSource, /supabase\.rpc\(\s*'revise_posted_sales_invoice'/);
+  assert.match(salesSource, /p_stamp_duty_amount:\s*stampDuty/);
+  assert.match(salesSource, /p_total_amount:\s*total/);
+  assert.doesNotMatch(salesSource, /total_amount:\s*newQty\s*\*\s*item\.unit_price/);
 });
 
 test('5. Posted invoice edit locks product lines, batches, customer, and challan links to preserve inventory', () => {

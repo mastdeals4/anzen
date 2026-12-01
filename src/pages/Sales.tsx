@@ -1633,128 +1633,93 @@ export function Sales() {
             return;
           }
 
-          const newBalance = Math.max(0, total - currentPaid);
-          let nextPaymentStatus: 'pending' | 'partial' | 'paid' = 'pending';
-          if (newBalance <= 0.01 && currentPaid > 0) {
-            nextPaymentStatus = 'paid';
-          } else if (currentPaid > 0.01) {
-            nextPaymentStatus = 'partial';
-          } else {
-            nextPaymentStatus = 'pending';
-          }
+          // 1 & 2. Atomically revise posted invoice items (tax_amount, line_total only when changed)
+          // and invoice header via transactional RPC; database triggers synchronize 1120/4100/2130/6950/4200.
+          const { data: revisionResult, error: revisionError } = await supabase.rpc(
+            'revise_posted_sales_invoice',
+            {
+              p_invoice_id: editingInvoice.id,
+              p_items: items
+                .filter((item) => Boolean(item.id))
+                .map((item) => {
+                  const qty = Number(item.quantity) || 0;
+                  const price = Number(item.unit_price) || 0;
+                  const taxRate = Number(item.tax_rate) || 0;
+                  const lineSub = qty * price;
+                  const lineTax = (lineSub * taxRate) / 100;
+                  return {
+                    id: item.id,
+                    quantity: qty,
+                    unit_price: price,
+                    tax_rate: taxRate,
+                    tax_amount: Math.round(lineTax * 100) / 100,
+                    line_total: Math.round((lineSub + lineTax) * 100) / 100,
+                  };
+                }),
+              p_subtotal: subtotal,
+              p_tax_amount: taxAmount,
+              p_discount_amount: discount,
+              p_stamp_duty_amount: stampDuty,
+              p_total_amount: total,
+              p_due_date: dueDate.toISOString().split('T')[0],
+              p_payment_terms_days: paymentTermsDays,
+              p_po_number: formData.po_number || null,
+              p_notes: formData.notes || null,
+            }
+          );
 
-          // 1. Update sales invoice items with revised quantities and unit prices
-          for (const item of items) {
-            if (item.id) {
-              const newQty = Number(item.quantity);
+          if (revisionError) throw revisionError;
 
-              // If linked to a DC item, validate that invoice quantity does not exceed approved DC dispatched quantity
-              if (item.delivery_challan_item_id) {
-                const { data: dcItem } = await supabase
-                  .from('delivery_challan_items')
-                  .select('quantity, delivery_challans(challan_number)')
-                  .eq('id', item.delivery_challan_item_id)
-                  .maybeSingle();
+          // 3. Synchronize COGS Journal Entry ONLY when item quantities actually changed
+          if ((revisionResult as any)?.qty_changed) {
+            const { data: cogsJe, error: cogsFetchError } = await supabase
+              .from('journal_entries')
+              .select('id')
+              .eq('source_module', 'sales_invoice_cogs')
+              .eq('reference_id', editingInvoice.id)
+              .maybeSingle();
+            if (cogsFetchError) throw cogsFetchError;
 
-                const maxQty = Number(dcItem?.quantity || 0);
-                if (maxQty > 0 && newQty > maxQty + 0.0001) {
-                  showToast({
-                    type: 'error',
-                    title: 'Quantity Exceeds Delivery',
-                    message: `Invoice quantity (${newQty}) cannot exceed Delivery Challan ${(dcItem?.delivery_challans as any)?.challan_number || ''} dispatched quantity (${maxQty}). To bill additional stock, dispatch another Delivery Challan first.`,
-                  });
-                  return;
-                }
+            if (cogsJe) {
+              let totalCogs = 0;
+              for (const item of items) {
+                const unitCost = getBatchCostPerUnit(item.batch_id);
+                totalCogs += (Number(item.quantity) || 0) * unitCost;
               }
 
-              const { error: itemUpdateError } = await supabase
-                .from('sales_invoice_items')
-                .update({
-                  quantity: newQty,
-                  unit_price: item.unit_price,
-                  tax_rate: item.tax_rate,
-                  total_amount: newQty * item.unit_price,
-                })
-                .eq('id', item.id);
-              if (itemUpdateError) throw itemUpdateError;
-            }
-          }
+              if (totalCogs > 0) {
+                const { data: cogsLines, error: cogsLinesFetchError } = await supabase
+                  .from('journal_entry_lines')
+                  .select('id, account_id, chart_of_accounts(code)')
+                  .eq('journal_entry_id', cogsJe.id);
+                if (cogsLinesFetchError) throw cogsLinesFetchError;
 
-          // 2. Update sales invoice header
-          const { error: updateError } = await supabase
-            .from('sales_invoices')
-            .update({
-              stamp_duty_amount: stampDuty,
-              total_amount: total,
-              subtotal,
-              tax_amount: taxAmount,
-              discount_amount: discount,
-              due_date: dueDate.toISOString().split('T')[0],
-              payment_terms_days: paymentTermsDays,
-              po_number: formData.po_number || null,
-              notes: formData.notes || null,
-              payment_status: nextPaymentStatus,
-              balance_amount: newBalance,
-              updated_at: new Date().toISOString(),
-            })
-            .eq('id', editingInvoice.id);
-
-          if (updateError) throw updateError;
-
-          // Revenue, A/R (1120), Output VAT (2130), Bea Meterai (6950), and
-          // Sales Discount (4200) journal synchronization plus header-total
-          // derivation are handled atomically by database triggers
-          // (post_sales_invoice_journal, validate_sales_invoice_amount_equation,
-          // and derive_journal_header_totals_from_lines) on sales_invoices UPDATE.
-
-          // 3. Synchronize General Ledger (COGS Journal Entry lines if present)
-          const { data: cogsJe, error: cogsFetchError } = await supabase
-            .from('journal_entries')
-            .select('id')
-            .eq('source_module', 'sales_invoice_cogs')
-            .eq('reference_id', editingInvoice.id)
-            .maybeSingle();
-          if (cogsFetchError) throw cogsFetchError;
-
-          if (cogsJe) {
-            let totalCogs = 0;
-            for (const item of items) {
-              const unitCost = getBatchCostPerUnit(item.batch_id);
-              totalCogs += (Number(item.quantity) || 0) * unitCost;
-            }
-
-            if (totalCogs > 0) {
-              const { data: cogsLines, error: cogsLinesFetchError } = await supabase
-                .from('journal_entry_lines')
-                .select('id, account_id, chart_of_accounts(code)')
-                .eq('journal_entry_id', cogsJe.id);
-              if (cogsLinesFetchError) throw cogsLinesFetchError;
-
-              for (const line of cogsLines || []) {
-                const coaCode = (line.chart_of_accounts as any)?.code;
-                if (coaCode === '5100') {
-                  const { error: cogsDebitErr } = await supabase
-                    .from('journal_entry_lines')
-                    .update({ debit: totalCogs, credit: 0 })
-                    .eq('id', line.id);
-                  if (cogsDebitErr) throw cogsDebitErr;
-                } else if (coaCode === '1130') {
-                  const { error: cogsCreditErr } = await supabase
-                    .from('journal_entry_lines')
-                    .update({ debit: 0, credit: totalCogs })
-                    .eq('id', line.id);
-                  if (cogsCreditErr) throw cogsCreditErr;
+                for (const line of cogsLines || []) {
+                  const coaCode = (line.chart_of_accounts as any)?.code;
+                  if (coaCode === '5100') {
+                    const { error: cogsDebitErr } = await supabase
+                      .from('journal_entry_lines')
+                      .update({ debit: totalCogs, credit: 0 })
+                      .eq('id', line.id);
+                    if (cogsDebitErr) throw cogsDebitErr;
+                  } else if (coaCode === '1130') {
+                    const { error: cogsCreditErr } = await supabase
+                      .from('journal_entry_lines')
+                      .update({ debit: 0, credit: totalCogs })
+                      .eq('id', line.id);
+                    if (cogsCreditErr) throw cogsCreditErr;
+                  }
                 }
-              }
 
-              const { error: cogsHeaderErr } = await supabase
-                .from('journal_entries')
-                .update({
-                  total_debit: totalCogs,
-                  total_credit: totalCogs,
-                })
-                .eq('id', cogsJe.id);
-              if (cogsHeaderErr) throw cogsHeaderErr;
+                const { error: cogsHeaderErr } = await supabase
+                  .from('journal_entries')
+                  .update({
+                    total_debit: totalCogs,
+                    total_credit: totalCogs,
+                  })
+                  .eq('id', cogsJe.id);
+                if (cogsHeaderErr) throw cogsHeaderErr;
+              }
             }
           }
 

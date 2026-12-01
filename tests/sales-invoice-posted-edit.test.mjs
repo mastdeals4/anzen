@@ -16,13 +16,13 @@ function runDbRollback(sql) {
 
 const salesTsx = readFileSync(new URL('../src/pages/Sales.tsx', import.meta.url), 'utf8');
 
-test('1. Sales.tsx relies on database triggers for posted revenue journal sync and checks every error', () => {
+test('1. Sales.tsx relies on transactional RPC & database triggers for posted revenue journal sync and checks every error', () => {
   // Manual revenue journal/line update loop must be removed
   assert.doesNotMatch(salesTsx, /Sales Revenue line: Credit = subtotal/);
   assert.doesNotMatch(salesTsx, /PPN Keluaran line: Credit = taxAmount/);
+  assert.doesNotMatch(salesTsx, /total_amount:\s*newQty\s*\*\s*item\.unit_price/);
   // Every DB mutation in posted invoice edit throws on error
-  assert.match(salesTsx, /if \(itemUpdateError\) throw itemUpdateError;/);
-  assert.match(salesTsx, /if \(updateError\) throw updateError;/);
+  assert.match(salesTsx, /if \(revisionError\) throw revisionError;/);
   assert.match(salesTsx, /if \(cogsFetchError\) throw cogsFetchError;/);
   assert.match(salesTsx, /if \(cogsLinesFetchError\) throw cogsLinesFetchError;/);
   assert.match(salesTsx, /if \(cogsDebitErr\) throw cogsDebitErr;/);
