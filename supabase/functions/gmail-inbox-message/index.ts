@@ -273,6 +273,7 @@ Deno.serve(async (req: Request) => {
     // 1. Gather candidate Gmail connections
     const candidateConnections: GmailConnectionSecret[] = [];
     let canAccessAllMailboxes = isServiceCall || isCronCall;
+    let canAccessSharedCrmMailbox = isServiceCall || isCronCall;
     if (user?.id) {
       const { data: profile } = await supabase
         .from("user_profiles")
@@ -281,18 +282,22 @@ Deno.serve(async (req: Request) => {
         .maybeSingle();
       if (profile?.is_active && (profile?.role === "admin" || profile?.role === "manager")) {
         canAccessAllMailboxes = true;
+        canAccessSharedCrmMailbox = true;
+      } else if (profile?.is_active && (profile?.role === "sales" || profile?.role === "accounts")) {
+        canAccessSharedCrmMailbox = true;
       }
     }
 
     if (explicitConnectionId) {
       const explicitConn = await getGmailConnectionSecret(supabase, { connectionId: explicitConnectionId });
       if (explicitConn && explicitConn.is_connected) {
-        if (canAccessAllMailboxes || explicitConn.user_id === user?.id) {
+        const isSharedCrm = explicitConn.email_address?.toLowerCase() === "sales@avira.co.id";
+        if (canAccessAllMailboxes || (canAccessSharedCrmMailbox && isSharedCrm) || explicitConn.user_id === user?.id) {
           candidateConnections.push(explicitConn);
         }
       }
     }
-    if (targetAccountEmail && canAccessAllMailboxes) {
+    if (targetAccountEmail && (canAccessAllMailboxes || (canAccessSharedCrmMailbox && targetAccountEmail === "sales@avira.co.id"))) {
       const { data: connRow } = await supabase
         .from("gmail_connections")
         .select("id")
@@ -392,16 +397,7 @@ Deno.serve(async (req: Request) => {
         if (!messageId && !threadId && searchSubject && searchFromEmail) {
           const cleanSubject = searchSubject.replace(/"/g, "").trim();
           const cleanFrom = extractEmails(searchFromEmail)[0] || searchFromEmail;
-          let dateFilter = "";
-          if (/^\d{4}-\d{2}-\d{2}/.test(searchBeforeDate)) {
-            const baseDate = new Date(`${searchBeforeDate.slice(0, 10)}T00:00:00Z`);
-            if (!Number.isNaN(baseDate.getTime())) {
-              // Add 2-day buffer to account for UTC+7 timezone vs UTC email dates
-              baseDate.setUTCDate(baseDate.getUTCDate() + 2);
-              dateFilter = ` before:${baseDate.toISOString().slice(0, 10)}`;
-            }
-          }
-          const query = `from:(${cleanFrom}) subject:"${cleanSubject}"${dateFilter}`;
+          const query = `from:(${cleanFrom}) subject:"${cleanSubject}"`;
           const listResp = await fetch(
             `https://gmail.googleapis.com/gmail/v1/users/me/messages?q=${encodeURIComponent(query)}&maxResults=10`,
             { headers: { Authorization: `Bearer ${accessToken}` } }

@@ -5,6 +5,7 @@ import {
   buildReplySubject,
   computeGmailReplyAllRecipients,
   extractEmailAddresses,
+  selectVerifiedGmailCandidate,
 } from './gmailReplyAll';
 
 export type ReplyContextLookupReason =
@@ -136,7 +137,6 @@ export async function resolveInquiryReplyContext(params: {
           threadId: gmailThreadId || undefined,
           searchSubject: canSearchFallback ? searchSubject : undefined,
           searchFromEmail: canSearchFallback ? searchFromEmail : undefined,
-          searchBeforeDate: canSearchFallback && inquiryDate ? inquiryDate : undefined,
           includeThread: true,
         },
       });
@@ -153,6 +153,55 @@ export async function resolveInquiryReplyContext(params: {
             msgData.thread_messages[msgData.thread_messages.length - 1];
         } else if (msgData.message) {
           liveMsg = msgData.message;
+        }
+      }
+
+      // Unified fallback via gmail-inbox-list (same search backend as Inbox) if direct search did not resolve
+      if (!liveMsg && lookupReason !== 'ambiguous' && canSearchFallback) {
+        const cleanSubj = searchSubject.replace(/"/g, '').trim();
+        const { data: listData } = await supabase.functions.invoke('gmail-inbox-list', {
+          body: {
+            account: 'crm',
+            emailAddress: 'sales@avira.co.id',
+            query: `from:(${searchFromEmail}) "${cleanSubj}"`,
+            maxResults: 10,
+          },
+        });
+        if (listData?.success && Array.isArray(listData.messages)) {
+          const verified = selectVerifiedGmailCandidate(
+            listData.messages.map((m: any) => ({
+              messageId: m.messageId,
+              threadId: m.threadId || m.messageId,
+              from: m.from,
+              replyTo: m.replyTo,
+              subject: m.subject,
+              internalDateMs: m.internalDateMs ?? (m.date ? new Date(m.date).getTime() : null),
+            })),
+            searchFromEmail,
+            searchSubject
+          );
+          if (verified.status === 'ambiguous') {
+            lookupReason = 'ambiguous';
+          } else if (verified.status === 'found') {
+            const { data: fullData } = await supabase.functions.invoke('gmail-inbox-message', {
+              body: {
+                account: 'crm',
+                emailAddress: 'sales@avira.co.id',
+                messageId: verified.candidate.messageId,
+                threadId: verified.candidate.threadId,
+                includeThread: true,
+              },
+            });
+            if (fullData?.success) {
+              if (Array.isArray(fullData.thread_messages) && fullData.thread_messages.length > 0) {
+                liveMsg =
+                  fullData.thread_messages.find((m: any) => m.messageId === verified.candidate.messageId) ||
+                  fullData.thread_messages[fullData.thread_messages.length - 1];
+              } else if (fullData.message) {
+                liveMsg = fullData.message;
+              }
+            }
+          }
         }
       }
     } catch (err) {

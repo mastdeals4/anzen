@@ -547,9 +547,17 @@ export function CrmOmnichannelInbox({
 
   // Load conversations list
   const loadConversations = async (overrideSearch?: string) => {
+    const isExplicitSearch = overrideSearch !== undefined;
+    const effectiveSearch = (isExplicitSearch ? overrideSearch : activeGmailSearch).trim();
+
+    if (isExplicitSearch) {
+      setSelectedId(null);
+      setThreadMessages([]);
+      setDetailError(null);
+    }
+
     setLoadingList(true);
     setListError(null);
-    const effectiveSearch = overrideSearch !== undefined ? overrideSearch : activeGmailSearch;
     try {
       const items: InboxConversation[] = [];
 
@@ -564,7 +572,9 @@ export function CrmOmnichannelInbox({
       }
 
       // 2. Fetch WhatsApp & Canonical ERP conversations from enquiry_conversations
-      try {
+      // Skip unrequested DB email rows during active Gmail search so stale DB records cannot pollute results.
+      if (!effectiveSearch || channelFilter === 'whatsapp' || channelFilter === 'all') {
+        try {
         const { data: dbConversations, error: convError } = await supabase
           .from('enquiry_conversations')
           .select(
@@ -716,14 +726,18 @@ export function CrmOmnichannelInbox({
       } catch (wErr) {
         console.warn('[CrmOmnichannelInbox] WhatsApp fetch warning:', wErr);
       }
+      }
 
       // Sort by newest timestamp
       items.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-      setConversations(items);
+      const finalItems = effectiveSearch
+        ? items.filter((i) => !(i.channel === 'email' && !i.gmailMessageId && !i.gmailThreadId))
+        : items;
+      setConversations(finalItems);
 
-      if (items.length > 0) {
+      if (finalItems.length > 0) {
         const found = urlConversationId
-          ? items.find(
+          ? finalItems.find(
               (i) =>
                 i.id === urlConversationId ||
                 i.id === `wa-${urlConversationId}` ||
@@ -733,12 +747,16 @@ export function CrmOmnichannelInbox({
 
         if (found) {
           setSelectedId(found.id);
-        } else if (!selectedId || !items.some((i) => i.id === selectedId)) {
+        } else if (isExplicitSearch || !selectedId || !finalItems.some((i) => i.id === selectedId)) {
           const isMobile = typeof window !== 'undefined' && window.innerWidth < 768;
           if (!isMobile) {
-            handleSelectConversation(items[0].id);
+            handleSelectConversation(finalItems[0].id);
           }
         }
+      } else {
+        setSelectedId(null);
+        setThreadMessages([]);
+        setDetailError(null);
       }
     } catch (err: any) {
       console.error('[CrmOmnichannelInbox] Load error:', err);
@@ -776,6 +794,18 @@ export function CrmOmnichannelInbox({
   useEffect(() => {
     loadConversations();
   }, [activeMailbox, folderFilter]);
+
+  // Debounced live Gmail search so typing a subject/sender/product automatically searches Gmail
+  useEffect(() => {
+    if (channelFilter === 'whatsapp') return;
+    const trimmed = searchQuery.trim();
+    if (trimmed === activeGmailSearch) return;
+    const timer = window.setTimeout(() => {
+      handleRunGmailSearch(trimmed);
+    }, 450);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [searchQuery, channelFilter]);
 
   // Pre-fetch inquiry and customer list for quick linking
   useEffect(() => {
@@ -1051,10 +1081,18 @@ export function CrmOmnichannelInbox({
               fetchError = errMsg;
             } else if (!data?.success) {
               fetchError = data?.error || data?.code || 'Gmail message not found';
-            } else if (Array.isArray(data.thread_messages) && data.thread_messages.length > 0) {
-              fetchedMsgs = data.thread_messages
+            } else if (data?.success) {
+              const rawMsgs: any[] =
+                Array.isArray(data.thread_messages) && data.thread_messages.length > 0
+                  ? data.thread_messages
+                  : Array.isArray(data.thread) && data.thread.length > 0
+                    ? data.thread
+                    : data.message
+                      ? [data.message]
+                      : [];
+              fetchedMsgs = rawMsgs
                 .map((m: any) => ({
-                  id: m.messageId,
+                  id: m.messageId || m.id,
                   from: m.from,
                   to: m.to,
                   cc: m.cc,
