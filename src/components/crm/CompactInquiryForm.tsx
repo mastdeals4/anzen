@@ -32,9 +32,10 @@ interface CompactInquiryFormProps {
   onCancel: () => void;
   initialData?: any;
   isEditing?: boolean;
+  externalError?: string | null;
 }
 
-export function CompactInquiryForm({ onSubmit, onCancel, initialData, isEditing = false }: CompactInquiryFormProps) {
+export function CompactInquiryForm({ onSubmit, onCancel, initialData, isEditing = false, externalError = null }: CompactInquiryFormProps) {
   const { profile } = useAuth();
   const { t } = useLanguage();
   const [customers, setCustomers] = useState<Customer[]>([]);
@@ -43,6 +44,7 @@ export function CompactInquiryForm({ onSubmit, onCancel, initialData, isEditing 
   const [showCustomerDropdown, setShowCustomerDropdown] = useState(false);
   const [showAddCustomerModal, setShowAddCustomerModal] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
   const dropdownRef = useRef<HTMLDivElement>(null);
 
   const [productSuggestions, setProductSuggestions] = useState<string[]>([]);
@@ -78,6 +80,8 @@ export function CompactInquiryForm({ onSubmit, onCancel, initialData, isEditing 
     delivery_terms: initialData?.delivery_terms || '',
     aceerp_no: initialData?.aceerp_no || '',
     mail_subject: initialData?.mail_subject || '',
+    email_body: initialData?.email_body ?? null,
+    source_email_id: initialData?.source_email_id || '',
     pipeline_status: initialData?.pipeline_status || 'new',
     remarks: initialData?.remarks || '',
     internal_notes: initialData?.internal_notes || '',
@@ -286,16 +290,21 @@ export function CompactInquiryForm({ onSubmit, onCancel, initialData, isEditing 
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setSubmitError(null);
 
     // Skip product validation for multi-product inquiries
     if (!formData.is_multi_product) {
       if (!formData.product_name || !formData.quantity || !formData.company_name) {
-        alert('Please fill in all required fields: Product Name, Quantity, and Customer');
+        const msg = 'Please fill in all required fields: Product Name, Quantity, and Customer';
+        setSubmitError(msg);
+        alert(msg);
         return;
       }
     } else {
       if (!formData.company_name) {
-        alert('Please fill in Customer');
+        const msg = 'Please fill in Customer';
+        setSubmitError(msg);
+        alert(msg);
         return;
       }
     }
@@ -303,6 +312,8 @@ export function CompactInquiryForm({ onSubmit, onCancel, initialData, isEditing 
     setSubmitting(true);
     try {
       await onSubmit(formData);
+    } catch (err: any) {
+      setSubmitError(err?.message || t('errors.failedToSaveInquiry', 'Failed to save inquiry. Please try again.'));
     } finally {
       setSubmitting(false);
     }
@@ -907,6 +918,12 @@ export function CompactInquiryForm({ onSubmit, onCancel, initialData, isEditing 
             />
           </FloatingField>
         </SapRow>
+
+        {(submitError || externalError) && (
+          <div role="alert" className="p-3 rounded-lg border border-red-200 bg-red-50 text-xs text-red-800">
+            {submitError || externalError}
+          </div>
+        )}
 
         {/* Action Buttons — Sticky at bottom with safe-area spacing and non-obstructive padding */}
         <div className="flex justify-end gap-3 pt-3 border-t border-gray-200 sticky bottom-0 bg-white pb-[max(env(safe-area-inset-bottom),0.5rem)] z-10">

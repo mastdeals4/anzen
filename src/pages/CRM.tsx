@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { Component, type ErrorInfo, type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { Layout } from '../components/Layout';
 import { Modal } from '../components/Modal';
@@ -54,6 +54,46 @@ import {
 export type { Inquiry };
 
 export type CrmPrimaryTab = 'dashboard' | 'inbox' | 'followups' | 'inquiries' | 'campaigns' | 'customers' | 'documents';
+
+class CrmErrorBoundary extends Component<
+  { children: ReactNode; onReset?: () => void },
+  { hasError: boolean; errorMessage: string }
+> {
+  constructor(props: { children: ReactNode; onReset?: () => void }) {
+    super(props);
+    this.state = { hasError: false, errorMessage: '' };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, errorMessage: error?.message || 'Unexpected CRM rendering error' };
+  }
+
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error('[CRM_ERROR_BOUNDARY]', error, info);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div role="alert" className="m-4 p-4 rounded-lg border border-red-200 bg-red-50 text-red-900 space-y-2">
+          <p className="font-semibold text-sm">Something went wrong while rendering the CRM view.</p>
+          <p className="text-xs text-red-700">{this.state.errorMessage}</p>
+          <button
+            type="button"
+            onClick={() => {
+              this.setState({ hasError: false, errorMessage: '' });
+              this.props.onReset?.();
+            }}
+            className="px-3 py-1.5 text-xs font-medium bg-red-600 text-white rounded hover:bg-red-700"
+          >
+            Recover View
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
 
 export function CRM() {
   const { profile } = useAuth();
@@ -132,6 +172,8 @@ export function CRM() {
   const [modalOpen, setModalOpen] = useState(false);
   const [editingInquiry, setEditingInquiry] = useState<Inquiry | null>(null);
   const [prefillInquiry, setPrefillInquiry] = useState<any>(null);
+  const [inquirySaveError, setInquirySaveError] = useState<string | null>(null);
+  const createdInquiryIdRef = useRef<string | null>(null);
 
   // Bulk Email Handover State
   const [stagedBulkRecipients, setStagedBulkRecipients] = useState<any[]>([]);
@@ -177,6 +219,8 @@ export function CRM() {
     const create = navigationData?.crmCreateInquiry as any;
     if (!create || typeof create !== 'object') return;
     setEditingInquiry(null);
+    setInquirySaveError(null);
+    createdInquiryIdRef.current = null;
     setPrefillInquiry({
       product_name: create.product_name || '',
       company_name: create.company_name || '',
@@ -287,6 +331,8 @@ export function CRM() {
     }
 
     setEditingInquiry(null);
+    setInquirySaveError(null);
+    createdInquiryIdRef.current = null;
     const products = Array.isArray(parsed?.products) ? parsed.products : [];
     const firstProd = products[0] || {};
     const safeCompany =
@@ -346,16 +392,21 @@ export function CRM() {
   };
 
   // Form submission and customer relationship handling
-  const handleFormSubmit = async (formData: any) => {
+  const handleFormSubmit = async (formData: any, options: { skipCustomerMatch?: boolean } = {}) => {
+    setInquirySaveError(null);
     try {
       const { data: { user } } = await supabase.auth.getUser();
       if (!user) throw new Error('User not authenticated');
 
-      if (!editingInquiry && !formData.crm_contact_id) {
-        const { data: existingCustomers } = await supabase
+      if (!editingInquiry && !options.skipCustomerMatch && !formData.crm_contact_id && formData.company_name) {
+        const { data: existingCustomers, error: customersError } = await supabase
           .from('crm_contacts')
           .select('id, company_name, contact_person, email, phone, city, address')
           .eq('is_active', true);
+
+        if (customersError) {
+          console.warn('[CRM_CONTACTS_LOOKUP_WARN]', customersError);
+        }
 
         if (existingCustomers && existingCustomers.length > 0) {
           const matchResult = findBestMatch(formData.company_name, existingCustomers);
@@ -378,9 +429,10 @@ export function CRM() {
             setInquiryCounts(counts);
             setCustomerMatches([
               {
-                ...matchResult.customer,
-                similarity: matchResult.score / 100,
+                customer: matchResult.customer,
+                score: matchResult.score,
                 matchType: matchResult.matchType,
+                confidence: matchResult.confidence,
               },
             ]);
             setShowCustomerSelectionDialog(true);
@@ -392,11 +444,26 @@ export function CRM() {
       const sanitizeFormData = (data: any) => {
         const sanitized: any = {};
         const emptyToNull = (val: any) => (val === '' || val === undefined ? null : val);
+        const normalizeIsoDate = (val: any) => {
+          if (val === '' || val === undefined || val === null) return null;
+          const str = String(val).trim();
+          return /^\d{4}-\d{2}-\d{2}$/.test(str) ? str : null;
+        };
 
         // Fields that should never be sent to the crm_inquiries table
-        const excludedFields = new Set(['products', 'items']);
+        const excludedFields = new Set(['products', 'items', 'extraction_meta', 'msds_required']);
 
-        // UUID, date, timestamp, and numeric fields that must be null if empty string
+        // Date fields that must be valid YYYY-MM-DD or null
+        const dateFields = new Set([
+          'delivery_date',
+          'delivery_date_expected',
+          'coa_sent_date',
+          'msds_sent_date',
+          'sample_sent_date',
+          'price_quoted_date',
+        ]);
+
+        // UUID, optional text, timestamp, and numeric fields that must be null if empty string
         const nullableFields = new Set([
           'crm_contact_id',
           'customer_id',
@@ -406,27 +473,32 @@ export function CRM() {
           'source_email_id',
           'converted_to_quotation',
           'converted_to_order',
-          'delivery_date',
-          'delivery_date_expected',
           'next_follow_up',
           'last_contact_date',
-          'coa_sent_date',
-          'msds_sent_date',
-          'sample_sent_date',
-          'price_quoted_date',
           'lost_at',
           'closed_at',
           'purchase_price',
           'offered_price',
           'purchase_price_currency',
           'offered_price_currency',
+          'supplier_name',
+          'supplier_country',
+          'contact_person',
+          'contact_email',
+          'contact_phone',
+          'delivery_terms',
+          'aceerp_no',
+          'remarks',
+          'internal_notes',
         ]);
 
         Object.keys(data).forEach((key) => {
           if (excludedFields.has(key)) {
             return;
           }
-          if (nullableFields.has(key)) {
+          if (dateFields.has(key)) {
+            sanitized[key] = normalizeIsoDate(data[key]);
+          } else if (nullableFields.has(key)) {
             sanitized[key] = emptyToNull(data[key]);
           } else {
             sanitized[key] = data[key];
@@ -446,84 +518,104 @@ export function CRM() {
       } else {
         const { items, products, is_multi_product, ...restFormData } = formData;
         const multiProducts = (items && items.length > 0) ? items : (products && products.length > 0 ? products : []);
+        const rawSourceEmailId = formData.source_email_id || prefillInquiry?.source_email_id;
+        const sourceEmailId = isValidUuid(rawSourceEmailId) ? rawSourceEmailId : null;
 
-        let createdInquiryId: string | null = null;
+        let createdInquiryId: string | null = createdInquiryIdRef.current;
 
-        if (is_multi_product && multiProducts.length > 0) {
-          const inquiriesToInsert = multiProducts.map((item: any) =>
-            sanitizeFormData({
+        if (!createdInquiryId && sourceEmailId) {
+          const { data: existingByEmail } = await supabase
+            .from('crm_inquiries')
+            .select('id')
+            .eq('source_email_id', sourceEmailId)
+            .limit(1)
+            .maybeSingle();
+          if (existingByEmail?.id) {
+            createdInquiryId = existingByEmail.id;
+            createdInquiryIdRef.current = createdInquiryId;
+          }
+        }
+
+        if (!createdInquiryId) {
+          if (is_multi_product && multiProducts.length > 0) {
+            const inquiriesToInsert = multiProducts.map((item: any) =>
+              sanitizeFormData({
+                ...restFormData,
+                source_email_id: sourceEmailId,
+                product_name: item.product_name || item.productName,
+                specification: item.specification || null,
+                quantity: item.quantity,
+                supplier_name: item.supplier_name || item.supplierName || restFormData.supplier_name || null,
+                supplier_country: item.supplier_country || item.supplierCountry || restFormData.supplier_country || null,
+                delivery_date: item.delivery_date || item.deliveryDate || restFormData.delivery_date || null,
+                delivery_terms: item.delivery_terms || item.deliveryTerms || restFormData.delivery_terms || null,
+                inquiry_date: new Date().toISOString().split('T')[0],
+                assigned_to: user.id,
+                created_by: user.id,
+                purchase_price: item.purchase_price !== '' && item.purchase_price != null && !isNaN(parseFloat(item.purchase_price)) ? parseFloat(item.purchase_price) : null,
+                offered_price: item.offered_price !== '' && item.offered_price != null && !isNaN(parseFloat(item.offered_price)) ? parseFloat(item.offered_price) : null,
+                is_multi_product: true,
+                has_items: true,
+              })
+            );
+
+            const { data: insertedInquiries, error } = await supabase
+              .from('crm_inquiries')
+              .insert(inquiriesToInsert)
+              .select();
+
+            if (error) throw error;
+
+            if (insertedInquiries && insertedInquiries.length > 0) {
+              createdInquiryId = insertedInquiries[0].id;
+              createdInquiryIdRef.current = createdInquiryId;
+              const baseInquiryNumber = insertedInquiries[0].inquiry_number;
+              for (let i = 0; i < insertedInquiries.length; i++) {
+                await supabase
+                  .from('crm_inquiries')
+                  .update({ inquiry_number: `${baseInquiryNumber}.${i + 1}` })
+                  .eq('id', insertedInquiries[i].id);
+              }
+            }
+          } else {
+            const insertData: any = sanitizeFormData({
               ...restFormData,
-              product_name: item.product_name || item.productName,
-              specification: item.specification || null,
-              quantity: item.quantity,
-              supplier_name: item.supplier_name || item.supplierName || restFormData.supplier_name || null,
-              supplier_country: item.supplier_country || item.supplierCountry || restFormData.supplier_country || null,
-              delivery_date: item.delivery_date || item.deliveryDate || restFormData.delivery_date || null,
-              delivery_terms: item.delivery_terms || item.deliveryTerms || restFormData.delivery_terms || null,
+              source_email_id: sourceEmailId,
+              specification: formData.specification || null,
               inquiry_date: new Date().toISOString().split('T')[0],
               assigned_to: user.id,
               created_by: user.id,
-              purchase_price: item.purchase_price && !isNaN(parseFloat(item.purchase_price)) ? parseFloat(item.purchase_price) : null,
-              offered_price: item.offered_price && !isNaN(parseFloat(item.offered_price)) ? parseFloat(item.offered_price) : null,
-              is_multi_product: true,
-              has_items: true,
-            })
-          );
-
-          const { data: insertedInquiries, error } = await supabase
-            .from('crm_inquiries')
-            .insert(inquiriesToInsert)
-            .select();
-
-          if (error) throw error;
-
-          if (insertedInquiries && insertedInquiries.length > 0) {
-            createdInquiryId = insertedInquiries[0].id;
-            const baseInquiryNumber = insertedInquiries[0].inquiry_number;
-            for (let i = 0; i < insertedInquiries.length; i++) {
-              await supabase
-                .from('crm_inquiries')
-                .update({ inquiry_number: `${baseInquiryNumber}.${i + 1}` })
-                .eq('id', insertedInquiries[i].id);
-            }
-          }
-        } else {
-          const insertData: any = sanitizeFormData({
-            ...restFormData,
-            specification: formData.specification || null,
-            inquiry_date: new Date().toISOString().split('T')[0],
-            assigned_to: user.id,
-            created_by: user.id,
-            purchase_price: formData.purchase_price && !isNaN(parseFloat(formData.purchase_price)) ? parseFloat(formData.purchase_price) : null,
-            offered_price: formData.offered_price && !isNaN(parseFloat(formData.offered_price)) ? parseFloat(formData.offered_price) : null,
-            is_multi_product: false,
-            has_items: false,
-          });
-
-          const { data: insertedRows, error, status } = await supabase
-            .from('crm_inquiries')
-            .insert([insertData])
-            .select('id, inquiry_number');
-
-          if (error) {
-            console.error('[CRM_INQUIRY_INSERT_ERROR]', {
-              message: error.message,
-              code: error.code,
-              details: error.details,
-              hint: error.hint,
-              status,
-              payloadKeys: Object.keys(insertData),
+              purchase_price: formData.purchase_price !== '' && formData.purchase_price != null && !isNaN(parseFloat(formData.purchase_price)) ? parseFloat(formData.purchase_price) : null,
+              offered_price: formData.offered_price !== '' && formData.offered_price != null && !isNaN(parseFloat(formData.offered_price)) ? parseFloat(formData.offered_price) : null,
+              is_multi_product: false,
+              has_items: false,
             });
-            throw error;
-          }
 
-          createdInquiryId = insertedRows?.[0]?.id || null;
+            const { data: insertedRows, error, status } = await supabase
+              .from('crm_inquiries')
+              .insert([insertData])
+              .select('id, inquiry_number');
+
+            if (error) {
+              console.error('[CRM_INQUIRY_INSERT_ERROR]', {
+                message: error.message,
+                code: error.code,
+                details: error.details,
+                hint: error.hint,
+                status,
+                payloadKeys: Object.keys(insertData),
+              });
+              throw error;
+            }
+
+            createdInquiryId = insertedRows?.[0]?.id || null;
+            createdInquiryIdRef.current = createdInquiryId;
+          }
         }
 
-        const sourceEmailId = formData.source_email_id || prefillInquiry?.source_email_id;
-        if (isValidUuid(sourceEmailId) && createdInquiryId) {
+        if (sourceEmailId && createdInquiryId) {
           try {
-            await supabase
+            const { error: linkError } = await supabase
               .from('crm_email_inbox')
               .update({
                 converted_to_inquiry: createdInquiryId,
@@ -531,6 +623,9 @@ export function CRM() {
                 is_inquiry: true,
               })
               .eq('id', sourceEmailId);
+            if (linkError) {
+              console.warn('Failed linking source email to new inquiry:', linkError);
+            }
           } catch (e) {
             console.warn('Failed linking source email to new inquiry:', e);
           }
@@ -545,24 +640,30 @@ export function CRM() {
 
       setModalOpen(false);
       setEditingInquiry(null);
+      setInquirySaveError(null);
+      createdInquiryIdRef.current = null;
+      setPendingFormData(null);
       setPrefillInquiry(null);
-      loadInquiries();
+      await loadInquiries();
     } catch (error: any) {
+      const friendlyMessage = error?.message || t('errors.failedToSaveInquiry', 'Failed to save inquiry');
       console.error('Error saving inquiry:', {
         message: error?.message,
         code: error?.code,
         details: error?.details,
         hint: error?.hint,
       });
-      alert(t('errors.failedToSaveInquiry'));
+      setInquirySaveError(friendlyMessage);
+      throw new Error(friendlyMessage);
     }
   };
 
   const handleCustomerSelect = (customer: any) => {
     if (pendingFormData) {
-      pendingFormData.crm_contact_id = customer.id;
+      const updatedData = { ...pendingFormData, crm_contact_id: customer.id };
+      setPendingFormData(updatedData);
       setShowCustomerSelectionDialog(false);
-      handleFormSubmit(pendingFormData);
+      handleFormSubmit(updatedData).catch(() => {});
     }
   };
 
@@ -692,6 +793,8 @@ export function CRM() {
             <button
               onClick={() => {
                 setEditingInquiry(null);
+    setInquirySaveError(null);
+    createdInquiryIdRef.current = null;
                 setPrefillInquiry(null);
                 setModalOpen(true);
               }}
@@ -770,6 +873,8 @@ export function CRM() {
             canManage={canManage}
             onAddInquiry={() => {
               setEditingInquiry(null);
+    setInquirySaveError(null);
+    createdInquiryIdRef.current = null;
               setPrefillInquiry(null);
               setModalOpen(true);
             }}
@@ -856,41 +961,51 @@ export function CRM() {
           onClose={() => {
             setModalOpen(false);
             setEditingInquiry(null);
+            setInquirySaveError(null);
+            createdInquiryIdRef.current = null;
             setPrefillInquiry(null);
           }}
           title={editingInquiry ? t('crm.editInquiry') : t('crm.addNewInquiry')}
         >
-          <CompactInquiryForm
-            onSubmit={handleFormSubmit}
-            onCancel={() => {
-              setModalOpen(false);
-              setEditingInquiry(null);
-              setPrefillInquiry(null);
-            }}
-            initialData={editingInquiry || prefillInquiry}
-            isEditing={!!editingInquiry}
-          />
+          <CrmErrorBoundary onReset={() => setModalOpen(false)}>
+            <CompactInquiryForm
+              onSubmit={handleFormSubmit}
+              onCancel={() => {
+                setModalOpen(false);
+                setEditingInquiry(null);
+                setInquirySaveError(null);
+                createdInquiryIdRef.current = null;
+                setPrefillInquiry(null);
+              }}
+              initialData={editingInquiry || prefillInquiry}
+              isEditing={!!editingInquiry}
+              externalError={inquirySaveError}
+            />
+          </CrmErrorBoundary>
         </Modal>
 
         {/* Customer Deduplication & Matching Dialogs */}
-        <CustomerSelectionDialog
-          isOpen={showCustomerSelectionDialog}
-          matches={customerMatches}
-          searchTerm={pendingFormData?.company_name || ''}
-          onSelect={handleCustomerSelect}
-          onCreateNew={() => {
-            if (pendingFormData) {
-              pendingFormData.crm_contact_id = null;
+        <CrmErrorBoundary onReset={() => setShowCustomerSelectionDialog(false)}>
+          <CustomerSelectionDialog
+            isOpen={showCustomerSelectionDialog}
+            matches={customerMatches}
+            searchTerm={pendingFormData?.company_name || ''}
+            onSelect={handleCustomerSelect}
+            onCreateNew={() => {
+              if (pendingFormData) {
+                const updatedData = { ...pendingFormData, crm_contact_id: null };
+                setPendingFormData(updatedData);
+                setShowCustomerSelectionDialog(false);
+                handleFormSubmit(updatedData, { skipCustomerMatch: true }).catch(() => {});
+              }
+            }}
+            onCancel={() => {
               setShowCustomerSelectionDialog(false);
-              handleFormSubmit(pendingFormData);
-            }
-          }}
-          onCancel={() => {
-            setShowCustomerSelectionDialog(false);
-            setPendingFormData(null);
-          }}
-          inquiryCounts={inquiryCounts}
-        />
+              setPendingFormData(null);
+            }}
+            inquiryCounts={inquiryCounts}
+          />
+        </CrmErrorBoundary>
 
         <CustomerConfirmationDialog
           isOpen={showCustomerConfirmationDialog}

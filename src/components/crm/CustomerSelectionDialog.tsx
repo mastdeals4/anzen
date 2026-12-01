@@ -39,8 +39,25 @@ export function CustomerSelectionDialog({
 }: Props) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
+  const normalizedMatches = (Array.isArray(matches) ? matches : [])
+    .map((m: any) => {
+      if (!m) return null;
+      if (m.customer?.id) return m as MatchResult;
+      if (m.id) {
+        const score = typeof m.score === 'number' ? m.score : Math.round((m.similarity || 0.9) * 100);
+        return {
+          customer: m as Customer,
+          score,
+          matchType: m.matchType || 'fuzzy',
+          confidence: m.confidence || (score >= 90 ? 'high' : score >= 70 ? 'medium' : 'low'),
+        } as MatchResult;
+      }
+      return null;
+    })
+    .filter((m): m is MatchResult => Boolean(m));
+
   const handleConfirm = () => {
-    const selected = matches.find(m => m.customer.id === selectedId);
+    const selected = normalizedMatches.find(m => m.customer.id === selectedId);
     if (selected) {
       onSelect(selected.customer);
     }
@@ -86,7 +103,7 @@ export function CustomerSelectionDialog({
             <AlertCircle className="h-5 w-5 text-blue-600 mr-2 mt-0.5 flex-shrink-0" />
             <div>
               <p className="text-sm text-blue-900 font-medium">
-                We found {matches.length} existing customer{matches.length !== 1 ? 's' : ''} similar to "{searchTerm}"
+                We found {normalizedMatches.length} existing customer{normalizedMatches.length !== 1 ? 's' : ''} similar to "{searchTerm}"
               </p>
               <p className="text-xs text-blue-700 mt-1">
                 Please select the correct customer or create a new one
@@ -96,7 +113,7 @@ export function CustomerSelectionDialog({
         </div>
 
         <div className="max-h-96 overflow-y-auto space-y-2">
-          {matches.map((match) => {
+          {normalizedMatches.map((match) => {
             const inquiryCount = inquiryCounts[match.customer.id] || 0;
             const isSelected = selectedId === match.customer.id;
 
