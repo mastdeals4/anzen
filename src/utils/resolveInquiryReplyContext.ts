@@ -201,6 +201,38 @@ function pickCustomerMessageFromThread(threadMessages: any[], selfList: string[]
   return threadMessages[threadMessages.length - 1];
 }
 
+const LINK_TYPE_PRIORITY: Record<string, number> = {
+  customer_inquiry: 1,
+  customer_quote: 2,
+  generic: 3,
+};
+
+/**
+ * Selects the highest-priority customer-side link, excluding any `generic` link
+ * that actually belongs to an internal/India supplier thread in kunal_ai_email_reviews.
+ */
+export function selectPreferredCustomerLink<
+  T extends { gmail_message_id?: string | null; gmail_thread_id?: string | null; link_type?: string | null }
+>(links: T[], supplierThreadOrMsgIds: ReadonlySet<string>): T | null {
+  const candidates = (links || []).filter((l) => {
+    const lt = String(l.link_type || '').toLowerCase();
+    if (!(lt in LINK_TYPE_PRIORITY)) return false;
+    if (lt === 'generic') {
+      if (l.gmail_thread_id && supplierThreadOrMsgIds.has(l.gmail_thread_id)) return false;
+      if (l.gmail_message_id && supplierThreadOrMsgIds.has(l.gmail_message_id)) return false;
+    }
+    return Boolean(l.gmail_message_id || l.gmail_thread_id);
+  });
+
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => {
+    const pa = LINK_TYPE_PRIORITY[String(a.link_type || '').toLowerCase()] ?? 99;
+    const pb = LINK_TYPE_PRIORITY[String(b.link_type || '').toLowerCase()] ?? 99;
+    return pa - pb;
+  });
+  return candidates[0];
+}
+
 /**
  * Resolves Reply-All recipients and Gmail threading headers for an inquiry
  * that originated from an email. Uses linked IDs when present, and falls back
@@ -262,17 +294,28 @@ export async function resolveInquiryReplyContext(params: {
   if (!gmailMessageId && !gmailThreadId) {
     // Only match customer-side links when resolving customer reply context so
     // India supplier threads (india_rfq / source_reply) are never mixed into customer replies.
-    const { data: linkRow } = await supabase
-      .from('email_inquiry_links')
-      .select('gmail_message_id, gmail_thread_id, link_type')
-      .eq('inquiry_id', inquiryId)
-      .in('link_type', ['customer_inquiry', 'customer_quote', 'generic'])
-      .order('created_at', { ascending: false })
-      .limit(1)
-      .maybeSingle();
-    if (linkRow) {
-      gmailMessageId = linkRow.gmail_message_id || null;
-      gmailThreadId = linkRow.gmail_thread_id || null;
+    const [{ data: linkRows }, { data: supplierReviews }] = await Promise.all([
+      supabase
+        .from('email_inquiry_links')
+        .select('gmail_message_id, gmail_thread_id, link_type, created_at')
+        .eq('inquiry_id', inquiryId)
+        .in('link_type', ['customer_inquiry', 'customer_quote', 'generic'])
+        .order('created_at', { ascending: false })
+        .limit(20),
+      supabase
+        .from('kunal_ai_email_reviews')
+        .select('gmail_message_id, gmail_thread_id')
+        .eq('matched_inquiry_id', inquiryId),
+    ]);
+    const supplierIds = new Set<string>();
+    for (const r of supplierReviews || []) {
+      if (r.gmail_message_id) supplierIds.add(r.gmail_message_id);
+      if (r.gmail_thread_id) supplierIds.add(r.gmail_thread_id);
+    }
+    const preferred = selectPreferredCustomerLink(linkRows || [], supplierIds);
+    if (preferred) {
+      gmailMessageId = preferred.gmail_message_id || null;
+      gmailThreadId = preferred.gmail_thread_id || null;
     }
   }
 
@@ -307,6 +350,7 @@ export async function resolveInquiryReplyContext(params: {
         body: {
           account: 'crm',
           emailAddress: 'sales@avira.co.id',
+          strictMailbox: true,
           messageId: gmailMessageId || undefined,
           threadId: gmailThreadId || undefined,
           includeThread: true,
@@ -326,7 +370,9 @@ export async function resolveInquiryReplyContext(params: {
       console.warn('[resolveInquiryReplyContext] Live Gmail header fetch skipped:', err);
       lookupReason = 'lookup_error';
     }
-  } else if (canSearchFallback) {
+  }
+
+  if (!liveMsg && !inboxRow && hasSmartSignals) {
     try {
       // Multi-signal search across last 7 days (including archived emails) in sales@avira.co.id
       const queries: string[] = [];
@@ -394,6 +440,7 @@ export async function resolveInquiryReplyContext(params: {
           body: {
             account: 'crm',
             emailAddress: 'sales@avira.co.id',
+            strictMailbox: true,
             messageId: item.msg.messageId,
             threadId: item.msg.threadId,
             includeThread: true,

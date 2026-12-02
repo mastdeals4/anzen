@@ -560,39 +560,91 @@ export function CrmOmnichannelInbox({
     }
 
     const messageIds = gmailData.messages.map((m: any) => m.messageId).filter(Boolean);
+    const threadIds = Array.from(new Set(gmailData.messages.map((m: any) => m.threadId).filter(Boolean))) as string[];
     const linkMap = new Map<string, any>();
+    const threadInquiriesMap = new Map<string, Map<string, any>>();
 
-    if (messageIds.length > 0) {
-      const [{ data: linkedReviews }, { data: directLinks }] = await Promise.all([
-        supabase
-          .from('kunal_ai_email_reviews')
-          .select(
-            'gmail_message_id, matched_inquiry_id, crm_inquiries:matched_inquiry_id(id, inquiry_number, product_name, company_name, customer_id)'
-          )
-          .in('gmail_message_id', messageIds),
-        supabase
-          .from('email_inquiry_links')
-          .select(
-            'gmail_message_id, inquiry_id, crm_inquiries:inquiry_id(id, inquiry_number, product_name, company_name, customer_id)'
-          )
-          .in('gmail_message_id', messageIds),
+    const addThreadLink = (threadId: string | null | undefined, inq: any) => {
+      if (!threadId || !inq?.id) return;
+      let mapForThread = threadInquiriesMap.get(threadId);
+      if (!mapForThread) {
+        mapForThread = new Map<string, any>();
+        threadInquiriesMap.set(threadId, mapForThread);
+      }
+      if (!mapForThread.has(inq.id)) {
+        mapForThread.set(inq.id, inq);
+      }
+    };
+
+    if (messageIds.length > 0 || threadIds.length > 0) {
+      const [
+        { data: linkedReviewsByMsg },
+        { data: directLinksByMsg },
+        { data: linkedReviewsByThread },
+        { data: directLinksByThread },
+      ] = await Promise.all([
+        messageIds.length > 0
+          ? supabase
+              .from('kunal_ai_email_reviews')
+              .select(
+                'gmail_message_id, gmail_thread_id, matched_inquiry_id, crm_inquiries:matched_inquiry_id(id, inquiry_number, product_name, company_name, customer_id)'
+              )
+              .in('gmail_message_id', messageIds)
+          : Promise.resolve({ data: [] as any[] }),
+        messageIds.length > 0
+          ? supabase
+              .from('email_inquiry_links')
+              .select(
+                'gmail_message_id, gmail_thread_id, inquiry_id, crm_inquiries:inquiry_id(id, inquiry_number, product_name, company_name, customer_id)'
+              )
+              .in('gmail_message_id', messageIds)
+          : Promise.resolve({ data: [] as any[] }),
+        threadIds.length > 0
+          ? supabase
+              .from('kunal_ai_email_reviews')
+              .select(
+                'gmail_message_id, gmail_thread_id, matched_inquiry_id, crm_inquiries:matched_inquiry_id(id, inquiry_number, product_name, company_name, customer_id)'
+              )
+              .in('gmail_thread_id', threadIds)
+          : Promise.resolve({ data: [] as any[] }),
+        threadIds.length > 0
+          ? supabase
+              .from('email_inquiry_links')
+              .select(
+                'gmail_message_id, gmail_thread_id, inquiry_id, crm_inquiries:inquiry_id(id, inquiry_number, product_name, company_name, customer_id)'
+              )
+              .in('gmail_thread_id', threadIds)
+          : Promise.resolve({ data: [] as any[] }),
       ]);
 
-      (linkedReviews || []).forEach((r: any) => {
+      [...(linkedReviewsByMsg || []), ...(linkedReviewsByThread || [])].forEach((r: any) => {
         if (r.gmail_message_id && r.crm_inquiries) {
           linkMap.set(r.gmail_message_id, r.crm_inquiries);
         }
+        if (r.gmail_thread_id && r.crm_inquiries) {
+          addThreadLink(r.gmail_thread_id, r.crm_inquiries);
+        }
       });
-      (directLinks || []).forEach((r: any) => {
+      [...(directLinksByMsg || []), ...(directLinksByThread || [])].forEach((r: any) => {
         if (r.gmail_message_id && r.crm_inquiries && !linkMap.has(r.gmail_message_id)) {
           linkMap.set(r.gmail_message_id, r.crm_inquiries);
+        }
+        if (r.gmail_thread_id && r.crm_inquiries) {
+          addThreadLink(r.gmail_thread_id, r.crm_inquiries);
         }
       });
     }
 
     const mapped: InboxConversation[] = [];
     for (const m of gmailData.messages) {
-      const inq = linkMap.get(m.messageId);
+      let inq = linkMap.get(m.messageId);
+      if (!inq && m.threadId) {
+        const threadCandidates = threadInquiriesMap.get(m.threadId);
+        // Propagate thread-level association only when unambiguously linked to one inquiry
+        if (threadCandidates && threadCandidates.size === 1) {
+          inq = Array.from(threadCandidates.values())[0];
+        }
+      }
       const parsedFrom = parseEmailParticipant(m.from || '');
       const senderName = m.fromName || parsedFrom.name || parsedFrom.email || m.from || '(Unknown Sender)';
       const senderAddress = m.fromEmail || parsedFrom.email || '';
@@ -1483,10 +1535,30 @@ export function CrmOmnichannelInbox({
         if (!inq) throw new Error('Selected inquiry not found');
 
         if (selectedConversation.gmailMessageId) {
+          const threadId = selectedConversation.gmailThreadId || selectedConversation.gmailMessageId;
+          const isKunalMailbox = selectedConversation.mailboxAccount?.toLowerCase() === 'kunal@avira.co.id';
+          const linkType = isKunalMailbox ? 'generic' : 'customer_inquiry';
+
+          const { data: existingLinks } = await supabase
+            .from('email_inquiry_links')
+            .select('id')
+            .eq('inquiry_id', inq.id)
+            .eq('gmail_message_id', selectedConversation.gmailMessageId)
+            .limit(1);
+
+          if (!existingLinks || existingLinks.length === 0) {
+            await supabase.from('email_inquiry_links').insert({
+              gmail_message_id: selectedConversation.gmailMessageId,
+              gmail_thread_id: threadId,
+              inquiry_id: inq.id,
+              link_type: linkType,
+            });
+          }
+
           await supabase.from('crm_email_inbox').upsert(
             {
               message_id: selectedConversation.gmailMessageId,
-              thread_id: selectedConversation.gmailThreadId || selectedConversation.gmailMessageId,
+              thread_id: threadId,
               from_email: selectedConversation.senderAddress,
               from_name: selectedConversation.senderName,
               to_email: selectedConversation.recipientAddress || '',
@@ -1523,9 +1595,16 @@ export function CrmOmnichannelInbox({
           }
         }
 
+        const targetThreadId = selectedConversation.gmailThreadId || null;
+        const targetMailbox = selectedConversation.mailboxAccount?.toLowerCase() || '';
         setConversations((prev) =>
-          prev.map((c) =>
-            c.id === selectedConversation.id
+          prev.map((c) => {
+            const sameConversation = c.id === selectedConversation.id;
+            const sameThread =
+              Boolean(targetThreadId) &&
+              c.gmailThreadId === targetThreadId &&
+              (!targetMailbox || (c.mailboxAccount?.toLowerCase() || '') === targetMailbox);
+            return sameConversation || sameThread
               ? {
                   ...c,
                   inquiryId: inq.id,
@@ -1535,8 +1614,8 @@ export function CrmOmnichannelInbox({
                   customerId: inq.customer_id || c.customerId,
                   linkedContextType: 'Inquiry',
                 }
-              : c
-          )
+              : c;
+          })
         );
 
         setShowLinkDialog(false);

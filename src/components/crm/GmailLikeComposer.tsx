@@ -27,6 +27,14 @@ import {
 import { formatJakartaDateTime } from '../../utils/gmailInboxFormatting';
 import { DEFAULT_COMPANY_SELF_EMAILS, mergeCustomerDefaultCc } from '../../utils/gmailReplyAll';
 import { loadCustomerDefaultCc } from '../../services/sourcingRecipients';
+import { useAuth } from '../../contexts/AuthContext';
+import { canSeeInternalPricing } from '../../utils/permissions';
+import {
+  resolveSendAttemptId,
+  isAttemptBlockedByUncertainty,
+  executePostDeliveryCrmLogging,
+  type SendAttemptState,
+} from '../../utils/emailSendAttempt';
 
 interface Inquiry {
   id: string;
@@ -242,13 +250,33 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
   const [minimized, setMinimized] = useState(false);
   const [fullscreen, setFullscreen] = useState(false);
   const [currentUserName, setCurrentUserName] = useState('');
+  const { profile } = useAuth();
+  const isAdminOrOwner = canSeeInternalPricing(profile?.role, profile?.id);
   const [gmailConnected, setGmailConnected] = useState<boolean | null>(null);
-  const [deliveryResult, setDeliveryResult] = useState<{
-    delivered: boolean;
-    sentAt: string;
-    messageId?: string | null;
-    threadId?: string | null;
-    activityId?: string | null;
+  const [sendAttempt, setSendAttempt] = useState<SendAttemptState | null>(null);
+  const [lastDelivery, setLastDelivery] = useState<SendAttemptState | null>(null);
+  const [retryingLogging, setRetryingLogging] = useState(false);
+  const [sentInspection, setSentInspection] = useState<{
+    loading: boolean;
+    inspected: boolean;
+    error: string | null;
+    messages: Array<{ messageId: string; threadId: string; subject: string; to: string; date: string }>;
+  }>({ loading: false, inspected: false, error: null, messages: [] });
+  const [reconcilingAttempt, setReconcilingAttempt] = useState(false);
+  const pendingLoggingContextRef = useRef<{
+    userId: string;
+    senderMailbox: string;
+    toList: string[];
+    ccList: string[];
+    bccList: string[];
+    finalRecipientList: string[];
+    subject: string;
+    body: string;
+    allAttachmentPaths: string[];
+    attachmentUrlsCount: number;
+    uploadedFiles: Array<{ storagePath: string; fileName: string }>;
+    beforeWorkflowRows: Array<{ id: string; quote_status?: string | null }>;
+    shouldMarkCoaSent: boolean;
   } | null>(null);
   const [companyCo, setCompanyCo] = useState<CompanySnapshot>(FALLBACK_COMPANY);
   const [replyThreadMeta, setReplyThreadMeta] = useState<{
@@ -257,6 +285,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
     references?: string;
   }>({});
   const [replyLookupReason, setReplyLookupReason] = useState<ReplyContextLookupReason | null>(null);
+  const [confirmUnthreadedSend, setConfirmUnthreadedSend] = useState(false);
   const [ambiguousCandidates, setAmbiguousCandidates] = useState<SmartReplyCandidate[]>([]);
   const [cachedDefaultCc, setCachedDefaultCc] = useState<string[]>([]);
 
@@ -302,50 +331,9 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
     });
     setSelectedCrmDocs(new Set());
     setAttachments([]);
-
-    // Check if an email was already delivered in this session for this inquiry/mode
-    const sessionDeliveryKey = `crm_delivery_${inquiry.id}_${mode || 'general'}`;
-    let restoredDelivery: { delivered: boolean; sentAt: string; messageId?: string | null; threadId?: string | null } | null = null;
-    try {
-      const cached = sessionStorage.getItem(sessionDeliveryKey);
-      if (cached) {
-        const parsed = JSON.parse(cached);
-        if (parsed?.delivered && parsed?.sentAt && (Date.now() - new Date(parsed.sentAt).getTime() < 15 * 60 * 1000)) {
-          restoredDelivery = parsed;
-        } else {
-          sessionStorage.removeItem(sessionDeliveryKey);
-        }
-      }
-    } catch {
-      sessionStorage.removeItem(sessionDeliveryKey);
-    }
-
-    if (!restoredDelivery) {
-      // Check database to see if send-bulk-email already confirmed delivery in the last 15 minutes
-      const fifteenMinutesAgo = new Date(Date.now() - 15 * 60 * 1000).toISOString();
-      supabase
-        .from('crm_email_activities')
-        .select('id, gmail_message_id, gmail_thread_id, sent_date')
-        .eq('inquiry_id', inquiry.id)
-        .not('gmail_message_id', 'is', null)
-        .gte('sent_date', fifteenMinutesAgo)
-        .order('sent_date', { ascending: false })
-        .limit(1)
-        .maybeSingle()
-        .then(({ data: recentAct }) => {
-          if (recentAct?.gmail_message_id) {
-            setDeliveryResult({
-              delivered: true,
-              sentAt: recentAct.sent_date,
-              messageId: recentAct.gmail_message_id,
-              threadId: recentAct.gmail_thread_id,
-              activityId: recentAct.id,
-            });
-          }
-        });
-    }
-
-    setDeliveryResult(restoredDelivery);
+    setSendAttempt(null);
+    setLastDelivery(null);
+    pendingLoggingContextRef.current = null;
     subjectManuallyEditedRef.current = false;
 
     if (mode === 'india') {
@@ -441,13 +429,13 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
 
         // Persist smart-matched link so future Send Price calls use it directly without searching
         if (resolvedReply.matchedViaSearch && resolvedReply.gmailMessageId && resolvedReply.threadId) {
-          const { data: existingLink } = await supabase
+          const { data: existingLinks } = await supabase
             .from('email_inquiry_links')
             .select('id')
             .eq('inquiry_id', inquiry.id)
             .eq('gmail_message_id', resolvedReply.gmailMessageId)
-            .maybeSingle();
-          if (!existingLink) {
+            .limit(1);
+          if (!existingLinks || existingLinks.length === 0) {
             await supabase.from('email_inquiry_links').insert({
               inquiry_id: inquiry.id,
               gmail_message_id: resolvedReply.gmailMessageId,
@@ -707,6 +695,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
   };
 
   const sendEmail = async () => {
+    if (isAttemptBlockedByUncertainty(sendAttempt)) return;
     const sanitizedBody = DOMPurify.sanitize(body, { ADD_ATTR: ['target'] });
     if (!toEmail.trim() || !subject.trim() || !sanitizedBody.trim()) {
       alert('Please fill in To, Subject, and Body.');
@@ -811,289 +800,144 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
       // Supplier: kunal@avira.co.id
       const isSupplierRoute = mode === 'india' || mode === 'china';
       const senderMailbox = isSupplierRoute ? 'kunal@avira.co.id' : 'sales@avira.co.id';
-      const sessionDeliveryKey = `crm_delivery_${inquiry.id}_${mode || 'general'}`;
 
-      let activeDelivery = deliveryResult;
-      if (!activeDelivery) {
-        try {
-          const cached = sessionStorage.getItem(sessionDeliveryKey);
-          if (cached) {
-            const parsed = JSON.parse(cached);
-            if (parsed?.delivered && parsed?.sentAt && (Date.now() - new Date(parsed.sentAt).getTime() < 15 * 60 * 1000)) {
-              activeDelivery = parsed;
-              setDeliveryResult(parsed);
-            }
-          }
-        } catch {
-          /* ignore storage read error */
-        }
-      }
+      // Explicit send-attempt tracking:
+      // - Retry of an undelivered attempt reuses the same sendAttemptId.
+      // - A deliberate new send or resend after delivery always gets a fresh sendAttemptId.
+      const attemptId = resolveSendAttemptId(sendAttempt);
+      const pendingAttempt: SendAttemptState = {
+        sendAttemptId: attemptId,
+        delivered: false,
+        sentAt: new Date().toISOString(),
+        messageId: null,
+        threadId: null,
+        activityId: null,
+        to: toList,
+        cc: ccList,
+        bcc: bccList,
+        subject,
+        inquiryNumbers: allInquiries.map(i => i.inquiry_number),
+        failedLoggingSteps: [],
+      };
+      setSendAttempt(pendingAttempt);
 
-      let quoteSentAt = activeDelivery?.sentAt || new Date().toISOString();
+      const { data: fnData, error: fnErr } = await supabase.functions.invoke('send-bulk-email', {
+        body: {
+          ...(isSupplierRoute
+            ? {
+                requiredSenderEmail: 'kunal@avira.co.id',
+                senderEmail: 'kunal@avira.co.id',
+                replyTo: 'kunal@avira.co.id',
+                workflowType: mode === 'india' ? 'india_pricing' : 'supplier_pricing',
+              }
+            : {
+                requiredSenderEmail: 'sales@avira.co.id',
+                senderEmail: 'sales@avira.co.id',
+                replyTo: 'sales@avira.co.id',
+                workflowType: mode === 'price' ? 'customer_quote' : 'crm_bulk_email',
+              }),
+          toEmails: toList,
+          cc: ccList,
+          bcc: bccList,
+          subject,
+          body: sanitizedBody,
+          isHtml: true,
+          inquiryId: inquiry.id,
+          senderName: currentUserName,
+          attachmentUrls,
+          sendAttemptId: attemptId,
+          threadId: replyThreadMeta.threadId || replyTo?.threadId || undefined,
+          inReplyTo: replyThreadMeta.inReplyTo || replyTo?.inReplyTo || undefined,
+          references: replyThreadMeta.references || replyTo?.references || undefined,
+        },
+      });
 
-      if (!activeDelivery?.delivered) {
-        const { data: fnData, error: fnErr } = await supabase.functions.invoke('send-bulk-email', {
-          body: {
-            ...(isSupplierRoute
-              ? {
-                  requiredSenderEmail: 'kunal@avira.co.id',
-                  senderEmail: 'kunal@avira.co.id',
-                  replyTo: 'kunal@avira.co.id',
-                  workflowType: mode === 'india' ? 'india_pricing' : 'supplier_pricing',
-                }
-              : {
-                  requiredSenderEmail: 'sales@avira.co.id',
-                  senderEmail: 'sales@avira.co.id',
-                  replyTo: 'sales@avira.co.id',
-                  workflowType: mode === 'price' ? 'customer_quote' : 'crm_bulk_email',
-                }),
-            toEmails: toList,
-            cc: ccList,
-            bcc: bccList,
+      if (fnErr || !fnData?.success) {
+        const errCode = fnData?.code || '';
+        const errMsg = fnData?.error || fnErr?.message || 'Failed to send email';
+        const isExplicitRejection =
+          errMsg.includes('Gmail API error:') ||
+          errCode === 'STRICT_ACCOUNT_ROLE_VIOLATION' ||
+          errCode === 'TOKEN_REAUTH_REQUIRED' ||
+          errMsg.includes('Failed to refresh access token');
+
+        if (!isExplicitRejection) {
+          // Timeout, network drop, 409 in-flight/uncertain, or 5xx after dispatch:
+          // never auto-release claim or auto-resend; require Admin reconciliation.
+          setSendAttempt({ ...pendingAttempt, uncertain: true });
+          pendingLoggingContextRef.current = {
+            userId: user.id,
+            senderMailbox,
+            toList,
+            ccList,
+            bccList,
+            finalRecipientList,
             subject,
-            body: sanitizedBody,
-            isHtml: true,
-            inquiryId: inquiry.id,
-            senderName: currentUserName,
-            attachmentUrls,
-            threadId: replyThreadMeta.threadId || replyTo?.threadId || undefined,
-            inReplyTo: replyThreadMeta.inReplyTo || replyTo?.inReplyTo || undefined,
-            references: replyThreadMeta.references || replyTo?.references || undefined,
-          },
-        });
-
-        if (fnErr || !fnData?.success) {
-          const composedError = fnData?.code
-            ? `${fnData.code}: ${fnData?.error || fnErr?.message || 'Failed to send email'}`
-            : (fnData?.error || fnErr?.message || 'Failed to send email');
-          throw new Error(composedError);
+            body,
+            allAttachmentPaths: [
+              ...uploadedFiles.map(f => f.storagePath),
+              ...selectedDocList.map(d => d.storage_path),
+            ],
+            attachmentUrlsCount: attachmentUrls.length,
+            uploadedFiles,
+            beforeWorkflowRows,
+            shouldMarkCoaSent,
+          };
+          setSentInspection({ loading: false, inspected: false, error: null, messages: [] });
+          return;
         }
 
-        quoteSentAt = new Date().toISOString();
-        const newDelivery = {
-          delivered: true,
-          sentAt: quoteSentAt,
-          messageId: fnData?.messageId || null,
-          threadId: fnData?.threadId || null,
-          activityId: fnData?.activityId || null,
-        };
-        setDeliveryResult(newDelivery);
-        activeDelivery = newDelivery;
-        try {
-          sessionStorage.setItem(sessionDeliveryKey, JSON.stringify(newDelivery));
-        } catch {
-          /* ignore storage write error */
-        }
+        const composedError = errCode ? `${errCode}: ${errMsg}` : errMsg;
+        throw new Error(composedError);
       }
 
-      // 4. Confirmed-delivery workflow completion: delivery log, CRM activity, and durable status fields.
+      const quoteSentAt = new Date().toISOString();
+      const confirmedDelivery: SendAttemptState = {
+        sendAttemptId: attemptId,
+        delivered: true,
+        sentAt: quoteSentAt,
+        messageId: fnData?.messageId || null,
+        threadId: fnData?.threadId || null,
+        activityId: fnData?.activityId || null,
+        to: toList,
+        cc: ccList,
+        bcc: bccList,
+        subject,
+        inquiryNumbers: allInquiries.map(i => i.inquiry_number),
+        failedLoggingSteps: [],
+      };
+      // Mark Gmail delivery confirmed immediately before CRM logging runs
+      setSendAttempt(confirmedDelivery);
+      setLastDelivery(confirmedDelivery);
+
       const allAttachmentPaths = [
         ...uploadedFiles.map(f => f.storagePath),
         ...selectedDocList.map(d => d.storage_path),
       ];
+      pendingLoggingContextRef.current = {
+        userId: user.id,
+        senderMailbox,
+        toList,
+        ccList,
+        bccList,
+        finalRecipientList,
+        subject,
+        body,
+        allAttachmentPaths,
+        attachmentUrlsCount: attachmentUrls.length,
+        uploadedFiles,
+        beforeWorkflowRows,
+        shouldMarkCoaSent,
+      };
 
-      if (activeDelivery?.messageId || activeDelivery?.threadId) {
-        if (mode === 'india') {
-          for (const inq of allInquiries) {
-            const { data: existingLink } = await supabase
-              .from('email_inquiry_links')
-              .select('id')
-              .eq('inquiry_id', inq.id)
-              .eq('gmail_message_id', activeDelivery.messageId)
-              .maybeSingle();
-            if (!existingLink) {
-              await supabase.from('email_inquiry_links').insert({
-                gmail_message_id: activeDelivery.messageId,
-                gmail_thread_id: activeDelivery.threadId,
-                inquiry_id: inq.id,
-                link_type: 'india_rfq',
-              }).then(() => {}, () => {});
-            }
-          }
-        } else {
-          await supabase.from('email_inquiry_links').insert({
-            gmail_message_id: activeDelivery.messageId,
-            gmail_thread_id: activeDelivery.threadId,
-            inquiry_id: inquiry.id,
-            link_type: mode === 'price' ? 'customer_quote' : 'generic',
-          }).then(() => {}, () => {});
-        }
+      const { failedSteps } = await runPostDeliveryCrmLogging(confirmedDelivery, pendingLoggingContextRef.current);
+      if (failedSteps.length > 0) {
+        const withFailures = { ...confirmedDelivery, failedLoggingSteps: failedSteps };
+        setSendAttempt(withFailures);
+        setLastDelivery(withFailures);
+      } else {
+        pendingLoggingContextRef.current = null;
       }
-
-      const { data: campaign, error: campaignError } = await supabase
-        .from('bulk_email_campaigns')
-        .insert({
-          subject,
-          total_recipients: finalRecipientList.length,
-          sent_count: finalRecipientList.length,
-          failed_count: 0,
-          status: 'completed',
-          has_attachments: attachmentUrls.length > 0,
-          template_id: null,
-          started_at: quoteSentAt,
-          completed_at: quoteSentAt,
-          created_by: user.id,
-        })
-        .select('id')
-        .single();
-      if (campaignError || !campaign) throw new Error(`Delivery Log campaign failed: ${campaignError?.message || 'No campaign id returned'}`);
-
-      const recipientRows = finalRecipientList.map(email => ({
-        campaign_id: campaign.id,
-        contact_id: null,
-        company_name: inquiry.company_name || '',
-        email,
-        status: 'sent',
-        error_message: null,
-        sent_at: quoteSentAt,
-      }));
-      const { error: recipientsError } = await supabase.from('bulk_email_recipients').insert(recipientRows);
-      if (recipientsError) throw new Error(`Delivery Log recipients failed: ${recipientsError.message}`);
-
-      const activityIds: string[] = [];
-      for (const inq of allInquiries) {
-        let activityId = (activeDelivery as any)?.activityId || null;
-
-        if (!activityId) {
-          // trg_crm_email_activities_dedup transparently suppresses duplicate activity insert
-          // when send-bulk-email has already recorded the outbound message, returning 0 rows.
-          // Using maybeSingle() avoids PGRST116 ("Cannot coerce the result to a single JSON object").
-          const { data: activityData, error: activityError } = await supabase.from('crm_email_activities').insert([{
-            inquiry_id: inq.id,
-            email_type: 'sent',
-            from_email: senderMailbox,
-            to_email: toList,
-            cc_email: ccList.length > 0 ? ccList : null,
-            bcc_email: bccList.length > 0 ? bccList : null,
-            subject,
-            body,
-            attachment_urls: allAttachmentPaths.length > 0 ? allAttachmentPaths : null,
-            sent_date: new Date().toISOString(),
-            created_by: user.id,
-            gmail_message_id: activeDelivery?.messageId || null,
-            gmail_thread_id: activeDelivery?.threadId || null,
-          }]).select('id').maybeSingle();
-
-          if (activityError) {
-            throw new Error(`Email activity log failed for ${inq.inquiry_number}: ${activityError.message}`);
-          }
-
-          activityId = activityData?.id || null;
-        }
-
-        if (!activityId) {
-          // If deduplication trigger suppressed the duplicate insert, look up the existing activity row
-          const query = supabase.from('crm_email_activities').select('id');
-          if (activeDelivery?.messageId) {
-            query.eq('gmail_message_id', activeDelivery.messageId);
-          } else {
-            query.eq('inquiry_id', inq.id).eq('subject', subject).order('sent_date', { ascending: false });
-          }
-          const { data: existingAct } = await query.limit(1).maybeSingle();
-          activityId = existingAct?.id || null;
-        }
-        if (activityId) activityIds.push(activityId);
-
-        // 5. Record newly uploaded files in crm_product_documents
-        if (uploadedFiles.length > 0) {
-          const rows = uploadedFiles.map(({ storagePath, fileName }) => {
-            const docType = inferDocumentType(fileName, mode);
-            return {
-              inquiry_id: inq.id,
-              product_name: inq.product_name,
-              make: inq.supplier_name || null,
-              document_type: docType,
-              original_file_name: fileName,
-              display_file_name: fileName,
-              storage_bucket: 'crm-documents',
-              storage_path: storagePath,
-              is_permanent: false,
-              lifecycle_status: 'TEMP',
-              uploaded_by: user.id,
-            };
-          });
-          const { error: productDocError } = await supabase.from('crm_product_documents').insert(rows);
-          if (productDocError) {
-            throw new Error(`Product document save failed: ${productDocError.message}`);
-          }
-        }
-      }
-
-      const timelineRows = allInquiries.map(inq => ({
-        inquiry_id: inq.id,
-        event_type: 'email_sent',
-        event_title: mode === 'price' ? 'Quotation email sent' : mode === 'coa' ? 'COA/MSDS email sent' : mode === 'india' ? 'Sent To India' : mode === 'china' ? 'Sent To China Team' : 'Email sent',
-        event_description: `Subject: ${subject}`,
-        old_value: beforeWorkflowRows.find(row => row.id === inq.id)?.quote_status || 'not_sent',
-        new_value: mode === 'price' ? 'sent' : null,
-        related_email_id: activityIds[0] || null,
-        performed_by: user.id,
-        event_timestamp: quoteSentAt,
-      }));
-      const { error: timelineError } = await supabase.from('crm_inquiry_timeline').insert(timelineRows);
-      if (timelineError) throw new Error(`Inquiry timeline failed: ${timelineError.message}`);
-
-      const activityLogRows = allInquiries.map(inq => ({
-        inquiry_id: inq.id,
-        activity_type: 'email_sent',
-        activity_title: mode === 'price' ? 'Quotation email sent' : mode === 'coa' ? 'COA/MSDS email sent' : mode === 'india' ? 'Sent To India' : mode === 'china' ? 'Sent To China Team' : 'Email sent',
-        activity_description: `Subject: ${subject}`,
-        activity_date: quoteSentAt,
-        attachments: allAttachmentPaths.length > 0 ? allAttachmentPaths : null,
-        created_by: user.id,
-      }));
-      const { error: activityLogError } = await supabase.from('crm_activity_logs').insert(activityLogRows);
-      if (activityLogError) throw new Error(`Activity log failed: ${activityLogError.message}`);
-
-      // 6. Auto-update inquiry status after confirmed Gmail delivery.
-      for (const inq of allInquiries) {
-        const updateData: Record<string, unknown> = {};
-        if (mode === 'price') {
-          updateData.price_quoted = true;
-          updateData.price_quoted_date = new Date().toISOString().split('T')[0];
-          updateData.status = 'price_quoted';
-          updateData.price_sent_at = quoteSentAt;
-          updateData.quote_status = 'sent';
-          updateData.quote_sent_at = quoteSentAt;
-        } else if (mode === 'coa') {
-          updateData.coa_sent = true;
-          updateData.coa_sent_date = new Date().toISOString().split('T')[0];
-          updateData.coa_sent_at = quoteSentAt;
-        } else if (mode === 'india') {
-          const isFirstSend = !inq.source_status || inq.source_status === 'not_sent';
-          updateData.sent_to_india = true;
-          updateData.sent_to_india_at = quoteSentAt;
-          updateData.sent_to_india_by = user.id;
-          updateData.last_sourcing_sent_at = quoteSentAt;
-          updateData.source_status = isFirstSend ? 'sent' : 'waiting_reply';
-        } else if (mode === 'china') {
-          const isFirstSend = !inq.source_status || inq.source_status === 'not_sent';
-          updateData.sent_to_china = true;
-          updateData.sent_to_china_at = quoteSentAt;
-          updateData.sent_to_china_by = user.id;
-          updateData.last_sourcing_sent_at = quoteSentAt;
-          updateData.source_status = isFirstSend ? 'sent' : 'waiting_reply';
-        }
-        if (shouldMarkCoaSent) {
-          updateData.coa_sent = true;
-          updateData.coa_sent_date = new Date().toISOString().split('T')[0];
-          updateData.coa_sent_at = quoteSentAt;
-        }
-        if (Object.keys(updateData).length > 0) {
-          const { error: updateError } = await supabase.from('crm_inquiries').update(updateData).eq('id', inq.id);
-          if (updateError) {
-            throw new Error(`Email was delivered successfully (Message ID: ${activeDelivery?.messageId || 'sent'}), but updating status for inquiry ${inq.inquiry_number} failed: ${updateError.message}. Click Send to retry saving status.`);
-          }
-        }
-      }
-
-      try {
-        sessionStorage.removeItem(sessionDeliveryKey);
-      } catch {
-        /* ignore storage cleanup error */
-      }
-      setDeliveryResult(null);
-      onClose();
     } catch (err: unknown) {
       console.error('Email send error:', err);
       const errorMessage = err instanceof Error ? err.message : (typeof err === 'string' ? err : 'Failed to send email. Please try again.');
@@ -1105,6 +949,351 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
       }
     } finally {
       setSending(false);
+    }
+  };
+
+  const runPostDeliveryCrmLogging = async (
+    delivery: SendAttemptState,
+    ctx: NonNullable<typeof pendingLoggingContextRef.current>
+  ) => {
+    const quoteSentAt = delivery.sentAt;
+    const activityIds: string[] = delivery.activityId ? [delivery.activityId] : [];
+
+    const steps = [
+      {
+        name: 'email_inquiry_links',
+        run: async () => {
+          if (!delivery.messageId && !delivery.threadId) return;
+          const linkType = mode === 'india' ? 'india_rfq' : mode === 'price' ? 'customer_quote' : 'generic';
+          const targets = mode === 'india' || mode === 'price' ? allInquiries : [inquiry];
+          for (const inq of targets) {
+            const { data: existingLinks } = await supabase
+              .from('email_inquiry_links')
+              .select('id')
+              .eq('inquiry_id', inq.id)
+              .eq('gmail_message_id', delivery.messageId)
+              .limit(1);
+            if (!existingLinks || existingLinks.length === 0) {
+              const { error } = await supabase.from('email_inquiry_links').insert({
+                gmail_message_id: delivery.messageId,
+                gmail_thread_id: delivery.threadId,
+                inquiry_id: inq.id,
+                link_type: linkType,
+              });
+              if (error) throw error;
+            }
+          }
+        },
+      },
+      {
+        name: 'bulk_email_campaigns',
+        run: async () => {
+          const { data: campaign, error: campaignError } = await supabase
+            .from('bulk_email_campaigns')
+            .insert({
+              subject: ctx.subject,
+              total_recipients: ctx.finalRecipientList.length,
+              sent_count: ctx.finalRecipientList.length,
+              failed_count: 0,
+              status: 'completed',
+              has_attachments: ctx.attachmentUrlsCount > 0,
+              template_id: null,
+              started_at: quoteSentAt,
+              completed_at: quoteSentAt,
+              created_by: ctx.userId,
+            })
+            .select('id')
+            .single();
+          if (campaignError || !campaign) {
+            throw new Error(campaignError?.message || 'No campaign id returned');
+          }
+          const recipientRows = ctx.finalRecipientList.map(email => ({
+            campaign_id: campaign.id,
+            contact_id: null,
+            company_name: inquiry.company_name || '',
+            email,
+            status: 'sent',
+            error_message: null,
+            sent_at: quoteSentAt,
+          }));
+          const { error: recipientsError } = await supabase.from('bulk_email_recipients').insert(recipientRows);
+          if (recipientsError) throw recipientsError;
+        },
+      },
+      {
+        name: 'crm_email_activities',
+        run: async () => {
+          for (const inq of allInquiries) {
+            // Check if this sendAttemptId + inquiry already has a logged activity
+            if (delivery.messageId) {
+              const { data: existing } = await supabase
+                .from('crm_email_activities')
+                .select('id')
+                .eq('inquiry_id', inq.id)
+                .eq('gmail_message_id', delivery.messageId)
+                .limit(1);
+              if (existing && existing.length > 0) {
+                activityIds.push(existing[0].id);
+                continue;
+              }
+            }
+            const basePayload = {
+              inquiry_id: inq.id,
+              email_type: 'sent',
+              from_email: ctx.senderMailbox,
+              to_email: ctx.toList,
+              cc_email: ctx.ccList.length > 0 ? ctx.ccList : null,
+              bcc_email: ctx.bccList.length > 0 ? ctx.bccList : null,
+              subject: ctx.subject,
+              body: ctx.body,
+              attachment_urls: ctx.allAttachmentPaths.length > 0 ? ctx.allAttachmentPaths : null,
+              sent_date: quoteSentAt,
+              created_by: ctx.userId,
+              gmail_message_id: delivery.messageId || null,
+              gmail_thread_id: delivery.threadId || null,
+            };
+            const { data: actData, error: actErr } = await supabase
+              .from('crm_email_activities')
+              .insert([{ ...basePayload, send_attempt_id: delivery.sendAttemptId }])
+              .select('id')
+              .maybeSingle();
+            if (actErr) {
+              if (String(actErr.message || '').includes('send_attempt_id')) {
+                const { data: retryData, error: retryErr } = await supabase
+                  .from('crm_email_activities')
+                  .insert([basePayload])
+                  .select('id')
+                  .maybeSingle();
+                if (retryErr) throw retryErr;
+                if (retryData?.id) activityIds.push(retryData.id);
+              } else {
+                throw actErr;
+              }
+            } else if (actData?.id) {
+              activityIds.push(actData.id);
+            }
+          }
+        },
+      },
+      {
+        name: 'crm_product_documents',
+        run: async () => {
+          if (ctx.uploadedFiles.length === 0) return;
+          for (const inq of allInquiries) {
+            const rows = ctx.uploadedFiles.map(({ storagePath, fileName }) => ({
+              inquiry_id: inq.id,
+              product_name: inq.product_name,
+              make: inq.supplier_name || null,
+              document_type: inferDocumentType(fileName, mode),
+              original_file_name: fileName,
+              display_file_name: fileName,
+              storage_bucket: 'crm-documents',
+              storage_path: storagePath,
+              is_permanent: false,
+              lifecycle_status: 'TEMP',
+              uploaded_by: ctx.userId,
+            }));
+            const { error } = await supabase.from('crm_product_documents').insert(rows);
+            if (error) throw error;
+          }
+        },
+      },
+      {
+        name: 'crm_inquiry_timeline',
+        run: async () => {
+          const timelineRows = allInquiries.map(inq => ({
+            inquiry_id: inq.id,
+            event_type: 'email_sent',
+            event_title: mode === 'price' ? 'Quotation email sent' : mode === 'coa' ? 'COA/MSDS email sent' : mode === 'india' ? 'Sent To India' : mode === 'china' ? 'Sent To China Team' : 'Email sent',
+            event_description: `Subject: ${ctx.subject}`,
+            old_value: ctx.beforeWorkflowRows.find(row => row.id === inq.id)?.quote_status || 'not_sent',
+            new_value: mode === 'price' ? 'sent' : null,
+            related_email_id: activityIds[0] || null,
+            performed_by: ctx.userId,
+            event_timestamp: quoteSentAt,
+          }));
+          const { error } = await supabase.from('crm_inquiry_timeline').insert(timelineRows);
+          if (error) throw error;
+        },
+      },
+      {
+        name: 'crm_activity_logs',
+        run: async () => {
+          const activityLogRows = allInquiries.map(inq => ({
+            inquiry_id: inq.id,
+            activity_type: 'email_sent',
+            activity_title: mode === 'price' ? 'Quotation email sent' : mode === 'coa' ? 'COA/MSDS email sent' : mode === 'india' ? 'Sent To India' : mode === 'china' ? 'Sent To China Team' : 'Email sent',
+            activity_description: `Subject: ${ctx.subject}`,
+            activity_date: quoteSentAt,
+            attachments: ctx.allAttachmentPaths.length > 0 ? ctx.allAttachmentPaths : null,
+            created_by: ctx.userId,
+          }));
+          const { error } = await supabase.from('crm_activity_logs').insert(activityLogRows);
+          if (error) throw error;
+        },
+      },
+      {
+        name: 'crm_inquiries_status',
+        run: async () => {
+          for (const inq of allInquiries) {
+            const updateData: Record<string, unknown> = {};
+            if (mode === 'price') {
+              updateData.price_quoted = true;
+              updateData.price_quoted_date = new Date().toISOString().split('T')[0];
+              updateData.status = 'price_quoted';
+              updateData.price_sent_at = quoteSentAt;
+              updateData.quote_status = 'sent';
+              updateData.quote_sent_at = quoteSentAt;
+            } else if (mode === 'coa') {
+              updateData.coa_sent = true;
+              updateData.coa_sent_date = new Date().toISOString().split('T')[0];
+              updateData.coa_sent_at = quoteSentAt;
+            } else if (mode === 'india') {
+              const isFirstSend = !inq.source_status || inq.source_status === 'not_sent';
+              updateData.sent_to_india = true;
+              updateData.sent_to_india_at = quoteSentAt;
+              updateData.sent_to_india_by = ctx.userId;
+              updateData.last_sourcing_sent_at = quoteSentAt;
+              updateData.source_status = isFirstSend ? 'sent' : 'waiting_reply';
+            } else if (mode === 'china') {
+              const isFirstSend = !inq.source_status || inq.source_status === 'not_sent';
+              updateData.sent_to_china = true;
+              updateData.sent_to_china_at = quoteSentAt;
+              updateData.sent_to_china_by = ctx.userId;
+              updateData.last_sourcing_sent_at = quoteSentAt;
+              updateData.source_status = isFirstSend ? 'sent' : 'waiting_reply';
+            }
+            if (ctx.shouldMarkCoaSent) {
+              updateData.coa_sent = true;
+              updateData.coa_sent_date = new Date().toISOString().split('T')[0];
+              updateData.coa_sent_at = quoteSentAt;
+            }
+            if (Object.keys(updateData).length > 0) {
+              const { error } = await supabase.from('crm_inquiries').update(updateData).eq('id', inq.id);
+              if (error) throw error;
+            }
+          }
+        },
+      },
+    ];
+
+    return await executePostDeliveryCrmLogging(steps);
+  };
+
+  const retryCrmLogging = async () => {
+    if (!lastDelivery || !pendingLoggingContextRef.current) return;
+    setRetryingLogging(true);
+    try {
+      const { failedSteps } = await runPostDeliveryCrmLogging(lastDelivery, pendingLoggingContextRef.current);
+      const updated = { ...lastDelivery, failedLoggingSteps: failedSteps };
+      setSendAttempt(updated);
+      setLastDelivery(updated);
+      if (failedSteps.length === 0) {
+        pendingLoggingContextRef.current = null;
+      }
+    } finally {
+      setRetryingLogging(false);
+    }
+  };
+
+  const inspectGmailSentForUncertainAttempt = async () => {
+    const isSupplierRoute = mode === 'india' || mode === 'china';
+    const mailboxEmail = isSupplierRoute ? 'kunal@avira.co.id' : 'sales@avira.co.id';
+    setSentInspection({ loading: true, inspected: false, error: null, messages: [] });
+    try {
+      const { data, error } = await supabase.functions.invoke('gmail-inbox-list', {
+        body: {
+          account: isSupplierRoute ? 'pricing' : 'crm',
+          emailAddress: mailboxEmail,
+          query: 'in:sent',
+          maxResults: 10,
+        },
+      });
+      if (error || !data?.success) {
+        throw new Error(data?.error || error?.message || 'Failed to inspect Gmail Sent mail');
+      }
+      const msgs = (data.messages || []).map((m: any) => ({
+        messageId: m.messageId,
+        threadId: m.threadId || m.messageId,
+        subject: m.subject || '(No Subject)',
+        to: m.to || m.toEmail || '',
+        date: m.date || '',
+      }));
+      setSentInspection({ loading: false, inspected: true, error: null, messages: msgs });
+    } catch (err: any) {
+      setSentInspection({
+        loading: false,
+        inspected: true,
+        error: err?.message || 'Could not inspect Gmail Sent mail',
+        messages: [],
+      });
+    }
+  };
+
+  const handleReconcileUncertainAsDelivered = async (msg: { messageId: string; threadId: string }) => {
+    if (!sendAttempt?.sendAttemptId) return;
+    setReconcilingAttempt(true);
+    try {
+      const { data, error } = await supabase.functions.invoke('send-bulk-email', {
+        body: {
+          action: 'reconcile_attempt',
+          sendAttemptId: sendAttempt.sendAttemptId,
+          gmailMessageId: msg.messageId,
+          gmailThreadId: msg.threadId,
+        },
+      });
+      if (error || !data?.success) {
+        throw new Error(data?.error || error?.message || 'Failed to reconcile delivery');
+      }
+      const confirmed: SendAttemptState = {
+        ...sendAttempt,
+        delivered: true,
+        uncertain: false,
+        messageId: data.messageId || msg.messageId,
+        threadId: data.threadId || msg.threadId,
+        activityId: data.activityId || null,
+        failedLoggingSteps: [],
+      };
+      setSendAttempt(confirmed);
+      setLastDelivery(confirmed);
+      setSentInspection({ loading: false, inspected: false, error: null, messages: [] });
+      if (pendingLoggingContextRef.current) {
+        const { failedSteps } = await runPostDeliveryCrmLogging(confirmed, pendingLoggingContextRef.current);
+        if (failedSteps.length > 0) {
+          const withFailures = { ...confirmed, failedLoggingSteps: failedSteps };
+          setSendAttempt(withFailures);
+          setLastDelivery(withFailures);
+        } else {
+          pendingLoggingContextRef.current = null;
+        }
+      }
+    } catch (err: any) {
+      alert(err?.message || 'Failed to reconcile delivery');
+    } finally {
+      setReconcilingAttempt(false);
+    }
+  };
+
+  const handleConfirmNotDeliveredAndUnlock = async () => {
+    if (!sendAttempt?.sendAttemptId) return;
+    setReconcilingAttempt(true);
+    try {
+      const { data, error } = await supabase.functions.invoke('send-bulk-email', {
+        body: {
+          action: 'confirm_not_delivered',
+          sendAttemptId: sendAttempt.sendAttemptId,
+        },
+      });
+      if (error || !data?.success) {
+        throw new Error(data?.error || error?.message || 'Failed to release unconfirmed attempt');
+      }
+      setSendAttempt(null);
+      pendingLoggingContextRef.current = null;
+      setSentInspection({ loading: false, inspected: false, error: null, messages: [] });
+    } catch (err: any) {
+      alert(err?.message || 'Failed to unlock send attempt');
+    } finally {
+      setReconcilingAttempt(false);
     }
   };
 
@@ -1231,10 +1420,19 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
                   <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
                   <span>
                     {replyLookupReason === 'ambiguous' && ambiguousCandidates.length > 0
-                      ? 'Multiple matching customer Gmail conversations were found. Select the right conversation to reply in-thread, or continue as a new email:'
+                      ? 'Multiple matching customer Gmail conversations were found. Select the right conversation to reply in-thread, or confirm sending as a new email:'
                       : 'Original Gmail conversation could not be found. Sending as a new email (not threaded) — please verify To and CC recipients.'}
                   </span>
                 </div>
+                <label className="flex items-center gap-2 pl-6 text-[11px] font-medium text-amber-950 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={confirmUnthreadedSend}
+                    onChange={(e) => setConfirmUnthreadedSend(e.target.checked)}
+                    className="rounded border-amber-400 text-amber-700"
+                  />
+                  <span>I understand — send as a new unthreaded email</span>
+                </label>
                 {replyLookupReason === 'ambiguous' && ambiguousCandidates.length > 0 && (
                   <div className="space-y-1.5 pl-6 max-h-40 overflow-y-auto">
                     {ambiguousCandidates.map((cand) => (
@@ -1271,15 +1469,16 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
                               references: cand.references,
                             });
                             setReplyLookupReason('found');
+                            setConfirmUnthreadedSend(false);
                             setAmbiguousCandidates([]);
                             // Persist confirmed link to email_inquiry_links (deduplicated)
-                            const { data: existingLink } = await supabase
+                            const { data: existingLinks } = await supabase
                               .from('email_inquiry_links')
                               .select('id')
                               .eq('inquiry_id', inquiry.id)
                               .eq('gmail_message_id', cand.messageId)
-                              .maybeSingle();
-                            if (!existingLink) {
+                              .limit(1);
+                            if (!existingLinks || existingLinks.length === 0) {
                               await supabase.from('email_inquiry_links').insert({
                                 inquiry_id: inquiry.id,
                                 gmail_message_id: cand.messageId,
@@ -1294,6 +1493,134 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
                         </button>
                       </div>
                     ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Delivery status uncertain — Admin Sent Mail reconciliation */}
+            {isAttemptBlockedByUncertainty(sendAttempt) && (
+              <div className="px-4 py-2.5 bg-red-50 border-b border-red-200 text-xs text-red-950 space-y-2">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-start gap-2">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                    <div className="space-y-0.5">
+                      <div className="font-bold text-red-900">
+                        Delivery status uncertain — automatic resend paused
+                      </div>
+                      <p className="text-[11px] text-red-800">
+                        The Gmail request timed out or its delivery result could not be confirmed for attempt{' '}
+                        <span className="font-mono">{sendAttempt?.sendAttemptId?.slice(0, 8)}</span>.
+                        To prevent duplicate emails, a new send is blocked until an administrator inspects Gmail Sent Mail and reconciles this attempt.
+                      </p>
+                    </div>
+                  </div>
+                  {isAdminOrOwner && (
+                    <button
+                      type="button"
+                      disabled={sentInspection.loading || reconcilingAttempt}
+                      onClick={() => void inspectGmailSentForUncertainAttempt()}
+                      className="px-2.5 py-1 text-[11px] font-semibold bg-white border border-red-300 text-red-800 rounded hover:bg-red-100 shrink-0"
+                    >
+                      {sentInspection.loading ? 'Inspecting…' : 'Inspect Gmail Sent Mail'}
+                    </button>
+                  )}
+                </div>
+
+                {isAdminOrOwner && sentInspection.inspected && (
+                  <div className="ml-6 p-2 bg-white border border-red-200 rounded space-y-2">
+                    {sentInspection.error ? (
+                      <div className="text-[11px] text-red-700">{sentInspection.error}</div>
+                    ) : sentInspection.messages.length === 0 ? (
+                      <div className="text-[11px] text-gray-600">No recent Sent messages found in mailbox.</div>
+                    ) : (
+                      <div className="space-y-1.5 max-h-40 overflow-y-auto">
+                        {sentInspection.messages.map((m) => (
+                          <div key={m.messageId} className="flex items-center justify-between gap-2 text-[11px] border-b border-gray-100 pb-1 last:border-b-0">
+                            <div className="min-w-0">
+                              <div className="font-semibold text-gray-900 truncate">{m.subject}</div>
+                              <div className="text-gray-600 truncate">
+                                To: {m.to || '—'} · {m.date ? formatJakartaDateTime(m.date) : ''} · <span className="font-mono">{m.messageId}</span>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              disabled={reconcilingAttempt}
+                              onClick={() => void handleReconcileUncertainAsDelivered(m)}
+                              className="px-2 py-1 text-[10px] font-semibold bg-emerald-600 text-white rounded hover:bg-emerald-700 shrink-0"
+                            >
+                              Confirm Delivered
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                    <div className="flex items-center justify-between pt-1 border-t border-gray-100">
+                      <span className="text-[10px] text-gray-500">
+                        Only unlock if you confirmed the email is NOT in Gmail Sent Mail.
+                      </span>
+                      <button
+                        type="button"
+                        disabled={reconcilingAttempt}
+                        onClick={() => void handleConfirmNotDeliveredAndUnlock()}
+                        className="px-2.5 py-1 text-[11px] font-semibold bg-red-600 text-white rounded hover:bg-red-700 disabled:opacity-50"
+                      >
+                        Confirm Not Delivered (Unlock New Send)
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Delivery Confirmation & Separated CRM Logging Recovery */}
+            {lastDelivery?.delivered && (
+              <div className="px-4 py-2.5 bg-emerald-50 border-b border-emerald-200 text-xs text-emerald-950 space-y-1.5">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-start gap-2">
+                    <Check className="w-4 h-4 shrink-0 mt-0.5 text-emerald-600" />
+                    <div className="space-y-0.5">
+                      <div className="font-semibold text-emerald-900">
+                        Email delivered via Gmail — {formatJakartaDateTime(lastDelivery.sentAt)}
+                      </div>
+                      <div className="text-[11px] text-emerald-800 flex flex-wrap gap-x-3 gap-y-0.5">
+                        <span><strong>To:</strong> {lastDelivery.to.join(', ')}</span>
+                        {lastDelivery.cc.length > 0 && (
+                          <span><strong>CC:</strong> {lastDelivery.cc.join(', ')}</span>
+                        )}
+                        {lastDelivery.bcc.length > 0 && (
+                          <span><strong>BCC:</strong> {lastDelivery.bcc.join(', ')}</span>
+                        )}
+                      </div>
+                      <div className="text-[11px] text-emerald-700 flex flex-wrap gap-x-3 gap-y-0.5 font-mono">
+                        <span>Inquiry: {lastDelivery.inquiryNumbers.join(', ')}</span>
+                        <span>Message ID: {lastDelivery.messageId || 'sent'}</span>
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onClose}
+                    className="px-2.5 py-1 text-[11px] font-medium bg-white border border-emerald-300 text-emerald-800 rounded hover:bg-emerald-100 shrink-0"
+                  >
+                    Done
+                  </button>
+                </div>
+                {lastDelivery.failedLoggingSteps.length > 0 && (
+                  <div className="ml-6 p-2 rounded bg-amber-50 border border-amber-300 text-amber-900 flex items-center justify-between gap-2">
+                    <span className="text-[11px]">
+                      <strong>Delivered</strong>, but CRM logging failed for:{' '}
+                      <span className="font-mono">{lastDelivery.failedLoggingSteps.join(', ')}</span>.
+                      Retry logging without resending the email.
+                    </span>
+                    <button
+                      type="button"
+                      disabled={retryingLogging}
+                      onClick={() => void retryCrmLogging()}
+                      className="px-2.5 py-1 text-[11px] font-semibold bg-amber-600 text-white rounded hover:bg-amber-700 disabled:opacity-50 shrink-0"
+                    >
+                      {retryingLogging ? 'Retrying…' : 'Retry CRM Logging'}
+                    </button>
                   </div>
                 )}
               </div>
@@ -1392,10 +1719,23 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
             <div className="flex items-center gap-2 px-4 py-3 border-t border-gray-100">
               <button
                 onClick={sendEmail}
-                disabled={sending || !toEmail.trim() || !subject.trim()}
+                disabled={
+                  sending ||
+                  isAttemptBlockedByUncertainty(sendAttempt) ||
+                  !toEmail.trim() ||
+                  !subject.trim() ||
+                  (!replyTo &&
+                    (mode === 'price' || mode === 'coa') &&
+                    Boolean(replyLookupReason && replyLookupReason !== 'found') &&
+                    !confirmUnthreadedSend)
+                }
                 className="flex items-center gap-2 px-5 py-2 bg-blue-600 text-white text-sm font-medium rounded-full hover:bg-blue-700 transition disabled:opacity-50 disabled:cursor-not-allowed"
               >
-                {sending ? <><Loader className="w-4 h-4 animate-spin" />Sending…</> : <><Send className="w-4 h-4" />Send</>}
+                {sending ? (
+                  <><Loader className="w-4 h-4 animate-spin" />Sending…</>
+                ) : (
+                  <><Send className="w-4 h-4" />{lastDelivery?.delivered ? 'Send Again' : 'Send'}</>
+                )}
               </button>
 
               <input name="file_upload" aria-label="Upload file" ref={fileInputRef} type="file" multiple onChange={handleFileSelect} className="hidden" />

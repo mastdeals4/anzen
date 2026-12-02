@@ -409,6 +409,97 @@ Deno.serve(async (req: Request) => {
     void contactId;
 
     const checkConnectionOnly = Boolean(body.checkConnectionOnly);
+    const sendAttemptId = typeof body.sendAttemptId === "string" ? body.sendAttemptId : null;
+    const action = typeof body.action === "string" ? body.action : "send";
+
+    if (action === "reconcile_attempt" || action === "confirm_not_delivered") {
+      if (!authUserId) {
+        return new Response(
+          JSON.stringify({ success: false, code: "UNAUTHORIZED", error: "Authentication required" }),
+          { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+        );
+      }
+      const { data: actorProfile } = await supabase
+        .from("user_profiles")
+        .select("role, is_active")
+        .eq("id", authUserId)
+        .maybeSingle();
+      const isAdminOrOwner =
+        actorProfile?.is_active !== false &&
+        (String(actorProfile?.role || "").toLowerCase() === "admin" ||
+          authUserId === "1075a773-bb55-4296-bc71-af2eab9a0780");
+      if (!isAdminOrOwner) {
+        return new Response(
+          JSON.stringify({ success: false, code: "FORBIDDEN", error: "Only Admin or Owner can reconcile send attempts" }),
+          { status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+        );
+      }
+
+      const targetAttemptId = typeof sendAttemptId === "string" ? sendAttemptId.trim() : "";
+      if (!targetAttemptId) {
+        return new Response(
+          JSON.stringify({ success: false, error: "sendAttemptId is required" }),
+          { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+        );
+      }
+
+      if (action === "reconcile_attempt") {
+        const gmailMessageId = typeof body.gmailMessageId === "string" ? body.gmailMessageId.trim() : "";
+        const gmailThreadId = typeof body.gmailThreadId === "string" ? body.gmailThreadId.trim() : gmailMessageId;
+        if (!gmailMessageId) {
+          return new Response(
+            JSON.stringify({ success: false, error: "gmailMessageId is required to reconcile delivery" }),
+            { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+          );
+        }
+        const { data: updatedRow, error: recErr } = await supabase
+          .from("crm_email_activities")
+          .update({
+            email_type: "sent",
+            gmail_message_id: gmailMessageId,
+            gmail_thread_id: gmailThreadId || gmailMessageId,
+          })
+          .eq("send_attempt_id", targetAttemptId)
+          .is("gmail_message_id", null)
+          .select("id, gmail_message_id, gmail_thread_id")
+          .maybeSingle();
+
+        if (recErr) {
+          return new Response(
+            JSON.stringify({ success: false, error: recErr.message }),
+            { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            success: true,
+            reconciled: true,
+            activityId: updatedRow?.id || null,
+            messageId: updatedRow?.gmail_message_id || gmailMessageId,
+            threadId: updatedRow?.gmail_thread_id || gmailThreadId || gmailMessageId,
+          }),
+          { headers: { ...corsHeaders, "Content-Type": "application/json" } }
+        );
+      }
+
+      // action === "confirm_not_delivered": release ONLY unconfirmed (gmail_message_id IS NULL) claims
+      const { error: delErr } = await supabase
+        .from("crm_email_activities")
+        .delete()
+        .eq("send_attempt_id", targetAttemptId)
+        .is("gmail_message_id", null);
+
+      if (delErr) {
+        return new Response(
+          JSON.stringify({ success: false, error: delErr.message }),
+          { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+        );
+      }
+      return new Response(
+        JSON.stringify({ success: true, released: true, sendAttemptId: targetAttemptId }),
+        { headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      );
+    }
 
     if (!checkConnectionOnly && (!toEmails || !subject || !emailBody)) {
       return new Response(
@@ -619,41 +710,110 @@ Deno.serve(async (req: Request) => {
       }
     }
 
-    // ── 3b. Outbound deduplication safeguard ──────────────────────────────
-    // If the client retries after a network timeout, or if an identical message
-    // was already dispatched for this inquiry within the last 5 minutes, avoid duplicate Gmail dispatch.
-    if (inquiryId && !checkConnectionOnly) {
-      const fiveMinutesAgo = new Date(Date.now() - 5 * 60 * 1000).toISOString();
-      const { data: recentDispatches } = await supabase
-        .from("crm_email_activities")
-        .select("id, gmail_message_id, gmail_thread_id, sent_date")
-        .eq("inquiry_id", inquiryId)
-        .eq("from_email", connection.email_address)
-        .eq("subject", subject)
-        .gte("sent_date", fiveMinutesAgo)
-        .not("gmail_message_id", "is", null)
-        .order("sent_date", { ascending: false })
-        .limit(1);
+    // ── 3b. Atomic pre-dispatch claim via sendAttemptId ────────────────────
+    // Inserting a claim row BEFORE calling Gmail guarantees that:
+    //  1. Two concurrent requests with the same sendAttemptId hit the UNIQUE
+    //     index (23505) and cannot both dispatch to Gmail.
+    //  2. If Gmail accepts the email and the function times out before saving
+    //     gmail_message_id, a retry sees the existing claim row and returns
+    //     409 instead of blindly sending a duplicate email.
+    //  3. Intentional resends always carry a fresh sendAttemptId and succeed.
+    const cleanAttemptId = typeof sendAttemptId === "string" ? sendAttemptId.trim() : "";
+    let claimedActivityId: string | null = null;
+    let sendAttemptColumnAvailable = true;
 
-      if (recentDispatches && recentDispatches.length > 0 && recentDispatches[0].gmail_message_id) {
-        console.log(`[send-bulk-email] Deduplicating send for inquiry ${inquiryId}. Using existing messageId: ${recentDispatches[0].gmail_message_id}`);
-        return new Response(
-          JSON.stringify({
-            success: true,
-            messageId: recentDispatches[0].gmail_message_id,
-            threadId: recentDispatches[0].gmail_thread_id || recentDispatches[0].gmail_message_id,
-            senderMode,
-            senderEmail: connection.email_address,
-            deduplicated: true,
-          }),
-          { headers: { ...corsHeaders, "Content-Type": "application/json" } }
-        );
+    if (cleanAttemptId && !checkConnectionOnly) {
+      const claimPayload = {
+        inquiry_id: inquiryId || null,
+        email_type: "draft",
+        from_email: connection.email_address,
+        to_email: Array.isArray(toEmails) ? toEmails : [toEmails],
+        cc_email: Array.isArray(cc) ? cc : [],
+        bcc_email: Array.isArray(bcc) ? bcc : [],
+        subject,
+        body: emailBody,
+        sent_date: new Date().toISOString(),
+        created_by: authUserId || null,
+        gmail_message_id: null,
+        gmail_thread_id: null,
+        send_attempt_id: cleanAttemptId,
+      };
+
+      const { data: claimRow, error: claimErr } = await supabase
+        .from("crm_email_activities")
+        .insert(claimPayload)
+        .select("id")
+        .maybeSingle();
+
+      if (claimErr) {
+        if (String(claimErr.message || "").includes("send_attempt_id")) {
+          // Schema migration not yet applied in this environment
+          sendAttemptColumnAvailable = false;
+        } else if (claimErr.code === "23505" || String(claimErr.message || "").toLowerCase().includes("duplicate")) {
+          // Another request already claimed this sendAttemptId. Poll briefly in case it is finishing Gmail dispatch.
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const { data: existingRow } = await supabase
+              .from("crm_email_activities")
+              .select("id, gmail_message_id, gmail_thread_id")
+              .eq("send_attempt_id", cleanAttemptId)
+              .limit(1)
+              .maybeSingle();
+
+            if (existingRow?.gmail_message_id) {
+              return new Response(
+                JSON.stringify({
+                  success: true,
+                  messageId: existingRow.gmail_message_id,
+                  threadId: existingRow.gmail_thread_id || existingRow.gmail_message_id,
+                  activityId: existingRow.id,
+                  senderMode,
+                  senderEmail: connection.email_address,
+                  deduplicated: true,
+                  sendAttemptId: cleanAttemptId,
+                }),
+                { headers: { ...corsHeaders, "Content-Type": "application/json" } }
+              );
+            }
+            if (attempt < 2) {
+              await new Promise((r) => setTimeout(r, 1000));
+            }
+          }
+
+          return new Response(
+            JSON.stringify({
+              success: false,
+              code: "SEND_ATTEMPT_IN_PROGRESS_OR_UNCERTAIN",
+              error: "This send attempt is already in progress or its previous Gmail status could not be confirmed. Check Sent Mail before sending again.",
+              sendAttemptId: cleanAttemptId,
+            }),
+            { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+          );
+        } else {
+          throw new Error(`Failed to claim send attempt: ${claimErr.message}`);
+        }
+      } else {
+        claimedActivityId = claimRow?.id || null;
       }
     }
 
+    const releaseUnpostedClaim = async () => {
+      if (!claimedActivityId) return;
+      await supabase
+        .from("crm_email_activities")
+        .delete()
+        .eq("id", claimedActivityId)
+        .is("gmail_message_id", null);
+    };
+
     // ── 4. Build & send via Gmail API ─────────────────────────────────────
     // Token refresh credentials come from the Edge Function environment only.
-    const accessToken = await getValidAccessToken(supabase, connection, {});
+    let accessToken: string;
+    try {
+      accessToken = await getValidAccessToken(supabase, connection, {});
+    } catch (tokenErr) {
+      await releaseUnpostedClaim();
+      throw tokenErr;
+    }
 
     const recipientEmails = parseEmailRecipients(toEmails);
     const ccRecipients = parseEmailRecipients(cc);
@@ -662,6 +822,7 @@ Deno.serve(async (req: Request) => {
     const toField = recipientEmails.join(", ");
 
     if (recipientEmails.length === 0) {
+      await releaseUnpostedClaim();
       return new Response(
         JSON.stringify({ success: false, error: "At least one TO recipient is required" }),
         { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } }
@@ -710,8 +871,13 @@ Deno.serve(async (req: Request) => {
     });
 
     const downloadedAttachments: Attachment[] = [];
-    for (const attachmentPayload of urlAttachments) {
-      downloadedAttachments.push(await downloadAttachment(attachmentPayload));
+    try {
+      for (const attachmentPayload of urlAttachments) {
+        downloadedAttachments.push(await downloadAttachment(attachmentPayload));
+      }
+    } catch (attErr) {
+      await releaseUnpostedClaim();
+      throw attErr;
     }
 
     const fileAttachments = [...directAttachments, ...downloadedAttachments];
@@ -752,22 +918,88 @@ Deno.serve(async (req: Request) => {
       sendPayload.threadId = threadId;
     }
 
-    const sendResponse = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/messages/send", {
-      method: "POST",
-      headers: {
-        "Authorization": `Bearer ${accessToken}`,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(sendPayload),
-    });
-
-    if (!sendResponse.ok) {
-      const errorData = await sendResponse.text();
-      console.error("Gmail API error:", errorData);
-      throw new Error(`Gmail API error: ${errorData}`);
+    let sendResponse: Response;
+    try {
+      sendResponse = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/messages/send", {
+        method: "POST",
+        headers: {
+          "Authorization": `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(sendPayload),
+      });
+    } catch (networkErr) {
+      // Network failure / fetch timeout / connection reset: retain the claim and return 409
+      console.error("[send-bulk-email] Gmail fetch uncertain failure (retaining claim):", networkErr);
+      return new Response(
+        JSON.stringify({
+          success: false,
+          code: "SEND_ATTEMPT_IN_PROGRESS_OR_UNCERTAIN",
+          error: "Gmail request timed out or connection was interrupted. Delivery status is uncertain; inspect Sent Mail before retrying.",
+          sendAttemptId: cleanAttemptId || null,
+        }),
+        { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      );
     }
 
-    const result = await sendResponse.json();
+    if (!sendResponse.ok) {
+      const errorData = await sendResponse.text().catch(() => "");
+      console.error(`Gmail API error (${sendResponse.status}):`, errorData);
+
+      // Definite Gmail 4xx rejection: message was rejected before delivery; release claim for retry.
+      if (sendResponse.status >= 400 && sendResponse.status < 500) {
+        await releaseUnpostedClaim();
+        throw new Error(`Gmail API error (${sendResponse.status}): ${errorData}`);
+      }
+
+      // Gmail 5xx or any non-4xx ambiguous outcome: retain claim and return 409.
+      return new Response(
+        JSON.stringify({
+          success: false,
+          code: "SEND_ATTEMPT_IN_PROGRESS_OR_UNCERTAIN",
+          error: `Gmail returned status ${sendResponse.status}. Delivery status is uncertain; inspect Sent Mail before retrying.`,
+          sendAttemptId: cleanAttemptId || null,
+        }),
+        { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      );
+    }
+
+    let result: any;
+    try {
+      result = await sendResponse.json();
+    } catch (parseErr) {
+      console.error("[send-bulk-email] Gmail response parse failed after 2xx (retaining claim):", parseErr);
+      return new Response(
+        JSON.stringify({
+          success: false,
+          code: "SEND_ATTEMPT_IN_PROGRESS_OR_UNCERTAIN",
+          error: "Gmail response was interrupted. Delivery status is uncertain; inspect Sent Mail before retrying.",
+          sendAttemptId: cleanAttemptId || null,
+        }),
+        { status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      );
+    }
+
+    // Persist gmail_message_id onto the claimed row immediately after Gmail accepts
+    let activityId: string | null = claimedActivityId;
+    const sentDate = new Date().toISOString();
+    const attUrls = fileAttachments.map((a: any) => a.storagePath || a.filename).filter(Boolean);
+    if (claimedActivityId) {
+      try {
+        await supabase
+          .from("crm_email_activities")
+          .update({
+            email_type: "sent",
+            gmail_message_id: result.id,
+            gmail_thread_id: result.threadId || result.id,
+            attachment_urls: attUrls.length > 0 ? attUrls : null,
+            sent_date: sentDate,
+          })
+          .eq("id", claimedActivityId);
+      } catch (updErr) {
+        console.error("[send-bulk-email] Failed to update claimed activity row:", updErr);
+      }
+    }
 
     // Canonical outbound mirror hook (additive secondary path; errors do not fail Gmail send)
     let mirrorSucceeded = false;
@@ -793,13 +1025,9 @@ Deno.serve(async (req: Request) => {
       console.error("[Canonical Ingestion] Outbound mirror failed:", mirrorErr);
     }
 
-    let activityId: string | null = null;
-    try {
-      const sentDate = new Date().toISOString();
-      const attUrls = fileAttachments.map((a: any) => a.storagePath || a.filename).filter(Boolean);
-      const { data: actRow } = await supabase
-        .from("crm_email_activities")
-        .insert({
+    if (!activityId) {
+      try {
+        const baseActivityPayload = {
           inquiry_id: inquiryId || null,
           email_type: "sent",
           from_email: connection.email_address,
@@ -813,23 +1041,37 @@ Deno.serve(async (req: Request) => {
           created_by: authUserId || null,
           gmail_message_id: result.id,
           gmail_thread_id: result.threadId || result.id,
-        })
-        .select("id")
-        .maybeSingle();
+        };
 
-      activityId = actRow?.id || null;
-      if (!activityId) {
-        // Look up by gmail_message_id if trigger suppressed duplicate
-        const { data: existingAct } = await supabase
+        let { data: actRow, error: actInsertErr } = await supabase
           .from("crm_email_activities")
+          .insert(cleanAttemptId && sendAttemptColumnAvailable ? { ...baseActivityPayload, send_attempt_id: cleanAttemptId } : baseActivityPayload)
           .select("id")
-          .eq("gmail_message_id", result.id)
-          .limit(1)
           .maybeSingle();
-        activityId = existingAct?.id || null;
+
+        if (actInsertErr && cleanAttemptId && String(actInsertErr.message || "").includes("send_attempt_id")) {
+          const retryRes = await supabase
+            .from("crm_email_activities")
+            .insert(baseActivityPayload)
+            .select("id")
+            .maybeSingle();
+          actRow = retryRes.data;
+        }
+
+        activityId = actRow?.id || null;
+        if (!activityId) {
+          // Look up by gmail_message_id if trigger suppressed duplicate
+          const { data: existingAct } = await supabase
+            .from("crm_email_activities")
+            .select("id")
+            .eq("gmail_message_id", result.id)
+            .limit(1)
+            .maybeSingle();
+          activityId = existingAct?.id || null;
+        }
+      } catch (actErr) {
+        console.error("[send-bulk-email] crm_email_activities logging error:", actErr);
       }
-    } catch (actErr) {
-      console.error("[send-bulk-email] crm_email_activities logging error:", actErr);
     }
 
     return new Response(

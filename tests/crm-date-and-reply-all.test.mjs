@@ -586,11 +586,11 @@ test('original customer subject priority, generated fallback, manual override, a
 
   const composerSrc = readFileSync('src/components/crm/GmailLikeComposer.tsx', 'utf8');
   assert.ok(
-    composerSrc.includes("link_type: 'india_rfq'"),
+    composerSrc.includes("mode === 'india' ? 'india_rfq'") || composerSrc.includes("link_type: 'india_rfq'"),
     'GmailLikeComposer must tag India RFQ links as india_rfq'
   );
   assert.ok(
-    composerSrc.includes(".eq('gmail_message_id', activeDelivery.messageId)"),
+    composerSrc.includes(".eq('gmail_message_id', delivery.messageId)"),
     'GmailLikeComposer must deduplicate email_inquiry_links by inquiry_id + gmail_message_id'
   );
 
@@ -1063,4 +1063,140 @@ test('Price Ready badges and KPI use red styling consistently without altering Q
   const wsSrc = fs.readFileSync(path.resolve('src/components/crm/inquiries/CrmInquiriesWorkspace.tsx'), 'utf8');
   assert.ok(wsSrc.includes("['price_ready', 'Price Ready', kpis.priceReady, 'text-red-700', 'text-red-600'"));
   assert.ok(wsSrc.includes("['quote_sent', 'Quote Sent', kpis.quoteSent, 'text-teal-700', 'text-teal-600'"));
+});
+
+test('selectPreferredCustomerLink excludes India supplier generic links and prefers customer_inquiry > customer_quote > generic', async () => {
+  const replyAllUrl = `data:text/javascript;base64,${Buffer.from(
+    ts.transpileModule(fs.readFileSync(path.resolve('src/utils/gmailReplyAll.ts'), 'utf8'), {
+      compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+    }).outputText
+  ).toString('base64')}`;
+  const resolveSrc = fs.readFileSync(path.resolve('src/utils/resolveInquiryReplyContext.ts'), 'utf8')
+    .replace(/import\s*\{[^}]*\}\s*from\s*['"]\.\.\/lib\/supabase['"];/, 'const supabase: any = {};')
+    .replace(/from\s*['"]\.\/gmailReplyAll['"];/, `from '${replyAllUrl}';`);
+  const resolveTranspiled = ts.transpileModule(resolveSrc, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const { selectPreferredCustomerLink } = await import(
+    `data:text/javascript;base64,${Buffer.from(resolveTranspiled).toString('base64')}`
+  );
+
+  // INQ-26-0144 regression: 1a236334c62eafde is in kunal_ai_email_reviews (India supplier thread)
+  const supplierIds = new Set(['1a236334c62eafde', '1a23635d9be3b565']);
+  const links = [
+    { gmail_message_id: '1a236334c62eafde', gmail_thread_id: '1a236334c62eafde', link_type: 'generic' },
+    { gmail_message_id: '1a237f8a9fc3fdf1', gmail_thread_id: '1a237f8a9fc3fdf1', link_type: 'customer_quote' },
+  ];
+  const picked = selectPreferredCustomerLink(links, supplierIds);
+  assert.equal(picked?.gmail_thread_id, '1a237f8a9fc3fdf1');
+
+  // When only a supplier generic link exists, return null so Smart Search runs on sales@avira.co.id
+  const onlySupplier = selectPreferredCustomerLink([links[0]], supplierIds);
+  assert.equal(onlySupplier, null);
+
+  // customer_inquiry beats customer_quote
+  const withInquiry = selectPreferredCustomerLink(
+    [
+      { gmail_message_id: 'q1', gmail_thread_id: 'tq1', link_type: 'customer_quote' },
+      { gmail_message_id: 'c1', gmail_thread_id: 'tc1', link_type: 'customer_inquiry' },
+    ],
+    new Set()
+  );
+  assert.equal(withInquiry?.gmail_thread_id, 'tc1');
+});
+
+test('sendAttemptId idempotency allows intentional resends/recipient edits while protecting retries and separating CRM logging', async () => {
+  const {
+    createSendAttemptId,
+    resolveSendAttemptId,
+    isAttemptBlockedByUncertainty,
+    executePostDeliveryCrmLogging,
+  } = await loadTsModule('src/utils/emailSendAttempt.ts');
+
+  // Uncertainty blocks new send until reconciled or confirmed not delivered
+  assert.equal(isAttemptBlockedByUncertainty({ delivered: false, uncertain: true }), true);
+  assert.equal(isAttemptBlockedByUncertainty({ delivered: true, uncertain: false }), false);
+
+  // 1. Initial send to Customer A gets a fresh sendAttemptId
+  const attempt1 = resolveSendAttemptId(null);
+  assert.ok(attempt1 && attempt1.length >= 10);
+
+  // 2. Network retry before delivery completes reuses the exact same sendAttemptId
+  const retryId = resolveSendAttemptId({ sendAttemptId: attempt1, delivered: false });
+  assert.equal(retryId, attempt1);
+
+  // 3. Deliberate resend after delivery (e.g., adding Customer B or resending to Customer A with same subject)
+  // MUST generate a brand-new sendAttemptId
+  const attempt2 = resolveSendAttemptId({ sendAttemptId: attempt1, delivered: true });
+  assert.notEqual(attempt2, attempt1);
+  const attempt3 = resolveSendAttemptId({ sendAttemptId: attempt2, delivered: true });
+  assert.notEqual(attempt3, attempt2);
+  assert.notEqual(createSendAttemptId(), createSendAttemptId());
+
+  // 4. Post-delivery CRM logging failure does NOT throw or mark email unsent
+  const executed = [];
+  const { failedSteps, errors } = await executePostDeliveryCrmLogging([
+    { name: 'email_inquiry_links', run: async () => { executed.push('email_inquiry_links'); } },
+    { name: 'crm_activity_logs', run: async () => { throw new Error('Simulated DB timeout'); } },
+    { name: 'crm_inquiries_status', run: async () => { executed.push('crm_inquiries_status'); } },
+  ]);
+  assert.deepEqual(executed, ['email_inquiry_links', 'crm_inquiries_status']);
+  assert.deepEqual(failedSteps, ['crm_activity_logs']);
+  assert.equal(errors.crm_activity_logs, 'Simulated DB timeout');
+
+  // 5. Verify 15-min sessionStorage skip and 5-min subject-only dedup are removed
+  const composerSrc = fs.readFileSync(path.resolve('src/components/crm/GmailLikeComposer.tsx'), 'utf8');
+  assert.equal(composerSrc.includes('15 * 60 * 1000'), false);
+  assert.ok(composerSrc.includes('sendAttemptId: attemptId'));
+  assert.ok(composerSrc.includes('Retry CRM Logging'));
+  assert.ok(composerSrc.includes('Send Again'));
+  assert.ok(composerSrc.includes('Delivery status uncertain'));
+  assert.ok(composerSrc.includes('Inspect Gmail Sent Mail'));
+
+  const edgeSrc = fs.readFileSync(path.resolve('supabase/functions/send-bulk-email/index.ts'), 'utf8');
+  assert.equal(edgeSrc.includes('fiveMinutesAgo'), false);
+  assert.ok(edgeSrc.includes('Atomic pre-dispatch claim via sendAttemptId'));
+  assert.ok(edgeSrc.includes('SEND_ATTEMPT_IN_PROGRESS_OR_UNCERTAIN'));
+  assert.ok(edgeSrc.includes('reconcile_attempt'));
+  assert.ok(edgeSrc.includes('confirm_not_delivered'));
+  assert.ok(edgeSrc.includes('.eq("send_attempt_id", cleanAttemptId)'));
+  assert.ok(edgeSrc.includes('sendResponse.status >= 400 && sendResponse.status < 500'));
+  assert.ok(edgeSrc.includes('Gmail fetch uncertain failure (retaining claim)'));
+
+  const { classifyGmailDispatchOutcome } = await loadTsModule('src/utils/emailSendAttempt.ts');
+  assert.deepEqual(
+    classifyGmailDispatchOutcome({ ok: false, status: 400 }),
+    { action: 'release_claim', status: 400 }
+  );
+  assert.deepEqual(
+    classifyGmailDispatchOutcome({ ok: false, status: 429 }),
+    { action: 'release_claim', status: 429 }
+  );
+  assert.deepEqual(
+    classifyGmailDispatchOutcome({ ok: false, status: 500 }),
+    { action: 'retain_claim_409', reason: '5xx', status: 500 }
+  );
+  assert.deepEqual(
+    classifyGmailDispatchOutcome({ ok: false, status: 503 }),
+    { action: 'retain_claim_409', reason: '5xx', status: 503 }
+  );
+  assert.deepEqual(
+    classifyGmailDispatchOutcome({ networkError: true }),
+    { action: 'retain_claim_409', reason: 'network_timeout' }
+  );
+  assert.deepEqual(
+    classifyGmailDispatchOutcome({ ok: true, parseError: true, status: 200 }),
+    { action: 'retain_claim_409', reason: 'ambiguous_response', status: 200 }
+  );
+  assert.deepEqual(
+    classifyGmailDispatchOutcome({ ok: true, status: 200 }),
+    { action: 'accepted' }
+  );
+
+  const migSrc = fs.readFileSync(
+    path.resolve('supabase/migrations/20261203013000_add_send_attempt_id_to_crm_email_activities.sql'),
+    'utf8'
+  );
+  assert.ok(migSrc.includes('CREATE UNIQUE INDEX IF NOT EXISTS uq_crm_email_activities_send_attempt_id'));
+  assert.ok(migSrc.includes('NEW.send_attempt_id IS NOT NULL'));
 });

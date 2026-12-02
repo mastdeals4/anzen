@@ -288,6 +288,8 @@ Deno.serve(async (req: Request) => {
       }
     }
 
+    const strictMailbox = Boolean(body?.strictMailbox);
+
     if (explicitConnectionId) {
       const explicitConn = await getGmailConnectionSecret(supabase, { connectionId: explicitConnectionId });
       if (explicitConn && explicitConn.is_connected) {
@@ -311,17 +313,19 @@ Deno.serve(async (req: Request) => {
         }
       }
     }
-    if (user?.id) {
-      const userConn = await getConnection(supabase, user.id);
-      if (userConn && userConn.is_connected && !candidateConnections.some(x => x.id === userConn.id)) {
-        candidateConnections.push(userConn);
+    if (!strictMailbox || !targetAccountEmail) {
+      if (user?.id) {
+        const userConn = await getConnection(supabase, user.id);
+        if (userConn && userConn.is_connected && !candidateConnections.some(x => x.id === userConn.id)) {
+          candidateConnections.push(userConn);
+        }
       }
-    }
-    if (canAccessAllMailboxes) {
-      const allConns = await listGmailConnectionSecrets(supabase, {});
-      for (const c of allConns) {
-        if (c.is_connected && !candidateConnections.some(x => x.id === c.id)) {
-          candidateConnections.push(c);
+      if (canAccessAllMailboxes) {
+        const allConns = await listGmailConnectionSecrets(supabase, {});
+        for (const c of allConns) {
+          if (c.is_connected && !candidateConnections.some(x => x.id === c.id)) {
+            candidateConnections.push(c);
+          }
         }
       }
     }
