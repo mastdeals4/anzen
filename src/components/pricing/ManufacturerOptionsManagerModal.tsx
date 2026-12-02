@@ -10,6 +10,8 @@ import {
   X,
 } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
+import { useAuth } from '../../contexts/AuthContext';
+import { canSeeInternalPricing } from '../../utils/permissions';
 import {
   DEFAULT_CONFIG,
   calculateFCL,
@@ -123,6 +125,8 @@ export const ManufacturerOptionsManagerModal: React.FC<ManufacturerOptionsManage
   quantity,
   onSaved,
 }) => {
+  const { profile } = useAuth();
+  const canAccessPricing = canSeeInternalPricing(profile?.role, profile?.id);
   const [options, setOptions] = useState<CanonicalManufacturerOption[]>([]);
   const [requestedMake, setRequestedMake] = useState<string>('');
   const [hasStoredRequestedMake, setHasStoredRequestedMake] = useState(false);
@@ -139,6 +143,49 @@ export const ManufacturerOptionsManagerModal: React.FC<ManufacturerOptionsManage
     setLoading(true);
     setError(null);
     try {
+      if (!canAccessPricing) {
+        const [{ data, error: rpcErr }, { data: inqData }] = await Promise.all([
+          supabase.rpc('get_inquiry_alternative_sources', { p_inquiry_ids: [inquiryId] }),
+          supabase
+            .from('crm_inquiries')
+            .select('requested_make, remarks')
+            .eq('id', inquiryId)
+            .maybeSingle(),
+        ]);
+
+        if (rpcErr) throw rpcErr;
+
+        const mapped: CanonicalManufacturerOption[] = ((data || []) as any[]).map((d) => ({
+          id: d.id,
+          inquiry_id: d.inquiry_id,
+          source_type: 'india',
+          offered_make: d.offered_make || 'Unspecified',
+          supplier: '',
+          source_price: null,
+          source_currency: 'INR',
+          landed_cost_usd: null,
+          suggested_quote_usd: null,
+          selling_price: d.selling_price != null ? Number(d.selling_price) : null,
+          selling_currency: d.selling_currency === 'IDR' ? 'IDR' : 'USD',
+          margin_pct: 0,
+          is_selected: Boolean(d.is_selected),
+          include_in_customer_quote: d.include_in_customer_quote !== false,
+          is_accepted: false,
+          specification: d.specification || '',
+          lead_time: d.availability || '',
+          remark: '',
+        }));
+
+        const reqMake = extractRequestedMakeFromInquiry(
+          inqData || {},
+          mapped.map((m) => m.offered_make)
+        );
+        setRequestedMake(reqMake);
+        setHasStoredRequestedMake(Boolean((inqData as any)?.requested_make));
+        setOptions(mapped);
+        return;
+      }
+
       const [cfg, { data, error: dbErr }, { data: inqData }] = await Promise.all([
         loadPricingConfig().catch(() => DEFAULT_CONFIG),
         supabase
@@ -200,7 +247,7 @@ export const ManufacturerOptionsManagerModal: React.FC<ManufacturerOptionsManage
     } finally {
       setLoading(false);
     }
-  }, [inquiryId]);
+  }, [inquiryId, canAccessPricing]);
 
   useEffect(() => {
     if (isOpen && inquiryId) {
@@ -211,11 +258,12 @@ export const ManufacturerOptionsManagerModal: React.FC<ManufacturerOptionsManage
   }, [isOpen, inquiryId, loadOptions]);
 
   const savedCount = options.filter((o) => !o.isNew).length;
-  const includedInQuoteCount = options.filter(
-    (o) =>
-      o.include_in_customer_quote &&
-      o.selling_price !== null &&
-      Number(o.selling_price) > 0
+  const includedInQuoteCount = options.filter((o) =>
+    canAccessPricing
+      ? o.include_in_customer_quote &&
+        o.selling_price !== null &&
+        Number(o.selling_price) > 0
+      : o.include_in_customer_quote
   ).length;
 
   // Detect duplicate-looking manufacturer names without auto-merging
@@ -440,7 +488,7 @@ export const ManufacturerOptionsManagerModal: React.FC<ManufacturerOptionsManage
           <div>
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="text-sm font-bold text-gray-900">
-                Manufacturer Options Manager
+                {canAccessPricing ? 'Manufacturer Options Manager' : 'Alternative Manufacturer Sources'}
               </h3>
               {inquiryNumber && (
                 <span className="px-2 py-0.5 text-[11px] font-mono font-semibold rounded bg-blue-50 text-blue-800 border border-blue-200">
@@ -448,7 +496,9 @@ export const ManufacturerOptionsManagerModal: React.FC<ManufacturerOptionsManage
                 </span>
               )}
               <span className="px-2 py-0.5 text-[11px] font-semibold rounded bg-indigo-50 text-indigo-800 border border-indigo-200">
-                {savedCount} saved / {includedInQuoteCount} included in quotation
+                {canAccessPricing
+                  ? `${savedCount} saved / ${includedInQuoteCount} included in quotation`
+                  : `${savedCount} options / ${includedInQuoteCount} included in quotation`}
               </span>
             </div>
             <p className="text-xs text-gray-600 mt-0.5 flex flex-wrap items-center gap-2">
@@ -549,16 +599,20 @@ export const ManufacturerOptionsManagerModal: React.FC<ManufacturerOptionsManage
 
           <div className="flex items-center justify-between">
             <span className="text-xs font-semibold text-gray-700">
-              Saved Manufacturer Options ({options.length})
+              {canAccessPricing
+                ? `Saved Manufacturer Options (${options.length})`
+                : `Available Manufacturer Options (${options.length})`}
             </span>
-            <button
-              type="button"
-              onClick={handleAddMake}
-              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded hover:bg-blue-100"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              Add Make
-            </button>
+            {canAccessPricing && (
+              <button
+                type="button"
+                onClick={handleAddMake}
+                className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded hover:bg-blue-100"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Add Make
+              </button>
+            )}
           </div>
 
           {loading && options.length === 0 ? (
@@ -568,7 +622,9 @@ export const ManufacturerOptionsManagerModal: React.FC<ManufacturerOptionsManage
             </div>
           ) : options.length === 0 ? (
             <div className="p-8 text-center text-xs text-gray-500 border border-dashed border-gray-300 rounded-lg">
-              No manufacturer options saved for this inquiry yet. Click <strong>Add Make</strong> to add one.
+              {canAccessPricing
+                ? <>No manufacturer options saved for this inquiry yet. Click <strong>Add Make</strong> to add one.</>
+                : 'No manufacturer options available for this inquiry yet.'}
             </div>
           ) : (
             <div className="space-y-2.5">
@@ -644,40 +700,53 @@ export const ManufacturerOptionsManagerModal: React.FC<ManufacturerOptionsManage
                         )}
                       </div>
 
-                      <div className="flex flex-wrap items-center gap-3">
-                        <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-gray-800 cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={opt.include_in_customer_quote}
-                            onChange={(e) =>
-                              updateOption(opt.id, {
-                                include_in_customer_quote: e.target.checked,
-                              })
-                            }
-                            className="rounded border-gray-300 text-blue-600"
-                          />
-                          <span>Include in Customer Quotation</span>
-                        </label>
-                        {!opt.is_selected && (
+                      {canAccessPricing ? (
+                        <div className="flex flex-wrap items-center gap-3">
+                          <label className="inline-flex items-center gap-1.5 text-[11px] font-medium text-gray-800 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={opt.include_in_customer_quote}
+                              onChange={(e) =>
+                                updateOption(opt.id, {
+                                  include_in_customer_quote: e.target.checked,
+                                })
+                              }
+                              className="rounded border-gray-300 text-blue-600"
+                            />
+                            <span>Include in Customer Quotation</span>
+                          </label>
+                          {!opt.is_selected && (
+                            <button
+                              type="button"
+                              onClick={() => handleSetActive(opt.id)}
+                              className="px-2 py-0.5 text-[10px] font-medium bg-white border border-gray-300 rounded hover:bg-gray-50"
+                            >
+                              Set Active
+                            </button>
+                          )}
                           <button
                             type="button"
-                            onClick={() => handleSetActive(opt.id)}
-                            className="px-2 py-0.5 text-[10px] font-medium bg-white border border-gray-300 rounded hover:bg-gray-50"
+                            onClick={() => setConfirmDeleteOpt(opt)}
+                            className="p-1 text-red-600 hover:bg-red-50 rounded"
+                            title="Delete this manufacturer option"
                           >
-                            Set Active
+                            <Trash2 className="w-3.5 h-3.5" />
                           </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteOpt(opt)}
-                          className="p-1 text-red-600 hover:bg-red-50 rounded"
-                          title="Delete this manufacturer option"
+                        </div>
+                      ) : (
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-semibold border ${
+                            opt.include_in_customer_quote
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                              : 'bg-gray-100 text-gray-600 border-gray-200'
+                          }`}
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
+                          {opt.include_in_customer_quote ? 'Included in Customer Quotation' : 'Not Included in Quotation'}
+                        </span>
+                      )}
                     </div>
 
+                    {canAccessPricing ? (
                     <div className="grid grid-cols-2 md:grid-cols-5 gap-2">
                       <div>
                         <label className="block text-[10px] font-medium text-gray-600 mb-0.5">
@@ -763,6 +832,48 @@ export const ManufacturerOptionsManagerModal: React.FC<ManufacturerOptionsManage
                         />
                       </div>
                     </div>
+                    ) : (
+                      <div className="flex flex-wrap items-center justify-between gap-4 text-xs text-gray-800 pt-0.5">
+                        <div className="flex flex-wrap items-center gap-4">
+                          <div>
+                            <span className="text-[10px] font-medium text-gray-500 mr-1.5">
+                              Offered Manufacturer / Supplier:
+                            </span>
+                            <span className="font-semibold text-gray-900">{opt.offered_make}</span>
+                          </div>
+                          {opt.specification && (
+                            <div>
+                              <span className="text-[10px] font-medium text-gray-500 mr-1.5">Spec:</span>
+                              <span>{opt.specification}</span>
+                            </div>
+                          )}
+                          {opt.lead_time && (
+                            <div>
+                              <span className="text-[10px] font-medium text-gray-500 mr-1.5">Availability:</span>
+                              <span>{opt.lead_time}</span>
+                            </div>
+                          )}
+                        </div>
+                        <div className="shrink-0">
+                          <span className="text-[10px] font-medium text-gray-500 mr-1.5">
+                            Customer Offer Price:
+                          </span>
+                          {opt.selling_price !== null && opt.selling_price > 0 ? (
+                            <span className="font-mono font-bold text-blue-900">
+                              {opt.selling_currency}{' '}
+                              {opt.selling_currency === 'IDR'
+                                ? opt.selling_price.toLocaleString('en-US', { maximumFractionDigits: 0 })
+                                : opt.selling_price.toFixed(2)}
+                              /kg
+                            </span>
+                          ) : (
+                            <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-50 text-amber-700 border border-amber-200">
+                              Pending Approval
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -773,7 +884,9 @@ export const ManufacturerOptionsManagerModal: React.FC<ManufacturerOptionsManage
         {/* Footer */}
         <div className="px-5 py-3 border-t border-gray-200 bg-gray-50 flex items-center justify-between gap-2">
           <span className="text-[11px] text-gray-500">
-            Changes update the canonical option records and synchronize Kunal Pricing &amp; CRM.
+            {canAccessPricing
+              ? 'Changes update the canonical option records and synchronize Kunal Pricing & CRM.'
+              : 'Read-only manufacturer overview. Internal supplier costs and pricing are restricted to Owner & Admin.'}
           </span>
           <div className="flex items-center gap-2">
             <button
@@ -783,19 +896,21 @@ export const ManufacturerOptionsManagerModal: React.FC<ManufacturerOptionsManage
             >
               Close
             </button>
-            <button
-              type="button"
-              disabled={saving || loading}
-              onClick={() => void handleSaveAll()}
-              className="px-4 py-1.5 text-xs font-medium text-white bg-blue-600 rounded hover:bg-blue-700 disabled:opacity-50 inline-flex items-center gap-1.5"
-            >
-              {saving ? (
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
-              ) : (
-                <Check className="w-3.5 h-3.5" />
-              )}
-              Save Options
-            </button>
+            {canAccessPricing && (
+              <button
+                type="button"
+                disabled={saving || loading}
+                onClick={() => void handleSaveAll()}
+                className="px-4 py-1.5 text-xs font-medium text-white bg-blue-600 rounded hover:bg-blue-700 disabled:opacity-50 inline-flex items-center gap-1.5"
+              >
+                {saving ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Check className="w-3.5 h-3.5" />
+                )}
+                Save Options
+              </button>
+            )}
           </div>
         </div>
       </div>

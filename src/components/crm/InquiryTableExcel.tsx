@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import { createPortal } from 'react-dom';
 import { supabase } from '../../lib/supabase';
 import * as XLSX from 'xlsx';
 import {
@@ -30,7 +31,7 @@ import { useAuth } from '../../contexts/AuthContext';
 import { useLanguage } from '../../contexts/LanguageContext';
 import { getSignedUrlCached } from '../../utils/signedUrlCache';
 import { sanitizeExportRows } from '../../utils/csvSafe';
-import { canSeeInternalPricing, canSeeFinalQuote } from '../../utils/permissions';
+import { canSeeInternalPricing, canSeeFinalQuote, canViewAlternativeSources } from '../../utils/permissions';
 import { showToast } from '../ToastNotification';
 import { MoneyInput } from '../MoneyInput';
 import { showConfirm } from '../ConfirmDialog';
@@ -170,6 +171,7 @@ interface InquiryTableProps {
   onToggleGroupByCustomer?: () => void;
   operationalFilter?: string;
   onOperationalFilterChange?: (value: string) => void;
+  actionsPortalContainer?: HTMLElement | null;
 }
 
 export function InquiryTableExcel({
@@ -184,6 +186,7 @@ export function InquiryTableExcel({
   onToggleGroupByCustomer,
   operationalFilter,
   onOperationalFilterChange,
+  actionsPortalContainer,
 }: InquiryTableProps) {
   const { profile } = useAuth();
   const { t } = useLanguage();
@@ -191,6 +194,7 @@ export function InquiryTableExcel({
   // admin/manager always, sales only when price_ready=true; warehouse / auditor
   // never see either.
   const canSeePPrice = canSeeInternalPricing(profile?.role, profile?.id);
+  const canViewAltSources = canViewAlternativeSources(profile?.role, profile?.id);
   const isSalesRole = profile?.role === 'sales';
   const isInternalRestrictedRole = profile?.role === 'warehouse' || profile?.role === 'auditor_ca';
   // Header visibility of O.Price column. Sales sees the column (cells masked per-row);
@@ -539,12 +543,16 @@ return () => {
     }
     let cancelled = false;
     (async () => {
+      if (!canSeePPrice && !canViewAltSources) {
+        if (!cancelled) setInquiryOptionsMap({});
+        return;
+      }
       const { data } = canSeePPrice
         ? await supabase
             .from('crm_inquiry_pricing_options')
             .select('id, inquiry_id, offered_make, supplier, selling_price, selling_currency, include_in_customer_quote, is_selected')
             .in('inquiry_id', ids)
-        : await supabase.rpc('get_approved_customer_quote_options', { p_inquiry_ids: ids });
+        : await supabase.rpc('get_inquiry_alternative_sources', { p_inquiry_ids: ids });
       if (cancelled || !Array.isArray(data)) return;
       const map: typeof inquiryOptionsMap = {};
       for (const row of data as any[]) {
@@ -557,7 +565,7 @@ return () => {
     return () => {
       cancelled = true;
     };
-  }, [inquiries, canSeePPrice]);
+  }, [inquiries, canSeePPrice, canViewAltSources]);
 
   const handleResizeStart = (column: string, e: React.MouseEvent) => {
     e.preventDefault();
@@ -2474,131 +2482,130 @@ return (
   ];
   const totalGridWidth = visibleGridColumns.reduce((sum, col) => sum + (columnWidths[col] ?? 80), 0);
 
-return (
-    <div className="space-y-1.5">
-      {/* Compact Metadata Strip — Actions menu + Inquiry count, Sort & Autosave status */}
-      <div className="flex flex-wrap items-center justify-between gap-1.5 py-0.5">
-        <div className="flex items-center gap-1.5">
-          {/* Unified Actions Menu (Export, Import, Columns) */}
-          <div className="relative">
-            <button
-              type="button"
-              onClick={() => setActionsMenuOpen((o) => !o)}
-              className="inline-flex items-center gap-1 h-6 px-2 text-[11px] font-medium text-slate-600 bg-white border border-slate-200 rounded hover:bg-slate-50 transition"
-            >
-              <FileSpreadsheet className="w-3 h-3 text-slate-500" />
-              <span>{t('common.actions') === 'common.actions' ? 'Actions' : t('common.actions')}</span>
-              <ChevronDown className="w-3 h-3 opacity-60" />
-            </button>
-            {actionsMenuOpen && (
-              <div className="absolute left-0 top-full mt-1 w-60 bg-white border border-slate-200 rounded-lg shadow-lg z-50 py-1.5 text-xs">
-                <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                  {t('common.export') === 'common.export' ? 'Export' : t('common.export')}
-                </div>
-                <button
-                  type="button"
-                  disabled={exporting || filteredData.length === 0}
-                  onClick={() => { setActionsMenuOpen(false); exportToExcel(); }}
-                  className="w-full text-left px-3 py-1.5 text-slate-700 hover:bg-slate-50 flex items-center gap-2 disabled:opacity-50"
-                >
-                  <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
-                  <span>{exporting ? 'Exporting…' : 'Export Excel (.xlsx)'}</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={exporting || filteredData.length === 0}
-                  onClick={() => { setActionsMenuOpen(false); exportToCSV(); }}
-                  className="w-full text-left px-3 py-1.5 text-slate-700 hover:bg-slate-50 flex items-center gap-2 disabled:opacity-50"
-                >
-                  <Download className="w-3.5 h-3.5 text-slate-500" />
-                  <span>Export CSV</span>
-                </button>
-
-                {canManage && (
-                  <>
-                    <div className="my-1 border-t border-slate-100" />
-                    <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
-                      {t('common.import') === 'common.import' ? 'Import' : t('common.import')}
-                    </div>
-                    <label className="w-full text-left px-3 py-1.5 text-slate-700 hover:bg-slate-50 flex items-center gap-2 cursor-pointer">
-                      <Upload className="w-3.5 h-3.5 text-blue-600" />
-                      <span>Import Excel</span>
-                      <input
-                        name="file_upload"
-                        aria-label="Upload file"
-                        type="file"
-                        accept=".xlsx,.xls"
-                        onChange={(e) => { setActionsMenuOpen(false); handleImportFile(e); }}
-                        className="hidden"
-                      />
-                    </label>
-                    <button
-                      type="button"
-                      onClick={() => { setActionsMenuOpen(false); downloadImportTemplate(); }}
-                      className="w-full text-left px-3 py-1.5 text-slate-700 hover:bg-slate-50 flex items-center gap-2"
-                    >
-                      <Download className="w-3.5 h-3.5 text-slate-500" />
-                      <span>Download Template</span>
-                    </button>
-                  </>
-                )}
-
-                <div className="my-1 border-t border-slate-100" />
-                <button
-                  type="button"
-                  onClick={() => setActionsColumnsExpanded((v) => !v)}
-                  className="w-full text-left px-3 py-1.5 text-slate-700 hover:bg-slate-50 flex items-center justify-between font-medium"
-                >
-                  <span>{t('common.columns') === 'common.columns' ? 'Columns' : t('common.columns')}</span>
-                  <ChevronDown className={`w-3.5 h-3.5 text-slate-400 transition-transform ${actionsColumnsExpanded ? 'rotate-180' : ''}`} />
-                </button>
-                {actionsColumnsExpanded && (
-                  <div className="px-2.5 py-1.5 max-h-56 overflow-y-auto border-t border-slate-100 bg-slate-50/50 space-y-0.5">
-                    <button onClick={resetTablePrefs} className="text-[11px] text-blue-600 hover:underline mb-1 block">
-                      Reset column widths
-                    </button>
-                    {[
-                      ['inquiry_number', 'Inquiry No.'],
-                      ['inquiry_date', 'Date'],
-                      ['company_name', 'Customer'],
-                      ['product_name', 'Product'],
-                      ['specification', 'Specification'],
-                      ['quantity', 'Qty'],
-                      ['supplier_name', 'Supplier'],
-                      ['aceerp_no', 'ACE ERP#'],
-                      ['purchase_price', 'P.Price'],
-                      ['offered_price', 'O.Price'],
-                      ['our_side', 'Requirements / Docs'],
-                      ['quote_status', 'Quote Status'],
-                      ['status_next', 'Pending / Next Action'],
-                      ['delivery_date', 'Delivery'],
-                      ['pipeline_status', 'Pipeline'],
-                      ['priority', 'Priority'],
-                      ['mail_subject', 'Mail Subject'],
-                      ['remarks', 'Remarks'],
-                      ['actions', 'Detail'],
-                    ].map(([key, label]) => (
-                      <label key={key} className="flex items-center gap-2 px-1 py-0.5 text-xs text-slate-700 cursor-pointer">
-                        <input
-                          name="checkbox"
-                          aria-label={label}
-                          type="checkbox"
-                          checked={isColumnVisible(key)}
-                          disabled={['inquiry_number', 'product_name'].includes(key)}
-                          onChange={() => toggleColumnVisibility(key)}
-                        />
-                        <span>{label}</span>
-                      </label>
-                    ))}
-                  </div>
-                )}
-              </div>
-            )}
+  const actionsMenuNode = (
+    <div className="relative">
+      <button
+        type="button"
+        onClick={() => setActionsMenuOpen((o) => !o)}
+        className="inline-flex items-center gap-1 h-7 px-2 text-[11px] font-medium text-slate-700 bg-slate-50/70 hover:bg-slate-100 border border-slate-200 rounded-md transition whitespace-nowrap"
+      >
+        <FileSpreadsheet className="w-3 h-3 text-slate-500" />
+        <span>{t('common.actions') === 'common.actions' ? 'Actions' : t('common.actions')}</span>
+        <ChevronDown className="w-3 h-3 opacity-60" />
+      </button>
+      {actionsMenuOpen && (
+        <div className="absolute right-0 top-full mt-1 w-60 bg-white border border-slate-200 rounded-lg shadow-lg z-50 py-1.5 text-xs">
+          <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+            {t('common.export') === 'common.export' ? 'Export' : t('common.export')}
           </div>
-        </div>
+          <button
+            type="button"
+            disabled={exporting || filteredData.length === 0}
+            onClick={() => { setActionsMenuOpen(false); exportToExcel(); }}
+            className="w-full text-left px-3 py-1.5 text-slate-700 hover:bg-slate-50 flex items-center gap-2 disabled:opacity-50"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600" />
+            <span>{exporting ? 'Exporting…' : 'Export Excel (.xlsx)'}</span>
+          </button>
+          <button
+            type="button"
+            disabled={exporting || filteredData.length === 0}
+            onClick={() => { setActionsMenuOpen(false); exportToCSV(); }}
+            className="w-full text-left px-3 py-1.5 text-slate-700 hover:bg-slate-50 flex items-center gap-2 disabled:opacity-50"
+          >
+            <Download className="w-3.5 h-3.5 text-slate-500" />
+            <span>Export CSV</span>
+          </button>
 
-        {/* Subtle autosave indicator & inquiry count */}
-        <div className="flex items-center gap-2 text-[11px] text-slate-500 ml-auto">
+          {canManage && (
+            <>
+              <div className="my-1 border-t border-slate-100" />
+              <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-slate-400">
+                {t('common.import') === 'common.import' ? 'Import' : t('common.import')}
+              </div>
+              <label className="w-full text-left px-3 py-1.5 text-slate-700 hover:bg-slate-50 flex items-center gap-2 cursor-pointer">
+                <Upload className="w-3.5 h-3.5 text-blue-600" />
+                <span>Import Excel</span>
+                <input
+                  name="file_upload"
+                  aria-label="Upload file"
+                  type="file"
+                  accept=".xlsx,.xls"
+                  onChange={(e) => { setActionsMenuOpen(false); handleImportFile(e); }}
+                  className="hidden"
+                />
+              </label>
+              <button
+                type="button"
+                onClick={() => { setActionsMenuOpen(false); downloadImportTemplate(); }}
+                className="w-full text-left px-3 py-1.5 text-slate-700 hover:bg-slate-50 flex items-center gap-2"
+              >
+                <Download className="w-3.5 h-3.5 text-slate-500" />
+                <span>Download Template</span>
+              </button>
+            </>
+          )}
+
+          <div className="my-1 border-t border-slate-100" />
+          <button
+            type="button"
+            onClick={() => setActionsColumnsExpanded((v) => !v)}
+            className="w-full text-left px-3 py-1.5 text-slate-700 hover:bg-slate-50 flex items-center justify-between font-medium"
+          >
+            <span>{t('common.columns') === 'common.columns' ? 'Columns' : t('common.columns')}</span>
+            <ChevronDown className={`w-3.5 h-3.5 text-slate-400 transition-transform ${actionsColumnsExpanded ? 'rotate-180' : ''}`} />
+          </button>
+          {actionsColumnsExpanded && (
+            <div className="px-2.5 py-1.5 max-h-56 overflow-y-auto border-t border-slate-100 bg-slate-50/50 space-y-0.5">
+              <button onClick={resetTablePrefs} className="text-[11px] text-blue-600 hover:underline mb-1 block">
+                Reset column widths
+              </button>
+              {[
+                ['inquiry_number', 'Inquiry No.'],
+                ['inquiry_date', 'Date'],
+                ['company_name', 'Customer'],
+                ['product_name', 'Product'],
+                ['specification', 'Specification'],
+                ['quantity', 'Qty'],
+                ['supplier_name', 'Supplier'],
+                ['aceerp_no', 'ACE ERP#'],
+                ['purchase_price', 'P.Price'],
+                ['offered_price', 'O.Price'],
+                ['our_side', 'Requirements / Docs'],
+                ['quote_status', 'Quote Status'],
+                ['status_next', 'Pending / Next Action'],
+                ['delivery_date', 'Delivery'],
+                ['pipeline_status', 'Pipeline'],
+                ['priority', 'Priority'],
+                ['mail_subject', 'Mail Subject'],
+                ['remarks', 'Remarks'],
+                ['actions', 'Detail'],
+              ].map(([key, label]) => (
+                <label key={key} className="flex items-center gap-2 px-1 py-0.5 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    name="checkbox"
+                    aria-label={label}
+                    type="checkbox"
+                    checked={isColumnVisible(key)}
+                    disabled={['inquiry_number', 'product_name'].includes(key)}
+                    onChange={() => toggleColumnVisibility(key)}
+                  />
+                  <span>{label}</span>
+                </label>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+    </div>
+  );
+
+return (
+    <div className="space-y-1">
+      {actionsPortalContainer ? createPortal(actionsMenuNode, actionsPortalContainer) : null}
+      {/* Slim inquiry metadata line */}
+      <div className="flex items-center justify-end gap-2 text-[11px] text-slate-500 py-0.5 leading-none">
+        {!actionsPortalContainer && <div className="mr-auto">{actionsMenuNode}</div>}
           <span>
             {filteredData.length} {filteredData.length === 1 ? 'inquiry' : 'inquiries'}
             {filters.length > 0 && ' · Filtered'}
@@ -2620,7 +2627,6 @@ return (
               <span className="hidden sm:inline">Autosave active</span>
             </span>
           )}
-        </div>
       </div>
 
       <div className="lg:hidden">
@@ -3613,46 +3619,46 @@ return (
 
                     {isColumnVisible('product_name') && (
                       <td className={`px-1.5 py-1 border-r border-gray-200 font-medium align-middle ${getCellChromeClass(inquiry.id, 'product_name')}`}>
-                        {renderExcelTextCell(
-                          inquiry,
-                          'product_name',
-                          <div className="leading-tight">
+                        <div className="leading-tight">
+                          {renderExcelTextCell(
+                            inquiry,
+                            'product_name',
                             <div className="line-clamp-2">{inquiry.product_name}</div>
-                            {(inquiryOptionsMap[inquiry.id]?.length || 0) > 1 && (() => {
-                              const opts = inquiryOptionsMap[inquiry.id];
-                              const includedCount = opts.filter(
-                                o => o.include_in_customer_quote !== false && o.selling_price != null && Number(o.selling_price) > 0
-                              ).length;
-                              const label =
-                                includedCount !== opts.length
-                                  ? `${opts.length} makes (${includedCount} quoted)${canSeePPrice ? ' · View options' : ''}`
-                                  : `${opts.length} makes${canSeePPrice ? ' · View options' : ''}`;
-                              return canSeePPrice ? (
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
+                          )}
+                          {(inquiryOptionsMap[inquiry.id]?.length || 0) > 1 && (
+                            canViewAltSources ? (
+                              <button
+                                type="button"
+                                onPointerDown={(e) => e.stopPropagation()}
+                                onMouseDown={(e) => e.stopPropagation()}
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  setOptionsManagerInquiry(inquiry);
+                                }}
+                                onDoubleClick={(e) => e.stopPropagation()}
+                                onKeyDown={(e) => {
+                                  if (e.key === 'Enter' || e.key === ' ') {
+                                    e.preventDefault();
                                     e.stopPropagation();
                                     setOptionsManagerInquiry(inquiry);
-                                  }}
-                                  onDoubleClick={(e) => e.stopPropagation()}
-                                  className="mt-0.5 inline-flex items-center gap-0.5 text-[9.5px] font-medium text-red-600 hover:text-red-700 hover:underline p-0 bg-transparent border-0 cursor-pointer leading-tight"
-                                  title={`${opts.length} saved / ${includedCount} included in quotation — Click to inspect, edit, or delete manufacturer options`}
-                                >
-                                  <Layers className="w-2.5 h-2.5 shrink-0" />
-                                  <span>{label}</span>
-                                </button>
-                              ) : (
-                                <span
-                                  className="mt-0.5 inline-flex items-center gap-0.5 text-[9.5px] font-medium text-red-600 leading-tight"
-                                  title={`${opts.length} approved manufacturer options`}
-                                >
-                                  <Layers className="w-2.5 h-2.5 shrink-0" />
-                                  <span>{label}</span>
-                                </span>
-                              );
-                            })()}
-                          </div>
-                        )}
+                                  }
+                                }}
+                                className="relative z-10 block -mx-1.5 -mb-1 px-1.5 py-1 mt-0.5 text-[9.5px] font-medium text-red-600 hover:text-red-700 hover:underline bg-transparent border-0 cursor-pointer leading-none whitespace-nowrap text-left focus:outline-none focus-visible:ring-1 focus-visible:ring-red-500 rounded-sm"
+                                title={canSeePPrice ? 'Click to inspect, edit, or delete manufacturer options' : 'Click to view offered manufacturer options'}
+                              >
+                                Alternative source
+                              </button>
+                            ) : (
+                              <span
+                                className="mt-0.5 block text-[9.5px] font-medium text-red-600 leading-none whitespace-nowrap"
+                                title="Alternative supplier options available"
+                              >
+                                Alternative source
+                              </span>
+                            )
+                          )}
+                        </div>
                       </td>
                     )}
 

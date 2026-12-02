@@ -158,3 +158,19 @@ export function canSeeFinalQuote(
   if (role === 'sales') return !!priceReady;
   return false;
 }
+
+/**
+ * Alternative manufacturer / supplier names visibility:
+ *  - Owner / admin, sales, and manager can inspect offered manufacturer names
+ *    (Sales/Manager receive a names-only, read-only view with zero pricing).
+ */
+export function canViewAlternativeSources(
+  role: UserRole | string | null | undefined,
+  userId?: string | null
+): boolean {
+  return (
+    canSeeInternalPricing(role, userId) ||
+    role === 'sales' ||
+    role === 'manager'
+  );
+}

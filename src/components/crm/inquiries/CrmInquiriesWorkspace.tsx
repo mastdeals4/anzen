@@ -123,6 +123,7 @@ export function CrmInquiriesWorkspace({
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [dateMenuOpen, setDateMenuOpen] = useState(false);
   const [operationalFilter, setOperationalFilter] = useState<string>('all');
+  const [actionsPortalEl, setActionsPortalEl] = useState<HTMLDivElement | null>(null);
   const [groupByCustomer, setGroupByCustomer] = useState<boolean>(() => {
     try {
       return localStorage.getItem('crm_inquiry_group_by_customer') === 'true';
@@ -507,9 +508,9 @@ export function CrmInquiriesWorkspace({
 
       {/* Primary Toolbar: Compact single-line controls */}
       <div className="flex flex-wrap lg:flex-nowrap items-center justify-between gap-1.5 bg-white rounded-lg border border-slate-200 px-2 py-1 min-w-0">
-        {/* Left: Search -> Filters -> Date Range -> Refresh -> Group by Customer */}
+        {/* Search | Filters | Date Range | Refresh | Group by Customer */}
         <div className="flex flex-wrap sm:flex-nowrap items-center gap-1.5 flex-1 min-w-0">
-          <div className="relative flex-1 min-w-[150px] max-w-xs">
+          <div className="relative flex-1 min-w-[140px]">
             <Search className="w-3 h-3 absolute left-2 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
             <input
               type="text"
@@ -517,7 +518,7 @@ export function CrmInquiriesWorkspace({
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search inquiry #, customer, product, supplier..."
               style={{ paddingLeft: '1.65rem' }}
-              className="w-full h-7 pl-7 pr-2 text-[11px] bg-slate-50 border border-slate-300 rounded-md focus:outline-none focus:ring-1 focus:ring-blue-600 focus:bg-white transition"
+              className="w-full h-7 pl-7 pr-2 text-[11px] bg-white border border-slate-200 rounded-md focus:outline-none focus:ring-1 focus:ring-blue-600 transition"
             />
           </div>
 
@@ -528,7 +529,7 @@ export function CrmInquiriesWorkspace({
               className={`inline-flex items-center gap-1 h-7 px-2 rounded-md border text-[11px] font-medium transition whitespace-nowrap ${
                 activeFilterCount > 0 || filtersOpen
                   ? 'bg-blue-50 border-blue-300 text-blue-700'
-                  : 'bg-slate-50 border-slate-300 text-slate-700 hover:bg-white'
+                  : 'bg-slate-50/70 border-slate-200 text-slate-700 hover:bg-slate-100'
               }`}
             >
               <SlidersHorizontal className="w-3 h-3" />
@@ -602,7 +603,7 @@ export function CrmInquiriesWorkspace({
               className={`inline-flex items-center gap-1 h-7 px-2 rounded-md border text-[11px] font-medium transition whitespace-nowrap ${
                 datePreset !== 'last_7_days' || dateMenuOpen
                   ? 'bg-blue-50 border-blue-300 text-blue-700'
-                  : 'bg-slate-50 border-slate-300 text-slate-700 hover:bg-white'
+                  : 'bg-slate-50/70 border-slate-200 text-slate-700 hover:bg-slate-100'
               }`}
               title="Select inquiry date range"
               aria-label="Select inquiry date range"
@@ -641,7 +642,7 @@ export function CrmInquiriesWorkspace({
             type="button"
             onClick={loadInquiries}
             disabled={loading}
-            className="inline-flex items-center justify-center h-7 w-7 text-slate-500 hover:text-slate-800 hover:bg-slate-100 rounded-md border border-slate-300 bg-slate-50 transition shrink-0"
+            className="inline-flex items-center justify-center h-7 w-7 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md border border-slate-200 bg-slate-50/70 transition shrink-0"
             title="Refresh Inquiries"
             aria-label="Refresh Inquiries"
           >
@@ -655,7 +656,7 @@ export function CrmInquiriesWorkspace({
               className={`inline-flex items-center gap-1 h-7 px-2 rounded-md border text-[11px] font-medium transition whitespace-nowrap shrink-0 ${
                 groupByCustomer
                   ? 'bg-blue-50 border-blue-300 text-blue-700'
-                  : 'bg-slate-50 border-slate-300 text-slate-700 hover:bg-white'
+                  : 'bg-slate-50/70 border-slate-200 text-slate-700 hover:bg-slate-100'
               }`}
               title="Group multiple inquiries under each customer with expand/collapse"
             >
@@ -665,19 +666,20 @@ export function CrmInquiriesWorkspace({
           )}
         </div>
 
-        {/* Right Action Bar: Document Bank & View Mode Toggle */}
+        {/* Right Action Bar: Actions | Document Bank | List (Excel) | Pipeline */}
         <div className="flex items-center gap-1.5 shrink-0">
+          {viewMode === 'list' && <div ref={setActionsPortalEl} className="shrink-0" />}
           <button
             type="button"
             onClick={() => setShowDocumentsModal(true)}
-            className="inline-flex items-center gap-1.5 h-7 px-2.5 bg-slate-50 hover:bg-slate-100 text-slate-700 border border-slate-300 rounded-md text-[11px] font-medium transition whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 h-7 px-2.5 bg-slate-50/70 hover:bg-slate-100 text-slate-700 border border-slate-200 rounded-md text-[11px] font-medium transition whitespace-nowrap"
             title="Open Document Bank (COA, MSDS, Specs)"
           >
             <FileText className="w-3 h-3 text-blue-600" />
             <span>Document Bank</span>
           </button>
 
-          <div className="inline-flex items-center h-7 rounded-md border border-slate-300 bg-slate-100 p-0.5 text-[11px] font-semibold">
+          <div className="inline-flex items-center h-7 rounded-md border border-slate-200 bg-slate-100 p-0.5 text-[11px] font-semibold">
             <button
               type="button"
               onClick={() => setViewMode('list')}
@@ -778,6 +780,7 @@ export function CrmInquiriesWorkspace({
             onToggleGroupByCustomer={toggleGroupByCustomer}
             operationalFilter={operationalFilter}
             onOperationalFilterChange={setOperationalFilter}
+            actionsPortalContainer={actionsPortalEl}
           />
           {totalCount > pageSize && (
             <div className="flex items-center justify-between px-3 py-2 bg-white border border-slate-200 rounded-md text-xs text-slate-600">

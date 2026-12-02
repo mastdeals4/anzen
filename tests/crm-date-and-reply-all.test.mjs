@@ -928,8 +928,8 @@ test('single Supplier field per option and Original Requested Make (Aarti vs S K
   assert.equal(migSrc.includes('THEN BTRIM(ci.supplier_name)'), false);
 
   const tableSrc = fs.readFileSync(path.resolve('src/components/crm/InquiryTableExcel.tsx'), 'utf8');
-  assert.ok(tableSrc.includes('View options'));
-  assert.ok(tableSrc.includes('<Layers className="w-2.5 h-2.5 shrink-0" />'));
+  assert.ok(tableSrc.includes('Alternative source'));
+  assert.ok(tableSrc.includes('setOptionsManagerInquiry(inquiry)'));
 
   // 3. Classify offered options against original requested make without mutating either
   assert.equal(classifyOfferVsRequestedMake(reqMake, 'S Kant'), 'alternative');
@@ -981,8 +981,16 @@ test('internal pricing permissions restrict pricing to Owner and Admin only', as
     OWNER_USER_ID,
     canSeeInternalPricing,
     canSeeFinalQuote,
+    canViewAlternativeSources,
     getDefaultModulesForRole,
   } = await loadTsModule('src/utils/permissions.ts');
+
+  // Alternative source visibility is separate from internal pricing
+  assert.equal(canViewAlternativeSources('admin'), true);
+  assert.equal(canViewAlternativeSources('sales'), true);
+  assert.equal(canViewAlternativeSources('manager'), true);
+  assert.equal(canViewAlternativeSources('warehouse'), false);
+  assert.equal(canViewAlternativeSources('auditor_ca'), false);
 
   // Owner & Admin
   assert.equal(canSeeInternalPricing('admin'), true);
