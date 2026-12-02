@@ -17,6 +17,8 @@ export interface ExtractedProductLine {
   supplierName: string | null;
   supplierCountry: string | null;
   deliveryDate: string | null;
+  rawDeliveryDate?: string | null;
+  dateAmbiguous?: boolean;
   deliveryTerms: string | null;
   purchasePrice: string | null;
   purchasePriceCurrency: string | null;
@@ -62,6 +64,8 @@ export interface ExtractedEmailInquiry {
   otherRequests: boolean;
   purposeIcons: string[];
   deliveryDateExpected: string | null;
+  quotationDeadline?: string | null;
+  quotationDeadlineRaw?: string | null;
   deliveryTerms: string | null;
   purchasePrice: string | null;
   purchasePriceCurrency: string | null;
@@ -207,53 +211,92 @@ export function splitPrimaryAndQuotedText(text: string): {
   };
 }
 
+export interface ParsedDateWithMeta {
+  iso: string | null;
+  raw: string | null;
+  ambiguous: boolean;
+}
+
+/**
+ * Parses English, Indonesian, ISO, and numeric dates to YYYY-MM-DD while
+ * preserving the original text and flagging genuinely ambiguous DD/MM vs MM/DD dates.
+ * Interprets numeric dates using DD/MM/YYYY (Indonesian/EN-GB) locale.
+ */
+export function parseFlexibleDateWithMeta(raw: string | null | undefined): ParsedDateWithMeta {
+  if (!raw) return { iso: null, raw: null, ambiguous: false };
+  const s = raw.replace(/^(?:etd\s*po|etd|eta|tgl\s*datang|delivery\s*date)\s*[:|-]?\s*/i, '').trim();
+  if (!s) return { iso: null, raw: null, ambiguous: false };
+
+  // YYYY-MM-DD
+  const iso = s.match(/\b(\d{4})[-/](\d{1,2})[-/](\d{1,2})\b/);
+  if (iso) {
+    const [, y, m, d] = iso;
+    return {
+      iso: `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`,
+      raw: iso[0],
+      ambiguous: false,
+    };
+  }
+
+  // DD Month YYYY (e.g. "4 December 2026", "18 January 2027", "18 Januari 2027")
+  const dmyText = s.match(/\b(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})\b/);
+  if (dmyText) {
+    const day = dmyText[1].padStart(2, '0');
+    const mon = MONTH_MAP[dmyText[2].toLowerCase()];
+    const year = dmyText[3];
+    if (mon) return { iso: `${year}-${mon}-${day}`, raw: dmyText[0], ambiguous: false };
+  }
+
+  // Month DD, YYYY (e.g. "December 4, 2026", "January 18, 2027")
+  const mdyText = s.match(/\b([A-Za-z]+)\s+(\d{1,2}),?\s+(\d{4})\b/);
+  if (mdyText) {
+    const mon = MONTH_MAP[mdyText[1].toLowerCase()];
+    const day = mdyText[2].padStart(2, '0');
+    const year = mdyText[3];
+    if (mon) return { iso: `${year}-${mon}-${day}`, raw: mdyText[0], ambiguous: false };
+  }
+
+  // DD/MM/YYYY or DD-MM-YYYY or DD.MM.YYYY (Indonesian / EN-GB locale)
+  const dmyNum = s.match(/\b(\d{1,2})([/.-])(\d{1,2})\2(\d{2,4})\b/);
+  if (dmyNum) {
+    const first = Number(dmyNum[1]);
+    const second = Number(dmyNum[3]);
+    let year = dmyNum[4];
+    if (year.length === 2) year = `20${year}`;
+
+    if (first >= 1 && first <= 12 && second >= 1 && second <= 12) {
+      const isoVal = `${year}-${String(second).padStart(2, '0')}-${String(first).padStart(2, '0')}`;
+      return {
+        iso: isoVal,
+        raw: dmyNum[0],
+        ambiguous: first !== second,
+      };
+    }
+    if (second >= 1 && second <= 12 && first >= 1 && first <= 31) {
+      return {
+        iso: `${year}-${String(second).padStart(2, '0')}-${String(first).padStart(2, '0')}`,
+        raw: dmyNum[0],
+        ambiguous: false,
+      };
+    }
+    if (first >= 1 && first <= 12 && second >= 1 && second <= 31) {
+      return {
+        iso: `${year}-${String(first).padStart(2, '0')}-${String(second).padStart(2, '0')}`,
+        raw: dmyNum[0],
+        ambiguous: false,
+      };
+    }
+  }
+
+  return { iso: null, raw: s, ambiguous: false };
+}
+
 /**
  * Parses English, Indonesian, ISO, and numeric dates to YYYY-MM-DD.
  * Returns null if invalid or unparseable (never invents a date).
  */
 export function parseFlexibleDateToIso(raw: string | null | undefined): string | null {
-  if (!raw) return null;
-  const s = raw.trim();
-  if (!s) return null;
-
-  // YYYY-MM-DD
-  const iso = s.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})$/);
-  if (iso) {
-    const [, y, m, d] = iso;
-    return `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`;
-  }
-
-  // DD Month YYYY (e.g. "18 January 2027", "18 Jan 2027", "18 Januari 2027")
-  const dmyText = s.match(/(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})/);
-  if (dmyText) {
-    const day = dmyText[1].padStart(2, '0');
-    const mon = MONTH_MAP[dmyText[2].toLowerCase()];
-    const year = dmyText[3];
-    if (mon) return `${year}-${mon}-${day}`;
-  }
-
-  // Month DD, YYYY (e.g. "January 18, 2027")
-  const mdyText = s.match(/([A-Za-z]+)\s+(\d{1,2}),?\s+(\d{4})/);
-  if (mdyText) {
-    const mon = MONTH_MAP[mdyText[1].toLowerCase()];
-    const day = mdyText[2].padStart(2, '0');
-    const year = mdyText[3];
-    if (mon) return `${year}-${mon}-${day}`;
-  }
-
-  // DD/MM/YYYY or DD-MM-YYYY or DD.MM.YYYY
-  const dmyNum = s.match(/\b(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})\b/);
-  if (dmyNum) {
-    const day = Number(dmyNum[1]);
-    const mon = Number(dmyNum[2]);
-    let year = dmyNum[3];
-    if (year.length === 2) year = `20${year}`;
-    if (mon >= 1 && mon <= 12 && day >= 1 && day <= 31) {
-      return `${year}-${String(mon).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
-    }
-  }
-
-  return null;
+  return parseFlexibleDateWithMeta(raw).iso;
 }
 
 export function normalizeCompanyCandidate(raw: string | null | undefined, fallbackEmail?: string): string {
@@ -348,10 +391,14 @@ function parsePipeTables(text: string): ExtractedProductLine[] {
     if (tableRows.length < 2) continue;
 
     const headers = tableRows[0].map((h) => h.toLowerCase());
-    const findCol = (patterns: RegExp[]) =>
-      headers.findIndex((h) => patterns.some((p) => p.test(h)));
+    const findCol = (patterns: RegExp[], exclude?: RegExp) =>
+      headers.findIndex((h) => (!exclude || !exclude.test(h)) && patterns.some((p) => p.test(h)));
 
-    const idxProd = findCol([/product|material|item\s*name|nama|description|chemical|api/]);
+    const idxItemCode = findCol([/item\s*code|item\s*no|item\s*#|kode\s*item|material\s*code|part\s*no|sku|\bcode\b/]);
+    const idxProd = findCol(
+      [/product|material|item\s*name|nama|description|chemical|api|barang|substance|\bitem\b/],
+      /item\s*code|item\s*no|item\s*#|kode\s*item|material\s*code/
+    );
     const idxSpec = findCol([/spec|grade|pharmacop/]);
     const idxQty = findCol([/qty|quantity|jumlah|vol/]);
     const idxUnit = findCol([/unit|satuan|uom/]);
@@ -372,13 +419,24 @@ function parsePipeTables(text: string): ExtractedProductLine[] {
 
       const qtyVal = idxQty >= 0 ? (row[idxQty] || '').trim() : '';
       const unitVal = idxUnit >= 0 ? (row[idxUnit] || '').trim() : '';
-      const quantity = qtyVal && unitVal && !qtyVal.toLowerCase().includes(unitVal.toLowerCase())
+      let quantity = qtyVal && unitVal && !qtyVal.toLowerCase().includes(unitVal.toLowerCase())
         ? `${qtyVal} ${unitVal}`.trim()
         : qtyVal;
+      if (!quantity) {
+        for (const cell of row) {
+          const m = cell.match(/^\d+(?:[.,]\d+)?\s*(?:kg|kgs|g|gr|gram|grams|mt|tons?|l|liters?|ml|drums?|bags?)$/i);
+          if (m) {
+            quantity = m[0].toUpperCase();
+            break;
+          }
+        }
+      }
 
       const rawOrigin = idxOrigin >= 0 ? (row[idxOrigin] || '').trim() : '';
       const rawMaker = idxMaker >= 0 ? (row[idxMaker] || '').trim() : '';
-      const rawDate = idxDate >= 0 ? (row[idxDate] || '').trim() : '';
+      const rawDateCell = idxDate >= 0 ? (row[idxDate] || '').trim() : '';
+      const parsedDate = parseFlexibleDateWithMeta(rawDateCell);
+      const itemCodeRaw = idxItemCode >= 0 ? (row[idxItemCode] || '').trim() : '';
 
       products.push({
         productName,
@@ -387,19 +445,116 @@ function parsePipeTables(text: string): ExtractedProductLine[] {
         make: rawMaker || null,
         supplierName: rawMaker || null,
         supplierCountry: rawOrigin || null,
-        deliveryDate: parseFlexibleDateToIso(rawDate),
+        deliveryDate: parsedDate.iso,
+        rawDeliveryDate: parsedDate.raw,
+        dateAmbiguous: parsedDate.ambiguous,
         deliveryTerms: idxTerms >= 0 && row[idxTerms] ? row[idxTerms].trim() : null,
         purchasePrice: null,
         purchasePriceCurrency: null,
         offeredPrice: null,
         offeredPriceCurrency: null,
-        itemNumber: null,
-        etdPo: null,
+        itemNumber: itemCodeRaw || null,
+        etdPo: parsedDate.iso,
       });
     }
   }
 
   return products;
+}
+
+/**
+ * Fallback parser for headerless pipe/tab-delimited product lines such as:
+ * "Monobasic Sodium PO4·H2O | Item Code IG8073 | 190 KG | ETD PO 02/01/2027"
+ */
+function parseStructuredProductLines(text: string): ExtractedProductLine[] {
+  const products: ExtractedProductLine[] = [];
+  const lines = text.split('\n');
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const parts = line.includes('|')
+      ? line.replace(/^\||\|$/g, '').split('|').map((p) => p.trim()).filter(Boolean)
+      : line.includes('\t')
+        ? line.split('\t').map((p) => p.trim()).filter(Boolean)
+        : [];
+    if (parts.length < 2) continue;
+
+    // Skip obvious header rows
+    if (/^(?:no\.?|#|product|material|item\s*name|nama)/i.test(parts[0])) continue;
+
+    const firstCell = parts[0].replace(/^\d+[.)]\s*/, '').trim();
+    if (!firstCell || /^(?:item\s*code|etd|eta|qty|quantity)/i.test(firstCell)) continue;
+
+    let itemNumber: string | null = null;
+    let quantity = '';
+    let parsedDate: ParsedDateWithMeta = { iso: null, raw: null, ambiguous: false };
+
+    for (let i = 1; i < parts.length; i++) {
+      const cell = parts[i];
+      const codeMatch = cell.match(/^(?:item\s*code|kode\s*item|code)\s*[:#-]?\s*([A-Za-z0-9_-]+)$/i);
+      if (codeMatch) {
+        itemNumber = codeMatch[1];
+        continue;
+      }
+      const qtyMatch = cell.match(/^(\d+(?:[.,]\d+)?)\s*(kg|kgs|g|gr|gram|grams|mt|tons?|l|liters?|ml|drums?|bags?)$/i);
+      if (qtyMatch) {
+        quantity = `${qtyMatch[1]} ${qtyMatch[2].toUpperCase()}`;
+        continue;
+      }
+      if (/^(?:etd|eta|delivery|tgl)/i.test(cell) || /\b\d{1,2}[/.-]\d{1,2}[/.-]\d{2,4}\b/.test(cell)) {
+        const d = parseFlexibleDateWithMeta(cell);
+        if (d.iso) {
+          parsedDate = d;
+          continue;
+        }
+      }
+    }
+
+    if (!quantity && !itemNumber && !parsedDate.iso) continue;
+
+    products.push({
+      productName: firstCell,
+      specification: null,
+      quantity,
+      make: null,
+      supplierName: null,
+      supplierCountry: null,
+      deliveryDate: parsedDate.iso,
+      rawDeliveryDate: parsedDate.raw,
+      dateAmbiguous: parsedDate.ambiguous,
+      deliveryTerms: null,
+      purchasePrice: null,
+      purchasePriceCurrency: null,
+      offeredPrice: null,
+      offeredPriceCurrency: null,
+      itemNumber,
+      etdPo: parsedDate.iso,
+    });
+  }
+  return products;
+}
+
+export function isLikelySubjectOrCompanyHeading(candidate: string, subject?: string | null, companyName?: string | null): boolean {
+  const clean = candidate.trim().toLowerCase();
+  if (!clean) return false;
+  if (subject) {
+    const cleanedSubj = subject.replace(/^(?:re|fwd|fw)\s*:\s*/gi, '').trim().toLowerCase();
+    if (cleanedSubj && (clean === cleanedSubj || cleanedSubj.includes(clean) && clean.length > 15)) {
+      return true;
+    }
+  }
+  if (companyName) {
+    const cleanComp = companyName.trim().toLowerCase();
+    if (cleanComp && (clean === cleanComp || clean.includes(cleanComp))) {
+      return true;
+    }
+  }
+  if (/^(?:re|fwd|fw)\s*:/i.test(candidate)) return true;
+  if (/\b(?:pt|cv)\.?\s+[a-z]/i.test(candidate)) return true;
+  if (/\binquiry\b/i.test(candidate) && /\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b/i.test(candidate)) {
+    return true;
+  }
+  return false;
 }
 
 function parseKeyValueProduct(primaryText: string, subject: string): ExtractedProductLine | null {
@@ -433,12 +588,16 @@ function parseKeyValueProduct(primaryText: string, subject: string): ExtractedPr
   const deliveryDate = parseFlexibleDateToIso(dateRaw);
 
   if (!productName && subject) {
-    // e.g. Subject "Oxomemazine" or "Inquiry for Oxomemazine Hydrochloride"
+    // Only use subject when it is a clean product name (never company/inquiry/date headings)
     const cleanedSubj = subject
       .replace(/^(?:re|fwd|fw)\s*:\s*/gi, '')
       .replace(/^(?:inquiry|quotation|rfq|request(?:\s+for)?)\s*(?:for|of)?\s*/gi, '')
       .trim();
-    if (cleanedSubj && cleanedSubj.length <= 80) {
+    if (
+      cleanedSubj &&
+      cleanedSubj.length <= 60 &&
+      !isLikelySubjectOrCompanyHeading(cleanedSubj, subject)
+    ) {
       productName = cleanedSubj;
     }
   }
@@ -506,15 +665,32 @@ export function extractInquiryFromEmail(input: EmailExtractionInput): ExtractedE
   const searchText = primary || structuredBody || input.emailBody || '';
 
   const tableProducts = parsePipeTables(searchText);
-  const kvProduct = tableProducts.length === 0 ? parseKeyValueProduct(searchText, input.emailSubject) : null;
-  const products = tableProducts.length > 0 ? tableProducts : kvProduct ? [kvProduct] : [];
+  const lineProducts = tableProducts.length === 0 ? parseStructuredProductLines(searchText) : [];
+  const kvProduct = tableProducts.length === 0 && lineProducts.length === 0
+    ? parseKeyValueProduct(searchText, input.emailSubject)
+    : null;
+  const products = tableProducts.length > 0
+    ? tableProducts
+    : lineProducts.length > 0
+      ? lineProducts
+      : kvProduct
+        ? [kvProduct]
+        : [];
   const firstProd = products[0] || null;
 
-  // Date intelligence: NEVER fall back to receivedDate
+  // Separate quotation submission deadline from product ETD PO / delivery dates
+  const quoteDeadlineMatch = searchText.match(
+    /(?:(?:quotation|quote|offer|penawaran|submit(?:\s+the)?\s+(?:quotation|quote|price)|reply|respond)\s+(?:by|before|until|on\s+or\s+before|due(?:\s+date)?|deadline|paling\s+lambat)|(?:quotation|quote)\s+deadline)\s*[:|-]?\s*([^\n.;]+)/i
+  );
+  const parsedQuoteDeadline = quoteDeadlineMatch ? parseFlexibleDateWithMeta(quoteDeadlineMatch[1]) : null;
+  const quotationDeadline = parsedQuoteDeadline?.iso || null;
+  const quotationDeadlineRaw = parsedQuoteDeadline?.raw || null;
+
+  // Date intelligence: NEVER fall back to receivedDate or quotationDeadline
   let deliveryDateExpected = firstProd?.deliveryDate || null;
   if (!deliveryDateExpected) {
     const dateLineMatch = searchText.match(
-      /(?:requested\s*arrival|expected\s*arrival|arrival\s*date|delivery\s*date|tgl\s*datang|eta|need\s*by)\s*[:|-]\s*([^\n]+)/i
+      /(?:requested\s*arrival|expected\s*arrival|arrival\s*date|delivery\s*date|tgl\s*datang|etd\s*po|eta)\s*[:|-]\s*([^\n]+)/i
     );
     if (dateLineMatch) {
       deliveryDateExpected = parseFlexibleDateToIso(dateLineMatch[1]);
@@ -553,6 +729,13 @@ export function extractInquiryFromEmail(input: EmailExtractionInput): ExtractedE
   if (!firstProd?.purchasePrice) missingFields.push('Purchase Price');
   if (!firstProd?.offeredPrice) missingFields.push('Offered Price');
   if (!deliveryDateExpected) uncertainFields.push('Delivery Date');
+  for (const p of products) {
+    if (p.dateAmbiguous && p.rawDeliveryDate && p.deliveryDate) {
+      uncertainFields.push(
+        `ETD PO "${p.rawDeliveryDate}" for ${p.productName} (interpreted as DD/MM/YYYY → ${p.deliveryDate})`
+      );
+    }
+  }
 
   const isIndonesian = /\b(penawaran|harga|tgl\s*datang|satuan|jumlah|permintaan|bahan\s*baku)\b/i.test(searchText);
   const urgency: 'low' | 'medium' | 'high' | 'urgent' = /\burgent\b|\basap\b|\bsegera\b/i.test(searchText)
@@ -562,6 +745,12 @@ export function extractInquiryFromEmail(input: EmailExtractionInput): ExtractedE
   const hasCore = Boolean(firstProd?.productName && firstProd?.quantity);
   const confidence: 'high' | 'medium' | 'low' = hasCore && companyName ? 'high' : hasCore ? 'medium' : 'low';
   const confidenceScore = confidence === 'high' ? 0.9 : confidence === 'medium' ? 0.7 : 0.35;
+
+  const baseRemarks = buildCleanRemarks(searchText, input.attachments);
+  const deadlineNote = quotationDeadline
+    ? `Quotation deadline: ${quotationDeadline}${quotationDeadlineRaw && quotationDeadlineRaw !== quotationDeadline ? ` (${quotationDeadlineRaw})` : ''}`
+    : null;
+  const combinedRemarks = [deadlineNote, baseRemarks].filter(Boolean).join('; ') || null;
 
   return {
     products,
@@ -582,13 +771,15 @@ export function extractInquiryFromEmail(input: EmailExtractionInput): ExtractedE
     otherRequests,
     purposeIcons,
     deliveryDateExpected,
+    quotationDeadline,
+    quotationDeadlineRaw,
     deliveryTerms: firstProd?.deliveryTerms || null,
     purchasePrice: firstProd?.purchasePrice || null,
     purchasePriceCurrency: firstProd?.purchasePriceCurrency || null,
     offeredPrice: firstProd?.offeredPrice || null,
     offeredPriceCurrency: firstProd?.offeredPriceCurrency || null,
     urgency,
-    remarks: buildCleanRemarks(searchText, input.attachments),
+    remarks: combinedRemarks,
     confidence,
     confidenceScore,
     detectedLanguage: isIndonesian ? 'Indonesian' : 'English',

@@ -376,11 +376,14 @@ export function CRM() {
       is_multi_product: products.length > 1,
       products: products.map((p: any) => ({
         productName: p.productName || '',
+        itemNumber: p.itemNumber || '',
         specification: p.specification || '',
         quantity: p.quantity || '',
         supplierName: p.supplierName || p.make || '',
         supplierCountry: p.supplierCountry || '',
-        deliveryDate: p.deliveryDate || '',
+        deliveryDate: p.deliveryDate || p.etdPo || '',
+        rawDeliveryDate: p.rawDeliveryDate || '',
+        dateAmbiguous: Boolean(p.dateAmbiguous),
         deliveryTerms: p.deliveryTerms || '',
       })),
       extraction_meta: parsed
@@ -552,8 +555,13 @@ export function CRM() {
 
         if (!createdInquiryId) {
           if (is_multi_product && multiProducts.length > 0) {
-            const inquiriesToInsert = multiProducts.map((item: any) =>
-              sanitizeFormData({
+            const inquiriesToInsert = multiProducts.map((item: any) => {
+              const itemCodeNote = item.itemNumber ? `Item Code: ${item.itemNumber}` : '';
+              const baseRemarks = restFormData.remarks || '';
+              const mergedRemarks = itemCodeNote && !baseRemarks.includes(itemCodeNote)
+                ? [itemCodeNote, baseRemarks].filter(Boolean).join(' | ')
+                : baseRemarks || null;
+              return sanitizeFormData({
                 ...restFormData,
                 source_email_id: sourceEmailId,
                 product_name: item.product_name || item.productName,
@@ -563,6 +571,7 @@ export function CRM() {
                 supplier_country: item.supplier_country || item.supplierCountry || restFormData.supplier_country || null,
                 delivery_date: item.delivery_date || item.deliveryDate || restFormData.delivery_date || null,
                 delivery_terms: item.delivery_terms || item.deliveryTerms || restFormData.delivery_terms || null,
+                remarks: mergedRemarks,
                 inquiry_date: new Date().toISOString().split('T')[0],
                 assigned_to: user.id,
                 created_by: user.id,
@@ -570,8 +579,8 @@ export function CRM() {
                 offered_price: item.offered_price !== '' && item.offered_price != null && !isNaN(parseFloat(item.offered_price)) ? parseFloat(item.offered_price) : null,
                 is_multi_product: true,
                 has_items: true,
-              })
-            );
+              });
+            });
 
             const { data: insertedInquiries, error } = await supabase
               .from('crm_inquiries')

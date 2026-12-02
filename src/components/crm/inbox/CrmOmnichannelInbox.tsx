@@ -3,7 +3,7 @@ import { useSearchParams } from 'react-router-dom';
 import DOMPurify from 'dompurify';
 import { supabase } from '../../../lib/supabase';
 import { EnquiryWhatsAppService } from '../../../services/enquiry/EnquiryWhatsAppService';
-import { extractInquiryFromEmail } from '../../../utils/emailInquiryExtractor';
+import { extractInquiryFromEmail, isLikelySubjectOrCompanyHeading } from '../../../utils/emailInquiryExtractor';
 import { resolveSourceEmailInquiry } from '../../../utils/uuid';
 import { showToast } from '../../ToastNotification';
 import { getSignedUrlCached } from '../../../utils/signedUrlCache';
@@ -393,32 +393,69 @@ export function CrmOmnichannelInbox({
         knownCompanyName: conv.customerName,
       });
 
-      if (!parsedResult || (!parsedResult.productName && (!Array.isArray(parsedResult.products) || parsedResult.products.length === 0))) {
-        parsedResult = {
-          ...deterministic,
-          ...(parsedResult || {}),
-          products: (Array.isArray(parsedResult?.products) && parsedResult.products.length > 0) ? parsedResult.products : deterministic.products,
-          productName: parsedResult?.productName || deterministic.productName,
-          quantity: parsedResult?.quantity || deterministic.quantity,
-          supplierName: parsedResult?.supplierName || deterministic.supplierName,
-          supplierCountry: parsedResult?.supplierCountry || deterministic.supplierCountry,
-          companyName: parsedResult?.companyName || deterministic.companyName,
-          contactPerson: parsedResult?.contactPerson || deterministic.contactPerson,
-          deliveryDateExpected: parsedResult?.deliveryDateExpected || deterministic.deliveryDateExpected,
-          remarks: parsedResult?.remarks ?? deterministic.remarks,
-          missingFields: deterministic.missingFields,
-          uncertainFields: deterministic.uncertainFields,
-        };
-      } else {
-        parsedResult = {
-          ...parsedResult,
-          companyName: parsedResult.companyName || deterministic.companyName,
-          contactPerson: parsedResult.contactPerson || deterministic.contactPerson,
-          deliveryDateExpected: parsedResult.deliveryDateExpected || deterministic.deliveryDateExpected,
-          missingFields: deterministic.missingFields,
-          uncertainFields: deterministic.uncertainFields,
-        };
-      }
+      const aiProducts = Array.isArray(parsedResult?.products)
+        ? parsedResult.products.filter(
+            (p: any) =>
+              p?.productName &&
+              !isLikelySubjectOrCompanyHeading(
+                String(p.productName),
+                emailSubject,
+                parsedResult?.companyName || deterministic.companyName
+              )
+          )
+        : [];
+      const aiPrimaryName =
+        parsedResult?.productName &&
+        !isLikelySubjectOrCompanyHeading(
+          String(parsedResult.productName),
+          emailSubject,
+          parsedResult?.companyName || deterministic.companyName
+        )
+          ? String(parsedResult.productName)
+          : '';
+
+      const useDeterministicProducts =
+        deterministic.products.length > 1 && aiProducts.length <= 1;
+      const finalProducts = useDeterministicProducts
+        ? deterministic.products
+        : aiProducts.length > 0
+          ? aiProducts.map((p: any, idx: number) => {
+              const det = deterministic.products[idx];
+              return {
+                ...p,
+                itemNumber: p.itemNumber || det?.itemNumber || null,
+                deliveryDate: p.deliveryDate || p.etdPo || det?.deliveryDate || null,
+                etdPo: p.etdPo || p.deliveryDate || det?.etdPo || null,
+                rawDeliveryDate: p.rawDeliveryDate || det?.rawDeliveryDate || null,
+                dateAmbiguous: p.dateAmbiguous ?? det?.dateAmbiguous ?? false,
+              };
+            })
+          : deterministic.products;
+
+      const firstFinal = finalProducts[0];
+      const aiDeliveryMatchesDeadline =
+        Boolean(deterministic.quotationDeadline) &&
+        parsedResult?.deliveryDateExpected === deterministic.quotationDeadline;
+
+      parsedResult = {
+        ...deterministic,
+        ...(parsedResult || {}),
+        products: finalProducts,
+        productName: firstFinal?.productName || aiPrimaryName || deterministic.productName,
+        specification: firstFinal?.specification ?? parsedResult?.specification ?? deterministic.specification,
+        quantity: firstFinal?.quantity || parsedResult?.quantity || deterministic.quantity,
+        supplierName: parsedResult?.supplierName || firstFinal?.supplierName || deterministic.supplierName,
+        supplierCountry: parsedResult?.supplierCountry || firstFinal?.supplierCountry || deterministic.supplierCountry,
+        companyName: parsedResult?.companyName || deterministic.companyName,
+        contactPerson: parsedResult?.contactPerson || deterministic.contactPerson,
+        deliveryDateExpected:
+          (!aiDeliveryMatchesDeadline ? parsedResult?.deliveryDateExpected : null) ||
+          firstFinal?.deliveryDate ||
+          deterministic.deliveryDateExpected,
+        remarks: parsedResult?.remarks ?? deterministic.remarks,
+        missingFields: deterministic.missingFields,
+        uncertainFields: deterministic.uncertainFields,
+      };
 
       if (onCreateInquiryFromMessage) {
         onCreateInquiryFromMessage(

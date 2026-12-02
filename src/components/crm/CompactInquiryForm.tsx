@@ -451,7 +451,7 @@ export function CompactInquiryForm({ onSubmit, onCancel, initialData, isEditing 
                 }}
                 className="grid grid-cols-12 gap-2 p-2 bg-white rounded border border-gray-200 items-end"
               >
-                <div className="col-span-12 sm:col-span-4">
+                <div className="col-span-12 sm:col-span-3">
                   <label className="block text-xs font-medium text-gray-700 mb-1">
                     {t('crm.form.productName', 'Product Name')} <span className="text-red-500">*</span>
                   </label>
@@ -462,6 +462,18 @@ export function CompactInquiryForm({ onSubmit, onCancel, initialData, isEditing 
                     placeholder="e.g., Paracetamol IP"
                     className="w-full h-8 px-2 text-sm border border-gray-300 rounded focus:ring-1 focus:ring-blue-500"
                     required
+                  />
+                </div>
+                <div className="col-span-6 sm:col-span-2">
+                  <label className="block text-xs font-medium text-gray-700 mb-1">
+                    Item Code
+                  </label>
+                  <input
+                    type="text"
+                    value={prod.itemNumber || ''}
+                    onChange={(e) => updateProduct(index, 'itemNumber', e.target.value)}
+                    placeholder="Code"
+                    className="w-full h-8 px-2 text-sm border border-gray-300 rounded focus:ring-1 focus:ring-blue-500"
                   />
                 </div>
                 <div className="col-span-6 sm:col-span-2">
@@ -491,26 +503,20 @@ export function CompactInquiryForm({ onSubmit, onCancel, initialData, isEditing 
                 </div>
                 <div className="col-span-6 sm:col-span-2">
                   <label className="block text-xs font-medium text-gray-700 mb-1">
-                    Manufacturer
+                    ETD PO / Delivery
+                    {prod.dateAmbiguous && prod.rawDeliveryDate && (
+                      <span className="ml-1 text-[10px] font-semibold text-amber-700" title={`Ambiguous numeric date "${prod.rawDeliveryDate}" — verify DD/MM vs MM/DD`}>
+                        (Check {prod.rawDeliveryDate})
+                      </span>
+                    )}
                   </label>
                   <input
-                    type="text"
-                    value={prod.supplierName || ''}
-                    onChange={(e) => updateProduct(index, 'supplierName', e.target.value)}
-                    placeholder="Factory"
-                    className="w-full h-8 px-2 text-sm border border-gray-300 rounded focus:ring-1 focus:ring-blue-500"
-                  />
-                </div>
-                <div className="col-span-5 sm:col-span-1">
-                  <label className="block text-xs font-medium text-gray-700 mb-1">
-                    Origin
-                  </label>
-                  <input
-                    type="text"
-                    value={prod.supplierCountry || ''}
-                    onChange={(e) => updateProduct(index, 'supplierCountry', e.target.value)}
-                    placeholder="India"
-                    className="w-full h-8 px-2 text-sm border border-gray-300 rounded focus:ring-1 focus:ring-blue-500"
+                    type="date"
+                    value={prod.deliveryDate || ''}
+                    onChange={(e) => updateProduct(index, 'deliveryDate', e.target.value)}
+                    className={`w-full h-8 px-2 text-xs border rounded focus:ring-1 focus:ring-blue-500 ${
+                      prod.dateAmbiguous ? 'border-amber-400 bg-amber-50/40' : 'border-gray-300'
+                    }`}
                   />
                 </div>
                 <div className="col-span-1 flex justify-center pb-1">
@@ -524,6 +530,30 @@ export function CompactInquiryForm({ onSubmit, onCancel, initialData, isEditing 
                       <X className="w-4 h-4" />
                     </button>
                   )}
+                </div>
+                <div className="col-span-6 sm:col-span-4">
+                  <label className="block text-[11px] font-medium text-gray-600 mb-0.5">
+                    Manufacturer
+                  </label>
+                  <input
+                    type="text"
+                    value={prod.supplierName || ''}
+                    onChange={(e) => updateProduct(index, 'supplierName', e.target.value)}
+                    placeholder="Factory"
+                    className="w-full h-7 px-2 text-xs border border-gray-300 rounded focus:ring-1 focus:ring-blue-500"
+                  />
+                </div>
+                <div className="col-span-6 sm:col-span-3">
+                  <label className="block text-[11px] font-medium text-gray-600 mb-0.5">
+                    Origin
+                  </label>
+                  <input
+                    type="text"
+                    value={prod.supplierCountry || ''}
+                    onChange={(e) => updateProduct(index, 'supplierCountry', e.target.value)}
+                    placeholder="India"
+                    className="w-full h-7 px-2 text-xs border border-gray-300 rounded focus:ring-1 focus:ring-blue-500"
+                  />
                 </div>
               </div>
             ))}

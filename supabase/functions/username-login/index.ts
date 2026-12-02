@@ -10,15 +10,10 @@ const ALLOWED_EXACT_ORIGINS = new Set([
   "http://localhost:5173",
   "http://localhost:4173",
   "https://dkrtsqienlhpouohmfki.supabase.co",
-  "https://bolt.new",
 ]);
 
 function isApprovedOrigin(origin: string): boolean {
-  if (!origin) return false;
-  if (ALLOWED_EXACT_ORIGINS.has(origin)) return true;
-  if (/^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(origin)) return true;
-  if (/^https:\/\/[a-z0-9.-]+\.webcontainer-api\.io$/i.test(origin)) return true;
-  return false;
+  return Boolean(origin && ALLOWED_EXACT_ORIGINS.has(origin));
 }
 
 function buildCorsHeaders(req: Request): Record<string, string> {

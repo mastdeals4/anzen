@@ -349,3 +349,86 @@ test('buildIndiaRfqSubject and buildChinaRfqSubject generate meaningful subjects
     'Pricing Request – Multiple Customers – 2 Inquiries – ACE Ref ACE-10, ACE-12',
   );
 });
+
+test('extractInquiryFromEmail extracts PT Novell multi-product HTML table, item codes, ETD PO dates, and separates quotation deadline', async () => {
+  const { extractInquiryFromEmail, isLikelySubjectOrCompanyHeading } = await loadTsModule('src/utils/emailInquiryExtractor.ts');
+
+  const html = `
+    <p>Dear Team,</p>
+    <p>Please submit your quotation by 4 December 2026 for the following items:</p>
+    <table>
+      <tr>
+        <th>Material Description</th>
+        <th>Item Code</th>
+        <th>Qty</th>
+        <th>Unit</th>
+        <th>ETD PO</th>
+      </tr>
+      <tr>
+        <td>Monobasic Sodium PO4·H2O</td>
+        <td>IG8073</td>
+        <td>190</td>
+        <td>KG</td>
+        <td>02/01/2027</td>
+      </tr>
+      <tr>
+        <td>Dibasic Sodium PO4·7H2O</td>
+        <td>IG8074</td>
+        <td>75</td>
+        <td>KG</td>
+        <td>02/01/2027</td>
+      </tr>
+      <tr>
+        <td>IPRATROPIUM BROMIDE</td>
+        <td>159544</td>
+        <td>300</td>
+        <td>G</td>
+        <td>09/03/2027</td>
+      </tr>
+    </table>
+    <p>Best regards,<br/>Purchasing<br/>PT Novell Pharmaceutical Laboratories</p>
+  `;
+
+  const result = extractInquiryFromEmail({
+    emailSubject: 'RE: PT NOVELL - INQUIRY DECEMBER 1',
+    emailBody: '',
+    emailBodyHtml: html,
+    fromEmail: 'buyer@novellpharm.com',
+    fromName: 'Buyer Novell',
+    receivedDate: '2026-12-01T08:00:00Z',
+  });
+
+  assert.equal(result.products.length, 3);
+  assert.equal(isLikelySubjectOrCompanyHeading('RE: PT NOVELL - INQUIRY DECEMBER 1', 'RE: PT NOVELL - INQUIRY DECEMBER 1', result.companyName), true);
+  assert.equal(result.productName, 'Monobasic Sodium PO4·H2O');
+
+  assert.equal(result.products[0].productName, 'Monobasic Sodium PO4·H2O');
+  assert.equal(result.products[0].itemNumber, 'IG8073');
+  assert.equal(result.products[0].quantity, '190 KG');
+  assert.equal(result.products[0].deliveryDate, '2027-01-02');
+  assert.equal(result.products[0].rawDeliveryDate, '02/01/2027');
+  assert.equal(result.products[0].dateAmbiguous, true);
+
+  assert.equal(result.products[1].productName, 'Dibasic Sodium PO4·7H2O');
+  assert.equal(result.products[1].itemNumber, 'IG8074');
+  assert.equal(result.products[1].quantity, '75 KG');
+  assert.equal(result.products[1].deliveryDate, '2027-01-02');
+
+  assert.equal(result.products[2].productName, 'IPRATROPIUM BROMIDE');
+  assert.equal(result.products[2].itemNumber, '159544');
+  assert.equal(result.products[2].quantity, '300 G');
+  assert.equal(result.products[2].deliveryDate, '2027-03-09');
+  assert.equal(result.products[2].rawDeliveryDate, '09/03/2027');
+  assert.equal(result.products[2].dateAmbiguous, true);
+
+  assert.equal(result.quotationDeadline, '2026-12-04');
+  assert.equal(result.deliveryDateExpected, '2027-01-02');
+  assert.equal(result.specification, null);
+  assert.equal(result.purchasePrice, null);
+  assert.equal(result.offeredPrice, null);
+  assert.ok(result.missingFields.includes('Specification'));
+  assert.ok(result.missingFields.includes('Purchase Price'));
+  assert.ok(result.missingFields.includes('Offered Price'));
+  assert.ok(result.uncertainFields.some((u) => u.includes('02/01/2027')));
+  assert.ok(result.uncertainFields.some((u) => u.includes('09/03/2027')));
+});

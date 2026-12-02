@@ -591,13 +591,15 @@ Return a JSON object:
 }
 
 **CRITICAL EXTRACTION RULES:**
-- Extract PER-PRODUCT supplier/origin and delivery dates from table columns
+- NEVER use the email subject, company name (e.g. "PT NOVELL"), or email heading as productName. Extract actual product names from the email body or HTML table rows.
+- Extract PER-PRODUCT supplier/origin, itemNumber (Item Code), quantity + unit, and ETD PO / delivery dates from table columns.
+- Keep quotation submission deadlines (e.g., "submit quotation by 4 December 2026") separate from product ETD PO / delivery dates. Never put the quotation deadline into a product's deliveryDate or etdPo.
+- Parse numeric dates using DD/MM/YYYY (Indonesian/UK locale): e.g. "02/01/2027" -> "2027-01-02", "09/03/2027" -> "2027-03-09".
+- NEVER invent specification, purchasePrice, or offeredPrice when absent in the email — leave them null.
 - For contact person: Extract actual name (e.g., "John Smith"), NOT HTML like "strong class=..."
 - For contact email: Extract actual email (e.g., "john@company.com"), NOT HTML tags
-- Parse Indonesian dates: "04/12/2025" or "04-12-2025" → "2025-12-04"
-- Parse DD.MM.YY format: "04.12.25" → "2025-12-04"
 - If email is in Indonesian, translate product names and remarks to English
-- "products" array contains ALL products with their individual supplier/origin and delivery dates
+- "products" array contains ALL products with their individual supplier/origin, itemNumber, etdPo, and delivery dates
 - "productName", "specification", "quantity" are for backward compatibility (use first product)
 
 IMPORTANT: All dates must be in YYYY-MM-DD format.`;
@@ -718,7 +720,14 @@ Respond with a JSON object containing the extracted information.`;
 
     const products = Array.isArray(aiResponse.products) ? aiResponse.products : [];
     const firstProduct = products[0] || {};
-    const resolvedProductName = firstProduct.productName || aiResponse.productName || aiResponse.product_name || (products.length > 1 ? 'Multiple Products' : '');
+    const cleanedSubjectForCheck = (emailSubject || '').replace(/^(?:re|fwd|fw)\s*:\s*/gi, '').trim().toLowerCase();
+    const rawResolvedProduct = firstProduct.productName || aiResponse.productName || aiResponse.product_name || (products.length > 1 ? 'Multiple Products' : '');
+    const isSubjectAsProduct =
+      rawResolvedProduct &&
+      cleanedSubjectForCheck &&
+      (rawResolvedProduct.trim().toLowerCase() === cleanedSubjectForCheck ||
+        (finalCompanyName && rawResolvedProduct.trim().toLowerCase() === finalCompanyName.trim().toLowerCase()));
+    const resolvedProductName = isSubjectAsProduct ? '' : rawResolvedProduct;
 
     const isValidInquiry = aiResponse.isInquiry !== false &&
                            (aiResponse.confidenceScore || aiResponse.confidence_score || 0.7) >= 0.4 &&
