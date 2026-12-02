@@ -32,14 +32,27 @@ Deno.serve(async (req: Request) => {
   });
 
   try {
+    // Load the worker secret from Vault via a service-role-only RPC; never embed it in source.
+    const { data: workerSecretData, error: workerSecretError } = await supabase.rpc("get_whatsapp_worker_secret");
+    const expectedWorkerSecret =
+      !workerSecretError && typeof workerSecretData === "string" && workerSecretData.length >= 32
+        ? workerSecretData
+        : "";
+
+    if (!expectedWorkerSecret) {
+      return new Response(
+        JSON.stringify({ success: false, error: "WhatsApp worker is not configured" }),
+        { status: 503, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+      );
+    }
+
     const authHeader = req.headers.get("Authorization") || "";
     const jwt = authHeader.startsWith("Bearer ") ? authHeader.slice(7) : "";
     const workerSecretHeader = req.headers.get("X-WhatsApp-Worker-Secret") || "";
-    const expectedWorkerSecret = Deno.env.get("WHATSAPP_WORKER_SECRET");
+    const isInternal = workerSecretHeader === expectedWorkerSecret;
 
-    const isInternal = Boolean(expectedWorkerSecret && workerSecretHeader === expectedWorkerSecret);
-
-    // Verify authentication if not internal self-schedule call
+    // Internal cron/self-schedule requests require the Vault secret.
+    // User-driven requests require an active CRM-authorized account.
     if (!isInternal) {
       if (!jwt) {
         return new Response(
@@ -55,6 +68,20 @@ Deno.serve(async (req: Request) => {
         return new Response(
           JSON.stringify({ success: false, error: "Invalid or expired session" }),
           { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } }
+        );
+      }
+
+      const { data: profile, error: profileError } = await supabase
+        .from("user_profiles")
+        .select("role, is_active")
+        .eq("id", authData.user.id)
+        .maybeSingle();
+
+      const allowedRoles = ["admin", "manager", "sales"];
+      if (profileError || !profile || profile.is_active !== true || !allowedRoles.includes(profile.role)) {
+        return new Response(
+          JSON.stringify({ success: false, error: "Active CRM access is required" }),
+          { status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" } }
         );
       }
     }

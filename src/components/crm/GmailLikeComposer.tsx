@@ -273,6 +273,11 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const htmlPreviewRef = useRef<HTMLDivElement>(null);
+  const subjectManuallyEditedRef = useRef(false);
+
+  const supplierInquiriesKey = allInquiries
+    .map(i => `${i.id}:${i.aceerp_no ?? ''}:${i.company_name ?? ''}:${i.product_name ?? ''}:${i.inquiry_number ?? ''}`)
+    .join('|');
   const quillWrapRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -345,6 +350,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
     }
 
     setDeliveryResult(restoredDelivery);
+    subjectManuallyEditedRef.current = false;
 
     if (mode === 'india') {
       setSubject(buildIndiaRfqSubject(allInquiries));
@@ -424,6 +430,16 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
     initialiseComposer();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, inquiry.id, mode]);
+
+  useEffect(() => {
+    if (!isOpen || subjectManuallyEditedRef.current) return;
+    if (mode === 'india') {
+      setSubject(buildIndiaRfqSubject(allInquiries));
+    } else if (mode === 'china') {
+      setSubject(buildChinaRfqSubject(allInquiries));
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, mode, supplierInquiriesKey]);
 
   useEffect(() => {
     if (!isOpen || !body) return;
@@ -1166,7 +1182,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
                 </div>
               )}
               <div className="flex items-center px-4 py-1.5">
-                <input name="subject" aria-label="Subject" type="text" value={subject} onChange={e => setSubject(e.target.value)}
+                <input name="subject" aria-label="Subject" type="text" value={subject} onChange={e => { subjectManuallyEditedRef.current = true; setSubject(e.target.value); }}
                   className="flex-1 text-sm outline-none py-1 text-gray-900 placeholder-gray-400 font-medium" placeholder="Subject" />
               </div>
             </div>

@@ -45,6 +45,8 @@ export interface InquiryStatusInput {
   purchase_price?: number | null;
   offered_price?: number | null;
   quote_sent_at?: string | null;
+  price_sent_at?: string | null;
+  quote_status?: string | null;
   price_quoted?: boolean | null;
   last_sourcing_sent_at?: string | null;
   last_reminder_sent_at?: string | null;
@@ -52,6 +54,27 @@ export interface InquiryStatusInput {
   coa_required?: boolean | null;
   sample_required?: boolean | null;
   is_archived?: boolean | null;
+}
+
+/** Returns true when a customer quotation has been successfully sent (persisted). */
+export function isQuotationSent(inq: {
+  quote_sent_at?: string | null;
+  price_sent_at?: string | null;
+  price_quoted?: boolean | null;
+  quote_status?: string | null;
+  pipeline_status?: string | null;
+}): boolean {
+  const stage = (inq.pipeline_status || '').toLowerCase();
+  const quoteStatus = (inq.quote_status || '').toLowerCase();
+  return (
+    Boolean(inq.quote_sent_at) ||
+    Boolean(inq.price_sent_at) ||
+    inq.price_quoted === true ||
+    quoteStatus === 'sent' ||
+    stage === 'quoted' ||
+    stage === 'quote_sent' ||
+    stage === 'price_submitted'
+  );
 }
 
 /** Check if an inquiry was created before the 20 September 2026 cutover date */
@@ -126,8 +149,7 @@ export function getOperationalStatus(inq: InquiryStatusInput): OperationalStatus
   }
 
   // 2. Price Submitted to customer
-  const hasQuoted = Boolean(inq.quote_sent_at) || inq.price_quoted === true || stage === 'quoted' || stage === 'price_submitted';
-  if (hasQuoted) {
+  if (isQuotationSent(inq)) {
     return {
       key: 'price_submitted',
       label: 'Price Submitted',
@@ -136,7 +158,7 @@ export function getOperationalStatus(inq: InquiryStatusInput): OperationalStatus
       coaComplete: true,
       isSubmitted: true,
       isClosed: false,
-      badgeClass: 'bg-indigo-100 text-indigo-800 border-indigo-300',
+      badgeClass: 'bg-emerald-50 text-emerald-800 border-emerald-300',
     };
   }
 

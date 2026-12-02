@@ -40,11 +40,11 @@ Deno.serve(async (req: Request) => {
 
     const { data: profile } = await supabaseAdmin
       .from('user_profiles')
-      .select('role')
+      .select('role, is_active')
       .eq('id', user.id)
       .single();
 
-    if (!profile || profile.role !== 'admin') {
+    if (!profile || profile.role !== 'admin' || profile.is_active !== true) {
       return new Response(JSON.stringify({ error: 'Only admins can update users' }), {
         status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       });

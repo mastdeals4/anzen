@@ -151,19 +151,38 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const signIn = async (usernameOrEmail: string, password: string) => {
-    let email = usernameOrEmail;
+    const trimmed = usernameOrEmail.trim();
 
-    if (!usernameOrEmail.includes('@')) {
-      const { data, error } = await supabase
-        .rpc('lookup_login_email', { p_username: usernameOrEmail.toLowerCase() })
-        .maybeSingle<{ email: string; is_active: boolean }>();
+    if (!trimmed.includes('@')) {
+      const { data, error } = await supabase.functions.invoke('username-login', {
+        body: { username: trimmed.toLowerCase(), password },
+      });
 
-      if (error || !data) throw new Error('Invalid username or password');
-      if (!data.is_active) throw new Error('Account is inactive. Please contact administrator.');
-      email = data.email;
+      if (error || !data?.session?.access_token || !data?.session?.refresh_token) {
+        let errMessage = data?.error || 'Invalid username or password';
+        if (error && 'context' in error && (error as any).context) {
+          try {
+            const errBody = await ((error as any).context as Response).clone().json();
+            if (errBody?.error) errMessage = errBody.error;
+          } catch {
+            /* ignore */
+          }
+        }
+        throw new Error(errMessage);
+      }
+
+      const { error: sessionErr } = await supabase.auth.setSession({
+        access_token: data.session.access_token,
+        refresh_token: data.session.refresh_token,
+      });
+      if (sessionErr) throw sessionErr;
+      return;
     }
 
-    const { data: signInData, error } = await supabase.auth.signInWithPassword({ email, password });
+    const { data: signInData, error } = await supabase.auth.signInWithPassword({
+      email: trimmed,
+      password,
+    });
     if (error) throw error;
 
     if (signInData.user) {

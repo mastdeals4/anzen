@@ -6,6 +6,7 @@
 import { type CompanySnapshot, FALLBACK_COMPANY } from '../types/company';
 
 export interface IndiaRfqRow {
+  inquiry_number?: string | null;
   aceerp_no?: string | null;
   company_name?: string | null;
   product_name: string;
@@ -59,9 +60,81 @@ export function buildCompanySignature(userName: string, co?: CompanySnapshot | n
   </div>`;
 }
 
+function normalizeValidAceRefs(rows: IndiaRfqRow[]): string[] {
+  const seen = new Set<string>();
+  const refs: string[] = [];
+  for (const row of rows) {
+    const raw = (row.aceerp_no ?? '').trim();
+    if (!raw) continue;
+    const lowered = raw.toLowerCase().replace(/\s+/g, '');
+    if (lowered === 'na' || lowered === 'n/a' || lowered === 'n.a.' || lowered === 'n.a' || lowered === '-' || lowered === '--' || lowered === 'none' || lowered === 'null') {
+      continue;
+    }
+    const key = raw.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      refs.push(raw);
+    }
+  }
+  return refs;
+}
+
+function buildSupplierPricingSubject(rows: IndiaRfqRow[]): string {
+  if (!rows || rows.length === 0) {
+    return 'Pricing Request';
+  }
+
+  const validRefs = normalizeValidAceRefs(rows);
+  const refSuffix = validRefs.length > 0 ? ` – ACE Ref ${validRefs.join(', ')}` : '';
+
+  const companyNames: string[] = [];
+  const companyKeys = new Set<string>();
+  for (const row of rows) {
+    const name = (row.company_name ?? '').trim();
+    if (name) {
+      const key = name.toLowerCase();
+      if (!companyKeys.has(key)) {
+        companyKeys.add(key);
+        companyNames.push(name);
+      }
+    }
+  }
+
+  // Case 3: Multiple customers
+  if (companyNames.length > 1) {
+    const inquiryCount = rows.length;
+    return `Pricing Request – Multiple Customers – ${inquiryCount} ${inquiryCount === 1 ? 'Inquiry' : 'Inquiries'}${refSuffix}`;
+  }
+
+  const companyLabel = companyNames[0] || '';
+
+  // Case 1: One inquiry, one product
+  if (rows.length === 1) {
+    const row = rows[0];
+    const productName = (row.product_name ?? '').trim();
+    const inquiryNumber = (row.inquiry_number ?? '').trim();
+    const parts = ['Pricing Request', companyLabel, productName, inquiryNumber].filter(Boolean);
+    return `${parts.join(' – ')}${refSuffix}`;
+  }
+
+  // Case 2: One customer, multiple products
+  const inquiryNumbers: string[] = [];
+  const inqSeen = new Set<string>();
+  for (const row of rows) {
+    const num = (row.inquiry_number ?? '').trim();
+    if (num && !inqSeen.has(num)) {
+      inqSeen.add(num);
+      inquiryNumbers.push(num);
+    }
+  }
+  const productCountLabel = `${rows.length} Products`;
+  const inquiryNumbersLabel = inquiryNumbers.join(', ');
+  const parts = ['Pricing Request', companyLabel, productCountLabel, inquiryNumbersLabel].filter(Boolean);
+  return `${parts.join(' – ')}${refSuffix}`;
+}
+
 export function buildIndiaRfqSubject(rows: IndiaRfqRow[]): string {
-  const refs = [...new Set(rows.map(row => row.aceerp_no).filter(Boolean))].join(', ');
-  return `Pricing Request - ACE Ref ${refs}`;
+  return buildSupplierPricingSubject(rows);
 }
 
 export function buildIndiaRfqEmail(rows: IndiaRfqRow[], company?: CompanySnapshot | null): string {
@@ -224,14 +297,7 @@ export function buildCustomerQuoteTable(items: CustomerQuoteRow[]): string {
 }
 
 export function buildChinaRfqSubject(items: IndiaRfqRow[]): string {
-  const refs = items
-    .map(i => i.aceerp_no?.trim())
-    .filter((ref): ref is string => Boolean(ref));
-  const uniqueRefs = Array.from(new Set(refs));
-  const today = new Date().toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' });
-  if (uniqueRefs.length === 1) return `Inquiry Sourcing Request China – ${uniqueRefs[0]} – ${today}`;
-  if (uniqueRefs.length > 1) return `Inquiry Sourcing Request China – ${uniqueRefs.length} Items – ${today}`;
-  return `Inquiry Sourcing Request China – ${items.length} Items – ${today}`;
+  return buildSupplierPricingSubject(items);
 }
 
 export function buildChinaRfqEmail(items: IndiaRfqRow[], company?: CompanySnapshot | null): string {

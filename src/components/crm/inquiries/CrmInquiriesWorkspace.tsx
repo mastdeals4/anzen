@@ -24,6 +24,9 @@ import {
   Inbox,
   Bell,
   X,
+  SlidersHorizontal,
+  ChevronDown,
+  ChevronRight,
 } from 'lucide-react';
 
 export type InquiryFilter =
@@ -123,6 +126,20 @@ export function CrmInquiriesWorkspace({
   const [assignedStaffFilter, setAssignedStaffFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [showAllKpis, setShowAllKpis] = useState(false);
+  const [kpiCollapsed, setKpiCollapsed] = useState(false);
+  const [filtersOpen, setFiltersOpen] = useState(false);
+  const filtersPopoverRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!filtersOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (filtersPopoverRef.current && !filtersPopoverRef.current.contains(e.target as Node)) {
+        setFiltersOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [filtersOpen]);
 
   // Authoritative shared inquiry & staff loading (single network query with in-flight deduplication)
   const {
@@ -372,124 +389,274 @@ export function CrmInquiriesWorkspace({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [searchQuery, assignedStaffFilter]);
 
+  const activeFilterCount =
+    (quickFilter !== 'all' ? 1 : 0) +
+    (assignedStaffFilter !== 'all' ? 1 : 0) +
+    (datePreset !== 'last_7_days' ? 1 : 0);
+
+  const kpiItems = [
+    ['all', 'All Inquiries', kpis.total, 'text-slate-900', 'text-slate-500', Inbox, true],
+    ['active', 'Active', kpis.active, 'text-blue-700', 'text-blue-600', Activity, false],
+    ['needs_attention', 'Needs Attention', kpis.needsAttention, 'text-rose-700', 'text-rose-600', AlertTriangle, true],
+    ['waiting_india', 'Waiting India', kpis.waitingIndia, 'text-slate-900', 'text-indigo-600', Clock, false],
+    ['waiting_customer', 'Waiting Customer', kpis.waitingCustomer, 'text-slate-900', 'text-purple-600', Users, false],
+    ['price_ready', 'Price Ready', kpis.priceReady, 'text-emerald-700', 'text-emerald-600', Tag, false],
+    ['quote_sent', 'Quote Sent', kpis.quoteSent, 'text-teal-700', 'text-teal-600', Send, false],
+    ['followup_due', 'Follow-up Due', kpis.followupDue, 'text-amber-700', 'text-amber-600', Bell, true],
+    ['closed', 'Won / Closed', kpis.closed, 'text-slate-700', 'text-emerald-600', CheckCircle2, false],
+  ] as const;
+
   return (
-    <div className="space-y-3">
-      {/* Top Interactive KPI Cards — 3 primary metrics on mobile, 768px & 1024px (with Show More), full 9-card strip on xl+ (1280px+) */}
-      <div className="space-y-1.5">
-        <div className="grid grid-cols-3 xl:grid-cols-9 gap-2 min-w-0">
-          {(
-            [
-              ['all', 'All Inquiries', kpis.total, 'text-slate-900', 'text-slate-500', Inbox, true],
-              ['active', 'Active', kpis.active, 'text-blue-700', 'text-blue-600', Activity, false],
-              ['needs_attention', 'Needs Attention', kpis.needsAttention, 'text-rose-700', 'text-rose-600', AlertTriangle, true],
-              ['waiting_india', 'Waiting India', kpis.waitingIndia, 'text-slate-900', 'text-indigo-600', Clock, false],
-              ['waiting_customer', 'Waiting Customer', kpis.waitingCustomer, 'text-slate-900', 'text-purple-600', Users, false],
-              ['price_ready', 'Price Ready', kpis.priceReady, 'text-emerald-700', 'text-emerald-600', Tag, false],
-              ['quote_sent', 'Quote Sent', kpis.quoteSent, 'text-teal-700', 'text-teal-600', Send, false],
-              ['followup_due', 'Follow-up Due', kpis.followupDue, 'text-amber-700', 'text-amber-600', Bell, true],
-              ['closed', 'Won / Closed', kpis.closed, 'text-slate-700', 'text-emerald-600', CheckCircle2, false],
-            ] as const
-          ).map(([key, label, count, textColor, iconColor, Icon, showOnCompact]) => {
-            const isSelected = quickFilter === key;
-            const visibleCompact = showOnCompact || showAllKpis;
-            return (
-              <button
-                key={key}
-                onClick={() => handleFilterClick(key as InquiryFilter)}
-                className={`${visibleCompact ? 'flex' : 'hidden xl:flex'} p-2.5 rounded-lg border text-left transition select-none flex-col justify-between min-w-0 ${
-                  isSelected
-                    ? 'border-blue-600 ring-1 ring-blue-600 bg-blue-50/40 font-semibold'
-                    : 'border-slate-200 bg-white hover:border-slate-300'
-                }`}
-              >
-                <div className="flex items-center justify-between gap-1.5 min-w-0">
-                  <span className="text-[11px] font-medium text-slate-600 leading-tight">{label}</span>
-                  <Icon className={`w-3.5 h-3.5 shrink-0 ${iconColor}`} />
-                </div>
-                <div className={`text-base sm:text-lg font-bold ${textColor} mt-1 tabular-nums`}>{count}</div>
-              </button>
-            );
-          })}
-        </div>
-        <div className="xl:hidden flex justify-end">
+    <div className={viewMode === 'list' ? 'space-y-1.5' : 'space-y-3'}>
+      {/* KPI Overview: Slim collapsible horizontal strip in List (Excel) view; full cards in Pipeline view */}
+      {viewMode === 'list' ? (
+        <div className="bg-white border border-slate-200 rounded-md px-2 py-1 flex items-center gap-1.5 min-w-0">
           <button
             type="button"
-            onClick={() => setShowAllKpis((v) => !v)}
-            className="text-[11px] font-semibold text-blue-600 hover:text-blue-800"
+            onClick={() => setKpiCollapsed((c) => !c)}
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] font-semibold text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded shrink-0"
+            title={kpiCollapsed ? 'Expand KPI summary' : 'Collapse KPI summary'}
           >
-            {showAllKpis ? 'Show Less' : 'Show More'}
+            {kpiCollapsed ? <ChevronRight className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+            <span>KPIs</span>
           </button>
+          {kpiCollapsed ? (
+            <span className="text-[11px] text-slate-500 truncate">
+              All {kpis.total} · Active {kpis.active} · Attention {kpis.needsAttention} · Price Ready {kpis.priceReady} · Quote Sent {kpis.quoteSent}
+            </span>
+          ) : (
+            <div className="flex items-center gap-1 overflow-x-auto flex-1 min-w-0 py-0.5">
+              {kpiItems.map(([key, label, count, textColor, iconColor, Icon]) => {
+                const isSelected = quickFilter === key;
+                return (
+                  <button
+                    key={key}
+                    type="button"
+                    onClick={() => handleFilterClick(key as InquiryFilter)}
+                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] whitespace-nowrap transition shrink-0 ${
+                      isSelected
+                        ? 'border-blue-600 bg-blue-50 text-blue-800 font-semibold'
+                        : 'border-slate-200 bg-slate-50/70 hover:bg-slate-100 text-slate-700'
+                    }`}
+                  >
+                    <Icon className={`w-3 h-3 ${iconColor}`} />
+                    <span>{label}</span>
+                    <span className={`font-bold tabular-nums ${textColor}`}>{count}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
-      </div>
+      ) : (
+        <div className="space-y-1.5">
+          <div className="grid grid-cols-3 xl:grid-cols-9 gap-2 min-w-0">
+            {kpiItems.map(([key, label, count, textColor, iconColor, Icon, showOnCompact]) => {
+              const isSelected = quickFilter === key;
+              const visibleCompact = showOnCompact || showAllKpis;
+              return (
+                <button
+                  key={key}
+                  onClick={() => handleFilterClick(key as InquiryFilter)}
+                  className={`${visibleCompact ? 'flex' : 'hidden xl:flex'} p-2.5 rounded-lg border text-left transition select-none flex-col justify-between min-w-0 ${
+                    isSelected
+                      ? 'border-blue-600 ring-1 ring-blue-600 bg-blue-50/40 font-semibold'
+                      : 'border-slate-200 bg-white hover:border-slate-300'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-1.5 min-w-0">
+                    <span className="text-[11px] font-medium text-slate-600 leading-tight">{label}</span>
+                    <Icon className={`w-3.5 h-3.5 shrink-0 ${iconColor}`} />
+                  </div>
+                  <div className={`text-base sm:text-lg font-bold ${textColor} mt-1 tabular-nums`}>{count}</div>
+                </button>
+              );
+            })}
+          </div>
+          <div className="xl:hidden flex justify-end">
+            <button
+              type="button"
+              onClick={() => setShowAllKpis((v) => !v)}
+              className="text-[11px] font-semibold text-blue-600 hover:text-blue-800"
+            >
+              {showAllKpis ? 'Show Less' : 'Show More'}
+            </button>
+          </div>
+        </div>
+      )}
 
-      {/* Coherent Primary Toolbar: Single Search, Status Filter, Sales Staff, Document Bank, View Switcher */}
-      <div className="flex flex-col lg:flex-row items-stretch lg:items-center justify-between gap-2.5 bg-white p-2.5 sm:p-3 rounded-lg border border-slate-200 min-w-0">
-        {/* Search, Status Filter, Sales Staff & Refresh */}
-        <div className="flex flex-wrap sm:flex-nowrap items-center gap-2 flex-1 min-w-0">
-          <div className="relative flex-1 min-w-[180px]">
-            <Search className="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
+      {/* Primary Toolbar: Compact single-row in List (Excel) view with Filters popover; preserved in Pipeline view */}
+      <div className={`flex flex-col lg:flex-row items-stretch lg:items-center justify-between bg-white rounded-lg border border-slate-200 min-w-0 ${viewMode === 'list' ? 'gap-2 px-2.5 py-1.5' : 'gap-2.5 p-2.5 sm:p-3'}`}>
+        {/* Search, Filters & Refresh */}
+        <div className="flex flex-wrap sm:flex-nowrap items-center gap-1.5 flex-1 min-w-0">
+          <div className="relative flex-1 min-w-[180px] max-w-md">
+            <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search inquiry #, customer, product, supplier..."
-              style={{ paddingLeft: '2.25rem' }}
-              className="w-full pl-9 pr-3 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-md focus:outline-none focus:ring-1 focus:ring-blue-600 focus:bg-white transition"
+              style={{ paddingLeft: '2rem' }}
+              className="w-full pl-8 pr-2.5 py-1 text-xs bg-slate-50 border border-slate-300 rounded-md focus:outline-none focus:ring-1 focus:ring-blue-600 focus:bg-white transition"
             />
           </div>
 
-          <select
-            value={quickFilter}
-            onChange={(e) => handleFilterClick(e.target.value as InquiryFilter)}
-            aria-label="Filter by inquiry status"
-            className="text-xs border border-slate-300 rounded-md px-2.5 py-1.5 bg-slate-50 font-medium text-slate-700 hover:bg-white focus:outline-none focus:ring-1 focus:ring-blue-600 min-w-0"
-          >
-            <option value="all">All Statuses</option>
-            <option value="active">Active</option>
-            <option value="needs_attention">Needs Attention</option>
-            <option value="waiting_india">Waiting India</option>
-            <option value="waiting_customer">Waiting Customer</option>
-            <option value="price_ready">Price Ready</option>
-            <option value="quote_sent">Quote Sent</option>
-            <option value="followup_due">Follow-up Due</option>
-            <option value="closed">Won / Closed</option>
-          </select>
-
-          <select
-            value={assignedStaffFilter}
-            onChange={(e) => setAssignedStaffFilter(e.target.value)}
-            className="text-xs border border-slate-300 rounded-md px-2.5 py-1.5 bg-slate-50 font-medium text-slate-700 hover:bg-white focus:outline-none focus:ring-1 focus:ring-blue-600 min-w-0 flex-1 sm:flex-initial"
-            title="Filter by Assigned Salesperson"
-          >
-            <option value="all">All Sales Staff</option>
-            <option value="unassigned">Unassigned</option>
-            {Array.isArray(staffList) && staffList.map((s) => (
-              <option key={s.id} value={s.id}>
-                {s.full_name}
-              </option>
-            ))}
-          </select>
-
-          <div className="inline-flex rounded-md border border-slate-200 bg-slate-100 p-0.5 text-xs font-medium shrink-0" role="group" aria-label="Inquiry Date Range">
-            {([
-              { id: 'last_7_days', label: 'Last 7 Days' },
-              { id: 'this_month', label: 'This Month' },
-              { id: 'all_history', label: 'All History' },
-            ] as const).map((opt) => (
+          {viewMode === 'list' ? (
+            <div className="relative" ref={filtersPopoverRef}>
               <button
-                key={opt.id}
                 type="button"
-                onClick={() => setDatePreset(opt.id)}
-                className={`px-2 py-1 rounded transition ${
-                  datePreset === opt.id
-                    ? 'bg-white text-blue-700 font-semibold shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
+                onClick={() => setFiltersOpen((o) => !o)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs font-medium transition ${
+                  activeFilterCount > 0 || filtersOpen
+                    ? 'bg-blue-50 border-blue-300 text-blue-700'
+                    : 'bg-slate-50 border-slate-300 text-slate-700 hover:bg-white'
                 }`}
               >
-                {opt.label}
+                <SlidersHorizontal className="w-3.5 h-3.5" />
+                <span>Filters</span>
+                {activeFilterCount > 0 && (
+                  <span className="px-1.5 py-0.2 rounded-full bg-blue-600 text-white text-[10px] font-semibold leading-tight">
+                    {activeFilterCount}
+                  </span>
+                )}
+                <ChevronDown className="w-3 h-3 opacity-60" />
               </button>
-            ))}
-          </div>
+              {filtersOpen && (
+                <div className="absolute left-0 top-full mt-1 w-72 bg-white border border-slate-200 rounded-lg shadow-lg z-50 p-3 space-y-2.5 text-xs">
+                  <div className="flex items-center justify-between border-b border-slate-100 pb-1.5">
+                    <span className="font-semibold text-slate-800">Filter Inquiries</span>
+                    {activeFilterCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleFilterClick('all');
+                          setAssignedStaffFilter('all');
+                          setDatePreset('last_7_days');
+                        }}
+                        className="text-[11px] font-medium text-blue-600 hover:underline"
+                      >
+                        Reset all
+                      </button>
+                    )}
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-500 mb-1">Status</label>
+                    <select
+                      value={quickFilter}
+                      onChange={(e) => handleFilterClick(e.target.value as InquiryFilter)}
+                      aria-label="Filter by inquiry status"
+                      className="w-full text-xs border border-slate-300 rounded-md px-2 py-1.5 bg-slate-50 font-medium text-slate-700 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                    >
+                      <option value="all">All Statuses</option>
+                      <option value="active">Active</option>
+                      <option value="needs_attention">Needs Attention</option>
+                      <option value="waiting_india">Waiting India</option>
+                      <option value="waiting_customer">Waiting Customer</option>
+                      <option value="price_ready">Price Ready</option>
+                      <option value="quote_sent">Quote Sent</option>
+                      <option value="followup_due">Follow-up Due</option>
+                      <option value="closed">Won / Closed</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-500 mb-1">Sales Staff</label>
+                    <select
+                      value={assignedStaffFilter}
+                      onChange={(e) => setAssignedStaffFilter(e.target.value)}
+                      className="w-full text-xs border border-slate-300 rounded-md px-2 py-1.5 bg-slate-50 font-medium text-slate-700 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                      title="Filter by Assigned Salesperson"
+                    >
+                      <option value="all">All Sales Staff</option>
+                      <option value="unassigned">Unassigned</option>
+                      {Array.isArray(staffList) && staffList.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.full_name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-slate-500 mb-1">Date Range</label>
+                    <div className="grid grid-cols-3 rounded-md border border-slate-200 bg-slate-100 p-0.5 text-[11px] font-medium" role="group" aria-label="Inquiry Date Range">
+                      {([
+                        { id: 'last_7_days', label: 'Last 7 Days' },
+                        { id: 'this_month', label: 'This Month' },
+                        { id: 'all_history', label: 'All History' },
+                      ] as const).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => setDatePreset(opt.id)}
+                          className={`px-1.5 py-1 rounded transition ${
+                            datePreset === opt.id
+                              ? 'bg-white text-blue-700 font-semibold shadow-xs'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          {opt.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+              )}
+            </div>
+          ) : (
+            <>
+              <select
+                value={quickFilter}
+                onChange={(e) => handleFilterClick(e.target.value as InquiryFilter)}
+                aria-label="Filter by inquiry status"
+                className="text-xs border border-slate-300 rounded-md px-2.5 py-1.5 bg-slate-50 font-medium text-slate-700 hover:bg-white focus:outline-none focus:ring-1 focus:ring-blue-600 min-w-0"
+              >
+                <option value="all">All Statuses</option>
+                <option value="active">Active</option>
+                <option value="needs_attention">Needs Attention</option>
+                <option value="waiting_india">Waiting India</option>
+                <option value="waiting_customer">Waiting Customer</option>
+                <option value="price_ready">Price Ready</option>
+                <option value="quote_sent">Quote Sent</option>
+                <option value="followup_due">Follow-up Due</option>
+                <option value="closed">Won / Closed</option>
+              </select>
+
+              <select
+                value={assignedStaffFilter}
+                onChange={(e) => setAssignedStaffFilter(e.target.value)}
+                className="text-xs border border-slate-300 rounded-md px-2.5 py-1.5 bg-slate-50 font-medium text-slate-700 hover:bg-white focus:outline-none focus:ring-1 focus:ring-blue-600 min-w-0 flex-1 sm:flex-initial"
+                title="Filter by Assigned Salesperson"
+              >
+                <option value="all">All Sales Staff</option>
+                <option value="unassigned">Unassigned</option>
+                {Array.isArray(staffList) && staffList.map((s) => (
+                  <option key={s.id} value={s.id}>
+                    {s.full_name}
+                  </option>
+                ))}
+              </select>
+
+              <div className="inline-flex rounded-md border border-slate-200 bg-slate-100 p-0.5 text-xs font-medium shrink-0" role="group" aria-label="Inquiry Date Range">
+                {([
+                  { id: 'last_7_days', label: 'Last 7 Days' },
+                  { id: 'this_month', label: 'This Month' },
+                  { id: 'all_history', label: 'All History' },
+                ] as const).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setDatePreset(opt.id)}
+                    className={`px-2 py-1 rounded transition ${
+                      datePreset === opt.id
+                        ? 'bg-white text-blue-700 font-semibold shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
 
           <button
             onClick={loadInquiries}

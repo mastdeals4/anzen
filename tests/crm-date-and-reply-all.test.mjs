@@ -242,3 +242,110 @@ test('gmailInboxFormatting formats Asia/Jakarta timestamps, builds archived-awar
     ['m1', 'm2', 'm3', 'm4']
   );
 });
+
+test('sent quotation hides Price Ready badge and styles Price Submitted in subtle green', async () => {
+  const { getOperationalStatus, isQuotationSent } = await loadTsModule('src/utils/sourcingWorkflowStatus.ts');
+
+  const unsentReady = {
+    id: 'inq-1',
+    created_at: '2026-12-01T10:00:00Z',
+    inquiry_date: '2026-12-01',
+    price_ready: true,
+    quote_status: 'not_sent',
+    quote_sent_at: null,
+    pipeline_status: 'price_received',
+  };
+  assert.equal(isQuotationSent(unsentReady), false);
+  assert.equal(Boolean(unsentReady.price_ready && !isQuotationSent(unsentReady)), true);
+  assert.equal(getOperationalStatus(unsentReady).key, 'price_coa_complete');
+
+  const sentByTimestamp = {
+    id: 'inq-2',
+    created_at: '2026-12-01T10:00:00Z',
+    inquiry_date: '2026-12-01',
+    price_ready: true,
+    quote_status: 'sent',
+    quote_sent_at: '2026-12-01T12:00:00Z',
+    pipeline_status: 'quoted',
+  };
+  assert.equal(isQuotationSent(sentByTimestamp), true);
+  assert.equal(Boolean(sentByTimestamp.price_ready && !isQuotationSent(sentByTimestamp)), false);
+
+  const opSent = getOperationalStatus(sentByTimestamp);
+  assert.equal(opSent.key, 'price_submitted');
+  assert.equal(opSent.label, 'Price Submitted');
+  assert.equal(opSent.badgeClass, 'bg-emerald-50 text-emerald-800 border-emerald-300');
+});
+
+test('buildIndiaRfqSubject and buildChinaRfqSubject generate meaningful subjects and ignore blank/NA/- ACE Refs', async () => {
+  const src = fs.readFileSync(path.resolve('src/utils/emailFormatting.ts'), 'utf8')
+    .replace(/import\s*\{[^}]*\}\s*from\s*['"]\.\.\/types\/company['"];/, 'const FALLBACK_COMPANY: any = {};');
+  const transpiled = ts.transpileModule(src, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const { buildIndiaRfqSubject, buildChinaRfqSubject } = await import(
+    `data:text/javascript;base64,${Buffer.from(transpiled).toString('base64')}`
+  );
+
+  for (const blankRef of [null, undefined, '', 'NA', 'N/A', 'n/a', '-', '--']) {
+    const single = [{
+      inquiry_number: 'INQ-26-0143',
+      aceerp_no: blankRef,
+      company_name: 'PT Erela',
+      product_name: 'Oxomemazine',
+      quantity: '25 kg',
+    }];
+    assert.equal(
+      buildIndiaRfqSubject(single),
+      'Pricing Request – PT Erela – Oxomemazine – INQ-26-0143',
+    );
+    assert.equal(
+      buildChinaRfqSubject(single),
+      'Pricing Request – PT Erela – Oxomemazine – INQ-26-0143',
+    );
+  }
+
+  // One inquiry, one product with valid ACE Ref
+  assert.equal(
+    buildIndiaRfqSubject([{
+      inquiry_number: 'INQ-26-0143',
+      aceerp_no: 'ACE-2026-88',
+      company_name: 'PT Erela',
+      product_name: 'Oxomemazine',
+      quantity: '25 kg',
+    }]),
+    'Pricing Request – PT Erela – Oxomemazine – INQ-26-0143 – ACE Ref ACE-2026-88',
+  );
+
+  // One customer, multiple products (without ACE Ref and with ACE Ref)
+  assert.equal(
+    buildIndiaRfqSubject([
+      { inquiry_number: 'INQ-26-0143', aceerp_no: 'N/A', company_name: 'PT Kalbe', product_name: 'Paracetamol', quantity: '100 kg' },
+      { inquiry_number: 'INQ-26-0144', aceerp_no: '-', company_name: 'PT Kalbe', product_name: 'Ibuprofen', quantity: '50 kg' },
+    ]),
+    'Pricing Request – PT Kalbe – 2 Products – INQ-26-0143, INQ-26-0144',
+  );
+  assert.equal(
+    buildChinaRfqSubject([
+      { inquiry_number: 'INQ-26-0143', aceerp_no: 'ACE-10', company_name: 'PT Kalbe', product_name: 'Paracetamol', quantity: '100 kg' },
+      { inquiry_number: 'INQ-26-0144', aceerp_no: 'ACE-11', company_name: 'PT Kalbe', product_name: 'Ibuprofen', quantity: '50 kg' },
+    ]),
+    'Pricing Request – PT Kalbe – 2 Products – INQ-26-0143, INQ-26-0144 – ACE Ref ACE-10, ACE-11',
+  );
+
+  // Multiple customers (without ACE Ref and with ACE Ref)
+  assert.equal(
+    buildIndiaRfqSubject([
+      { inquiry_number: 'INQ-26-0143', aceerp_no: 'NA', company_name: 'PT Erela', product_name: 'Oxomemazine', quantity: '25 kg' },
+      { inquiry_number: 'INQ-26-0145', aceerp_no: '', company_name: 'PT Kalbe', product_name: 'Ibuprofen', quantity: '50 kg' },
+    ]),
+    'Pricing Request – Multiple Customers – 2 Inquiries',
+  );
+  assert.equal(
+    buildChinaRfqSubject([
+      { inquiry_number: 'INQ-26-0143', aceerp_no: 'ACE-10', company_name: 'PT Erela', product_name: 'Oxomemazine', quantity: '25 kg' },
+      { inquiry_number: 'INQ-26-0145', aceerp_no: 'ACE-12', company_name: 'PT Kalbe', product_name: 'Ibuprofen', quantity: '50 kg' },
+    ]),
+    'Pricing Request – Multiple Customers – 2 Inquiries – ACE Ref ACE-10, ACE-12',
+  );
+});

@@ -34,7 +34,7 @@ import { showToast } from '../ToastNotification';
 import { MoneyInput } from '../MoneyInput';
 import { showConfirm } from '../ConfirmDialog';
 import { loadAllRouteRecipients, recipientConfigurationError } from '../../services/sourcingRecipients';
-import { deriveSourcingRoute, getOperationalStatus, calculateSourcingAging } from '../../utils/sourcingWorkflowStatus';
+import { deriveSourcingRoute, getOperationalStatus, calculateSourcingAging, isQuotationSent } from '../../utils/sourcingWorkflowStatus';
 import { uploadOptimizedFile } from '../../services/storage/uploadOptimizationService';
 
 interface InquiryItem {
@@ -265,28 +265,53 @@ export function InquiryTableExcel({
   const [documentPreviewLoading, setDocumentPreviewLoading] = useState(false);
   const filterRef = useRef<HTMLDivElement>(null);
 
-  const [columnWidths, setColumnWidths] = useState<Record<string, number>>({
-    checkbox: 40,
-    inquiry_number: 120,
-    inquiry_date: 96,
-    company_name: 156,
-    product_name: 168,
-    specification: 136,
-    quantity: 74,
-    supplier_name: 136,
-    aceerp_no: 104,
-    purchase_price: 104,
-    offered_price: 104,
-    our_side: 140,
-    quote_status: 120,
-    status_next: 190,
-    delivery_date: 110,
-    pipeline_status: 120,
-    priority: 100,
-    mail_subject: 160,
-    remarks: 160,
-    actions: 80,
-  } as Record<string, number>);
+  const DEFAULT_COLUMN_WIDTHS: Record<string, number> = {
+    checkbox: 28,
+    inquiry_number: 94,
+    inquiry_date: 82,
+    company_name: 136,
+    product_name: 144,
+    specification: 112,
+    quantity: 64,
+    supplier_name: 116,
+    aceerp_no: 86,
+    purchase_price: 78,
+    offered_price: 78,
+    our_side: 116,
+    quote_status: 100,
+    status_next: 158,
+    delivery_date: 86,
+    pipeline_status: 104,
+    priority: 82,
+    mail_subject: 136,
+    remarks: 130,
+    actions: 66,
+  };
+
+  const MIN_COLUMN_WIDTHS: Record<string, number> = {
+    checkbox: 24,
+    inquiry_number: 76,
+    inquiry_date: 68,
+    company_name: 90,
+    product_name: 90,
+    specification: 70,
+    quantity: 52,
+    supplier_name: 80,
+    aceerp_no: 64,
+    purchase_price: 64,
+    offered_price: 64,
+    our_side: 84,
+    quote_status: 76,
+    status_next: 110,
+    delivery_date: 70,
+    pipeline_status: 76,
+    priority: 64,
+    mail_subject: 80,
+    remarks: 80,
+    actions: 56,
+  };
+
+  const [columnWidths, setColumnWidths] = useState<Record<string, number>>(DEFAULT_COLUMN_WIDTHS);
   const [columnVisibility, setColumnVisibility] = useState<Record<string, boolean>>(() => {
     try {
       return {
@@ -319,9 +344,27 @@ export function InquiryTableExcel({
   const [columnsMenuOpen, setColumnsMenuOpen] = useState(false);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [importMenuOpen, setImportMenuOpen] = useState(false);
+  const [viewsMenuOpen, setViewsMenuOpen] = useState(false);
+  const [moreActionsOpen, setMoreActionsOpen] = useState(false);
   const [timelineExpanded, setTimelineExpanded] = useState(false);
+  const viewsMenuRef = useRef<HTMLDivElement>(null);
+  const moreActionsRef = useRef<HTMLDivElement>(null);
   const [resizing, setResizing] = useState<{ column: string; startX: number; startWidth: number } | null>(null);
   const selectedInquiry = filteredData.find(i => selectedRows.has(i.id));
+
+  useEffect(() => {
+    if (!viewsMenuOpen && !moreActionsOpen) return;
+    const handleOutside = (e: MouseEvent) => {
+      if (viewsMenuOpen && viewsMenuRef.current && !viewsMenuRef.current.contains(e.target as Node)) {
+        setViewsMenuOpen(false);
+      }
+      if (moreActionsOpen && moreActionsRef.current && !moreActionsRef.current.contains(e.target as Node)) {
+        setMoreActionsOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handleOutside);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [viewsMenuOpen, moreActionsOpen]);
 
   const priorityOptions = [
     { value: 'urgent', label: 'Urgent', icon: <Flame className="w-3 h-3 text-red-600" /> },
@@ -375,7 +418,7 @@ export function InquiryTableExcel({
 
   useEffect(() => {
     try {
-      const saved = JSON.parse(localStorage.getItem('crm_inquiry_table_widths') || '{}');
+      const saved = JSON.parse(localStorage.getItem('crm_inquiry_table_widths_v2') || '{}');
       if (saved && typeof saved === 'object') {
         setColumnWidths(prev => ({ ...prev, ...saved }));
       }
@@ -385,7 +428,7 @@ export function InquiryTableExcel({
   }, []);
 
   useEffect(() => {
-    localStorage.setItem('crm_inquiry_table_widths', JSON.stringify(columnWidths));
+    localStorage.setItem('crm_inquiry_table_widths_v2', JSON.stringify(columnWidths));
   }, [columnWidths]);
 
   useEffect(() => {
@@ -406,7 +449,8 @@ export function InquiryTableExcel({
     const handleMouseMove = (e: MouseEvent) => {
       if (!resizing) return;
       const delta = e.clientX - resizing.startX;
-      const newWidth = Math.max(50, resizing.startWidth + delta);
+      const minW = MIN_COLUMN_WIDTHS[resizing.column] ?? 56;
+      const newWidth = Math.max(minW, resizing.startWidth + delta);
       setColumnWidths(prev => ({ ...prev, [resizing.column]: newWidth }));
     };
 
@@ -442,6 +486,15 @@ export function InquiryTableExcel({
     });
   };
 
+  const renderResizeHandle = (column: string) => (
+    <div
+      className="absolute top-0 right-0 w-1.5 h-full cursor-col-resize hover:bg-blue-400/80 z-10"
+      onMouseDown={(e) => handleResizeStart(column, e)}
+      onClick={(e) => e.stopPropagation()}
+      title="Drag to resize column"
+    />
+  );
+
   const ResizableHeader = ({
     column,
     label,
@@ -456,21 +509,15 @@ export function InquiryTableExcel({
     if (columnVisibility[column] === false) return null;
     return (
     <th
-      style={{ width: columnWidths[column], minWidth: columnWidths[column] }}
-      className={`relative px-3 py-2 text-left font-semibold text-gray-700 border-r border-gray-300 ${sortable ? 'cursor-pointer hover:bg-gray-100 select-none' : ''} ${className}`}
+      style={{ width: columnWidths[column] }}
+      className={`relative px-1.5 py-1.5 text-left text-[11px] font-semibold text-gray-700 border-r border-gray-300 ${sortable ? 'cursor-pointer hover:bg-gray-100 select-none' : ''} ${className}`}
       onClick={sortable ? () => handleSort(column) : undefined}
     >
-      <div className="flex items-center gap-1">
+      <div className="flex items-center gap-1 pr-1 overflow-hidden">
         <span className="truncate">{label}</span>
         {sortable && getSortIcon(column)}
       </div>
-      <div
-        className="absolute top-0 right-0 w-1 h-full cursor-col-resize hover:bg-blue-400 group"
-        onMouseDown={(e) => handleResizeStart(column, e)}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="absolute top-0 right-0 w-1 h-full bg-transparent group-hover:bg-blue-400" />
-      </div>
+      {renderResizeHandle(column)}
     </th>
     );
   };
@@ -482,6 +529,7 @@ export function InquiryTableExcel({
     setColumnVisibility(prev => ({ ...prev, [column]: !(prev[column] !== false) }));
   };
   const resetTablePrefs = () => {
+    localStorage.removeItem('crm_inquiry_table_widths_v2');
     localStorage.removeItem('crm_inquiry_table_widths');
     localStorage.removeItem('crm_inquiry_table_visibility');
     window.location.reload();
@@ -2301,10 +2349,21 @@ export function InquiryTableExcel({
     return entries;
   }, [groupByCustomer, filteredData, customerGroups, expandedCustomerGroups]);
 
+  const viewOptions: ReadonlyArray<[string, string]> = [
+    ['all', 'All'],
+    ['new_not_sent', 'New / Not Sent'],
+    ['waiting_india', 'Waiting India'],
+    ['reminder_due', 'Reminder Due'],
+    ['need_kunal', 'Need Price'],
+    ['reply_pending', 'Reply Pending'],
+    ['quote_sent', 'Quote Sent'],
+  ];
+  const activeViewLabel = viewOptions.find(([v]) => v === quickFilter)?.[1] || 'All';
+
   return (
-    <div className="space-y-2.5">
-      {/* Coherent Secondary Toolbar — Actions (Export/Import/Columns), Group by Customer, Autosave & Count */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
+    <div className="space-y-1.5">
+      {/* Compact Excel Toolbar — Actions, Group by Customer, Views Dropdown, Autosave & Count */}
+      <div className="flex flex-wrap items-center justify-between gap-1.5">
         <div className="flex flex-wrap items-center gap-1.5">
           {/* Unified Actions Menu (Export, Import, Columns) */}
           <div className="relative">
@@ -2385,7 +2444,7 @@ export function InquiryTableExcel({
                       Reset column widths
                     </button>
                     {[
-                      ['inquiry_number', 'ACRP / Inquiry #'],
+                      ['inquiry_number', 'Inquiry No.'],
                       ['inquiry_date', 'Date'],
                       ['company_name', 'Customer'],
                       ['product_name', 'Product'],
@@ -2447,29 +2506,42 @@ export function InquiryTableExcel({
             <span>Group by Customer</span>
           </button>
 
-          {/* Compact quick-status chips on desktop (lg+) */}
-          <div className="hidden lg:flex flex-wrap items-center gap-1 ml-1">
-            {[
-              ['all', 'All'],
-              ['new_not_sent', 'New Not Sent'],
-              ['waiting_india', 'Waiting India'],
-              ['reminder_due', 'Reminder Due'],
-              ['need_kunal', 'Need Price'],
-              ['reply_pending', 'Reply Pending'],
-              ['quote_sent', 'Quote Sent'],
-            ].map(([value, label]) => (
-              <button
-                key={value}
-                onClick={() => setQuickFilter(value)}
-                className={`px-2 py-0.5 text-[11px] rounded-full border transition ${
-                  quickFilter === value
-                    ? 'bg-blue-600 text-white border-blue-600 font-medium'
-                    : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
-                }`}
-              >
-                {label}
-              </button>
-            ))}
+          {/* Compact Views dropdown on desktop (lg+) replacing the stacked filter chips row */}
+          <div className="hidden lg:block relative" ref={viewsMenuRef}>
+            <button
+              type="button"
+              onClick={() => setViewsMenuOpen((o) => !o)}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs font-medium transition min-h-[30px] ${
+                quickFilter !== 'all'
+                  ? 'bg-blue-50 border-blue-300 text-blue-700'
+                  : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
+              }`}
+              title="Switch inquiry view"
+            >
+              <span className="text-slate-400 font-normal">View:</span>
+              <span>{activeViewLabel}</span>
+              <ChevronDown className="w-3 h-3 opacity-60" />
+            </button>
+            {viewsMenuOpen && (
+              <div className="absolute left-0 top-full mt-1 w-48 bg-white border border-slate-200 rounded-lg shadow-lg z-50 py-1 text-xs">
+                {viewOptions.map(([value, label]) => (
+                  <button
+                    key={value}
+                    type="button"
+                    onClick={() => {
+                      setQuickFilter(value);
+                      setViewsMenuOpen(false);
+                    }}
+                    className={`w-full text-left px-3 py-1.5 flex items-center justify-between hover:bg-slate-50 ${
+                      quickFilter === value ? 'bg-blue-50 text-blue-700 font-semibold' : 'text-slate-700'
+                    }`}
+                  >
+                    <span>{label}</span>
+                    {quickFilter === value && <CheckCircle2 className="w-3.5 h-3.5 text-blue-600" />}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         </div>
 
@@ -2559,57 +2631,90 @@ export function InquiryTableExcel({
         />
       </div>
 
-      {/* Compact quick-actions toolbar — one row, ERP density */}
+      {/* Compact contextual selection toolbar */}
       {selectedRows.size > 0 && canManage && selectedInquiry && (() => {
         const allHaveAceRef = filteredData.filter(i => selectedRows.has(i.id)).every(i => !!i.aceerp_no);
-        const btn = 'flex items-center gap-1 px-1.5 py-1 text-[11px] font-medium rounded border transition';
+        const btn = 'inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded border transition whitespace-nowrap';
         return (
-          <div className="bg-blue-50 border border-blue-200 rounded px-2 py-1 flex items-center gap-2 flex-wrap">
-            <span className="text-[11px] text-blue-900 font-medium mr-1">
-              <span className="font-bold">{selectedInquiry.inquiry_number}</span>
-              <span className="text-blue-700"> · {selectedInquiry.product_name}</span>
+          <div className="bg-blue-50/90 border border-blue-200 rounded-md px-2 py-1 flex items-center gap-2 flex-wrap">
+            <span className="text-[11px] text-blue-900 font-medium">
+              <span className="inline-flex items-center px-1.5 py-0.2 rounded bg-blue-600 text-white text-[10px] font-semibold mr-1.5">
+                {selectedRows.size} selected
+              </span>
+              <span className="font-semibold">{selectedInquiry.inquiry_number}</span>
+              {selectedRows.size === 1 && (
+                <span className="text-blue-700"> · {selectedInquiry.product_name}</span>
+              )}
             </span>
             <div className="flex items-center gap-1 flex-wrap">
               <button onClick={handleSendQuote} title="Send Price"
-                className={`${btn} text-blue-700 bg-blue-50 border-blue-200 hover:bg-blue-100`}>
+                className={`${btn} text-blue-700 bg-white border-blue-200 hover:bg-blue-100`}>
                 <Send className="w-3 h-3" /> Send Price
               </button>
               <button onClick={handleSendCOAMSDS} title="Send COA/MSDS"
-                className={`${btn} text-green-700 bg-green-50 border-green-200 hover:bg-green-100`}>
+                className={`${btn} text-green-700 bg-white border-green-200 hover:bg-green-100`}>
                 <FileText className="w-3 h-3" /> COA/MSDS
               </button>
               <button
                 onClick={handleSendToIndia}
                 disabled={!allHaveAceRef}
-                title={allHaveAceRef ? 'Send Email to India' : 'ACE ERP Reference Number required'}
-                className={`${btn} ${allHaveAceRef ? 'text-indigo-700 bg-indigo-50 border-indigo-200 hover:bg-indigo-100' : 'text-gray-400 bg-gray-50 border-gray-200 cursor-not-allowed opacity-60'}`}
+                title={allHaveAceRef ? 'Email India' : 'ACE ERP Reference Number required'}
+                className={`${btn} ${allHaveAceRef ? 'text-indigo-700 bg-white border-indigo-200 hover:bg-indigo-100' : 'text-gray-400 bg-gray-50 border-gray-200 cursor-not-allowed opacity-60'}`}
               >
-                <Upload className="w-3 h-3" /> Send Email to India
+                <Upload className="w-3 h-3" /> Email India
               </button>
               <button
                 onClick={handleSendToChina}
                 disabled={!allHaveAceRef}
-                title={allHaveAceRef ? 'Send Email to China Team' : 'ACE ERP Reference Number required'}
-                className={`${btn} ${allHaveAceRef ? 'text-red-700 bg-red-50 border-red-200 hover:bg-red-100' : 'text-gray-400 bg-gray-50 border-gray-200 cursor-not-allowed opacity-60'}`}
+                title={allHaveAceRef ? 'Email China' : 'ACE ERP Reference Number required'}
+                className={`${btn} ${allHaveAceRef ? 'text-red-700 bg-white border-red-200 hover:bg-red-100' : 'text-gray-400 bg-gray-50 border-gray-200 cursor-not-allowed opacity-60'}`}
               >
-                <Upload className="w-3 h-3" /> Send Email to China Team
+                <Upload className="w-3 h-3" /> Email China
               </button>
-              <button onClick={handleLogCall} title="Log Call"
-                className={`${btn} text-gray-700 bg-white border-gray-300 hover:bg-gray-50`}>
-                <Phone className="w-3 h-3" /> Log Call
-              </button>
-              <button onClick={handleScheduleFollowUp} title="Schedule Follow-up"
-                className={`${btn} text-gray-700 bg-white border-gray-300 hover:bg-gray-50`}>
-                <Calendar className="w-3 h-3" /> Follow-up
-              </button>
-              <button onClick={() => setCreateTaskModalOpen(true)} title="Create Task"
-                className={`${btn} text-gray-700 bg-white border-gray-300 hover:bg-gray-50`}>
-                <CheckSquare className="w-3 h-3" /> Task
-              </button>
-              <button onClick={handleDeleteSelected} title="Delete Selected"
-                className={`${btn} text-red-700 bg-red-50 border-red-200 hover:bg-red-100`}>
-                <X className="w-3 h-3" /> Delete
-              </button>
+
+              <div className="relative" ref={moreActionsRef}>
+                <button
+                  type="button"
+                  onClick={() => setMoreActionsOpen((o) => !o)}
+                  className={`${btn} text-slate-700 bg-white border-slate-300 hover:bg-slate-50`}
+                >
+                  <span>More</span>
+                  <ChevronDown className="w-3 h-3 opacity-60" />
+                </button>
+                {moreActionsOpen && (
+                  <div className="absolute left-0 top-full mt-1 w-44 bg-white border border-slate-200 rounded-lg shadow-lg z-50 py-1 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => { setMoreActionsOpen(false); handleLogCall(); }}
+                      className="w-full text-left px-3 py-1.5 text-slate-700 hover:bg-slate-50 flex items-center gap-2"
+                    >
+                      <Phone className="w-3.5 h-3.5 text-slate-500" /> Log Call
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setMoreActionsOpen(false); handleScheduleFollowUp(); }}
+                      className="w-full text-left px-3 py-1.5 text-slate-700 hover:bg-slate-50 flex items-center gap-2"
+                    >
+                      <Calendar className="w-3.5 h-3.5 text-slate-500" /> Follow-up
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setMoreActionsOpen(false); setCreateTaskModalOpen(true); }}
+                      className="w-full text-left px-3 py-1.5 text-slate-700 hover:bg-slate-50 flex items-center gap-2"
+                    >
+                      <CheckSquare className="w-3.5 h-3.5 text-slate-500" /> Task
+                    </button>
+                    <div className="my-1 border-t border-slate-100" />
+                    <button
+                      type="button"
+                      onClick={() => { setMoreActionsOpen(false); handleDeleteSelected(); }}
+                      className="w-full text-left px-3 py-1.5 text-red-700 hover:bg-red-50 flex items-center gap-2"
+                    >
+                      <X className="w-3.5 h-3.5" /> Delete
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
             <button
               onClick={() => setSelectedRows(new Set())}
@@ -2844,25 +2949,52 @@ export function InquiryTableExcel({
       {/* Excel-like Table (md+ desktop/laptop/tablet) */}
       {/* Excel-Style Spreadsheet View (1024px+) */}
       <div className="hidden lg:block bg-white rounded-lg shadow overflow-hidden border border-gray-200 min-w-0">
-        <div className="overflow-x-auto overflow-y-auto" style={{ maxHeight: 'calc(100vh - 280px)' }}>
-          <table className="w-full text-xs border-collapse">
+        <div className="overflow-x-auto overflow-y-auto" style={{ maxHeight: 'calc(100vh - 185px)' }}>
+          <table
+            className="text-xs border-collapse table-fixed"
+            style={{
+              tableLayout: 'fixed',
+              width:
+                (columnWidths.checkbox ?? 28) +
+                (isColumnVisible('inquiry_number') ? columnWidths.inquiry_number : 0) +
+                (isColumnVisible('inquiry_date') ? columnWidths.inquiry_date : 0) +
+                (isColumnVisible('company_name') ? columnWidths.company_name : 0) +
+                (isColumnVisible('product_name') ? columnWidths.product_name : 0) +
+                (isColumnVisible('specification') ? columnWidths.specification : 0) +
+                (isColumnVisible('quantity') ? columnWidths.quantity : 0) +
+                (isColumnVisible('supplier_name') ? columnWidths.supplier_name : 0) +
+                (isColumnVisible('aceerp_no') ? columnWidths.aceerp_no : 0) +
+                (canSeePPrice && isColumnVisible('purchase_price') ? columnWidths.purchase_price : 0) +
+                (canSeeQuoteColumn && isColumnVisible('offered_price') ? columnWidths.offered_price : 0) +
+                (isColumnVisible('our_side') ? columnWidths.our_side : 0) +
+                (isColumnVisible('quote_status') ? columnWidths.quote_status : 0) +
+                (isColumnVisible('status_next') ? columnWidths.status_next : 0) +
+                (isColumnVisible('delivery_date') ? columnWidths.delivery_date : 0) +
+                (isColumnVisible('pipeline_status') ? columnWidths.pipeline_status : 0) +
+                (isColumnVisible('priority') ? columnWidths.priority : 0) +
+                (isColumnVisible('mail_subject') ? columnWidths.mail_subject : 0) +
+                (isColumnVisible('remarks') ? columnWidths.remarks : 0) +
+                (isColumnVisible('actions') ? columnWidths.actions : 0),
+            }}
+          >
             <thead className="bg-gray-100 sticky top-0 z-20">
               <tr className="border-b border-gray-300">
-                <th className="px-3 py-2 border-r border-gray-300">
+                <th style={{ width: columnWidths.checkbox }} className="relative px-1 py-1.5 text-center border-r border-gray-300">
                   <input name="selected" aria-label="Select item"
                     type="checkbox"
                     checked={selectedRows.size === filteredData.length && filteredData.length > 0}
                     onChange={toggleSelectAll}
-                    className="rounded border-gray-300"
+                    className="rounded border-gray-300 align-middle"
                   />
+                  {renderResizeHandle('checkbox')}
                 </th>
 
-                <ResizableHeader column="inquiry_number" label="ACRP / Inquiry #" className="whitespace-nowrap" />
+                <ResizableHeader column="inquiry_number" label="Inquiry No." className="whitespace-nowrap" />
 
                 <ResizableHeader column="inquiry_date" label="Date" className="whitespace-nowrap" />
 
                 {/* Customer - Sortable with Filter */}
-                {isColumnVisible('company_name') && <th style={{ width: columnWidths.company_name, minWidth: columnWidths.company_name }} className="px-3 py-2 text-left font-semibold text-gray-700 border-r border-gray-300 min-w-[150px] relative">
+                {isColumnVisible('company_name') && <th style={{ width: columnWidths.company_name }} className="relative px-1.5 py-1.5 text-left text-[11px] font-semibold text-gray-700 border-r border-gray-300">
                   <div className="flex items-center justify-between gap-2">
                     <span>Customer</span>
                     <button
@@ -2904,6 +3036,7 @@ export function InquiryTableExcel({
                       </div>
                     </div>
                   )}
+                  {renderResizeHandle('company_name')}
                 </th>}
 
                 <ResizableHeader column="product_name" label="Product" />
@@ -2915,7 +3048,7 @@ export function InquiryTableExcel({
                 <ResizableHeader column="supplier_name" label="Supplier" />
 
                 {/* ACE ERP No - Sortable with Filter */}
-                {isColumnVisible('aceerp_no') && <th style={{ width: columnWidths.aceerp_no, minWidth: columnWidths.aceerp_no }} className="px-3 py-2 text-left font-semibold text-gray-700 border-r border-gray-300 min-w-[120px] relative">
+                {isColumnVisible('aceerp_no') && <th style={{ width: columnWidths.aceerp_no }} className="relative px-1.5 py-1.5 text-left text-[11px] font-semibold text-gray-700 border-r border-gray-300">
                   <div className="flex items-center justify-between gap-1">
                     <span>ACE ERP#</span>
                     <button
@@ -2957,38 +3090,33 @@ export function InquiryTableExcel({
                       </div>
                     </div>
                   )}
+                  {renderResizeHandle('aceerp_no')}
                 </th>}
 
                 {/* Purchase Price (Admin Only) */}
                 {canSeePPrice && isColumnVisible('purchase_price') && (
                   <th
-                    style={{ width: columnWidths.purchase_price, minWidth: columnWidths.purchase_price }}
-                    className="relative px-3 py-2 text-left font-semibold text-gray-700 border-r border-gray-300"
+                    style={{ width: columnWidths.purchase_price }}
+                    className="relative px-1.5 py-1.5 text-left text-[11px] font-semibold text-gray-700 border-r border-gray-300"
                   >
-                    <span>P.Price</span>
-                    <div
-                      className="absolute top-0 right-0 w-1 h-full cursor-col-resize hover:bg-blue-400"
-                      onMouseDown={(e) => handleResizeStart('purchase_price', e)}
-                    />
+                    <span className="truncate block pr-1">P.Price</span>
+                    {renderResizeHandle('purchase_price')}
                   </th>
                 )}
 
                 {/* Offered Price (O.Price) */}
                 {canSeeQuoteColumn && isColumnVisible('offered_price') && (
                   <th
-                    style={{ width: columnWidths.offered_price, minWidth: columnWidths.offered_price }}
-                    className="relative px-3 py-2 text-left font-semibold text-gray-700 border-r border-gray-300"
+                    style={{ width: columnWidths.offered_price }}
+                    className="relative px-1.5 py-1.5 text-left text-[11px] font-semibold text-gray-700 border-r border-gray-300"
                   >
-                    <span>O.Price</span>
-                    <div
-                      className="absolute top-0 right-0 w-1 h-full cursor-col-resize hover:bg-blue-400"
-                      onMouseDown={(e) => handleResizeStart('offered_price', e)}
-                    />
+                    <span className="truncate block pr-1">O.Price</span>
+                    {renderResizeHandle('offered_price')}
                   </th>
                 )}
 
                 {/* Requirements / Documents / Our Side */}
-                {isColumnVisible('our_side') && <th className="px-3 py-2 text-left font-semibold text-gray-700 border-r border-gray-300 min-w-[130px] relative">
+                {isColumnVisible('our_side') && <th style={{ width: columnWidths.our_side }} className="relative px-1.5 py-1.5 text-left text-[11px] font-semibold text-gray-700 border-r border-gray-300">
                   <div className="flex items-center justify-between gap-2">
                     <span>Requirements / Docs</span>
                     <button
@@ -3067,38 +3195,38 @@ export function InquiryTableExcel({
                       </div>
                     </div>
                   )}
+                  {renderResizeHandle('our_side')}
                 </th>}
 
                 {/* Quote Status */}
                 {isColumnVisible('quote_status') && (
-                  <th style={{ width: columnWidths.quote_status, minWidth: columnWidths.quote_status }} className="px-3 py-2 text-left font-semibold text-gray-700 border-r border-gray-300 min-w-[120px]">
-                    Quote Status
+                  <th style={{ width: columnWidths.quote_status }} className="relative px-1.5 py-1.5 text-left text-[11px] font-semibold text-gray-700 border-r border-gray-300">
+                    <span className="truncate block pr-1">Quote Status</span>
+                    {renderResizeHandle('quote_status')}
                   </th>
                 )}
 
                 {/* Pending / Next Action */}
                 {isColumnVisible('status_next') && (
-                  <th style={{ width: columnWidths.status_next, minWidth: columnWidths.status_next }} className="px-3 py-2 text-left font-semibold text-gray-700 border-r border-gray-300 min-w-[180px]">
-                    Pending / Next Action
+                  <th style={{ width: columnWidths.status_next }} className="relative px-1.5 py-1.5 text-left text-[11px] font-semibold text-gray-700 border-r border-gray-300">
+                    <span className="truncate block pr-1">Pending / Next Action</span>
+                    {renderResizeHandle('status_next')}
                   </th>
                 )}
 
                 {/* Delivery Date */}
                 {isColumnVisible('delivery_date') && (
                   <th
-                    style={{ width: columnWidths.delivery_date, minWidth: columnWidths.delivery_date }}
-                    className="relative px-3 py-2 text-left font-semibold text-gray-700 border-r border-gray-300"
+                    style={{ width: columnWidths.delivery_date }}
+                    className="relative px-1.5 py-1.5 text-left text-[11px] font-semibold text-gray-700 border-r border-gray-300"
                   >
-                    <span>Delivery</span>
-                    <div
-                      className="absolute top-0 right-0 w-1 h-full cursor-col-resize hover:bg-blue-400"
-                      onMouseDown={(e) => handleResizeStart('delivery_date', e)}
-                    />
+                    <span className="truncate block pr-1">Delivery</span>
+                    {renderResizeHandle('delivery_date')}
                   </th>
                 )}
 
                 {/* Pipeline Status with filter */}
-                {isColumnVisible('pipeline_status') && <th className="px-3 py-2 text-left font-semibold text-gray-700 border-r border-gray-300 relative min-w-[130px]">
+                {isColumnVisible('pipeline_status') && <th style={{ width: columnWidths.pipeline_status }} className="relative px-1.5 py-1.5 text-left text-[11px] font-semibold text-gray-700 border-r border-gray-300">
                   <div className="flex items-center justify-between gap-2">
                     <span>Pipeline</span>
                     <button
@@ -3139,10 +3267,11 @@ export function InquiryTableExcel({
                       </div>
                     </div>
                   )}
+                  {renderResizeHandle('pipeline_status')}
                 </th>}
 
                 {/* Priority with filter */}
-                {isColumnVisible('priority') && <th className="px-3 py-2 text-left font-semibold text-gray-700 border-r border-gray-300 relative">
+                {isColumnVisible('priority') && <th style={{ width: columnWidths.priority }} className="relative px-1.5 py-1.5 text-left text-[11px] font-semibold text-gray-700 border-r border-gray-300">
                   <div className="flex items-center justify-between gap-2">
                     <span>Priority</span>
                     <button
@@ -3184,6 +3313,7 @@ export function InquiryTableExcel({
                       </div>
                     </div>
                   )}
+                  {renderResizeHandle('priority')}
                 </th>}
 
                 <ResizableHeader column="mail_subject" label="Mail Subject" />
@@ -3191,8 +3321,9 @@ export function InquiryTableExcel({
                 <ResizableHeader column="remarks" label="Remarks" />
 
                 {isColumnVisible('actions') && (
-                  <th style={{ width: columnWidths.actions, minWidth: columnWidths.actions }} className="px-2 py-2 text-center font-semibold text-gray-700 border-r border-gray-300">
+                  <th style={{ width: columnWidths.actions }} className="relative px-1.5 py-1.5 text-center text-[11px] font-semibold text-gray-700 border-r border-gray-300">
                     Detail
+                    {renderResizeHandle('actions')}
                   </th>
                 )}
               </tr>
@@ -3249,45 +3380,47 @@ export function InquiryTableExcel({
                       selectedRows.has(inquiry.id) ? 'bg-blue-100' : entry.isChild ? 'bg-slate-50/40' : ''
                     }`}
                   >
-                    <td className="px-3 py-2 border-r border-gray-200">
+                    <td className="px-1 py-1 text-center border-r border-gray-200">
                       <input name="selected" aria-label="Select item"
                         type="checkbox"
                         checked={selectedRows.has(inquiry.id)}
                         onChange={() => toggleRowSelection(inquiry.id)}
-                        className="rounded border-gray-300"
+                        className="rounded border-gray-300 align-middle"
                       />
                     </td>
 
-                    <td className="px-3 py-2 border-r border-gray-200 font-medium text-blue-600">
-                      <div className="flex items-center gap-1">
-                        {inquiry.has_items && (
+                    <td className="px-1.5 py-1 border-r border-gray-200 font-medium text-blue-600">
+                      <div className="flex flex-col items-start gap-0.5 min-w-0">
+                        <div className="flex items-center gap-1 min-w-0 w-full">
+                          {inquiry.has_items && (
+                            <button
+                              onClick={() => toggleRowExpansion(inquiry.id)}
+                              className="hover:bg-blue-100 rounded p-0.5 transition shrink-0"
+                              title={expandedRows.has(inquiry.id) ? "Collapse products" : "Expand products"}
+                            >
+                              {expandedRows.has(inquiry.id) ? (
+                                <ChevronDown className="w-3.5 h-3.5" />
+                              ) : (
+                                <ChevronRight className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          )}
+                          {inquiry.is_multi_product && (
+                            <span title="Multi-product inquiry" className="shrink-0">
+                              <Layers className="w-3 h-3 text-blue-500" />
+                            </span>
+                          )}
                           <button
-                            onClick={() => toggleRowExpansion(inquiry.id)}
-                            className="hover:bg-blue-100 rounded p-0.5 transition"
-                            title={expandedRows.has(inquiry.id) ? "Collapse products" : "Expand products"}
+                            type="button"
+                            onClick={() => onOpenDrawer?.(inquiry)}
+                            className="text-[11px] font-semibold leading-tight hover:underline text-blue-600 text-left truncate"
+                            title="Click to view full inquiry details"
                           >
-                            {expandedRows.has(inquiry.id) ? (
-                              <ChevronDown className="w-4 h-4" />
-                            ) : (
-                              <ChevronRight className="w-4 h-4" />
-                            )}
+                            {inquiry.inquiry_number}
                           </button>
-                        )}
-                        {inquiry.is_multi_product && (
-                          <span title="Multi-product inquiry">
-                            <Layers className="w-3.5 h-3.5 text-blue-500" />
-                          </span>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => onOpenDrawer?.(inquiry)}
-                          className="font-bold hover:underline text-blue-600 text-left"
-                          title="Click to view full inquiry details"
-                        >
-                          {inquiry.inquiry_number}
-                        </button>
-                        {inquiry.price_ready && (
-                          <span className="inline-flex items-center gap-0.5 text-[9px] font-semibold text-green-700 bg-green-100 px-1.5 py-0.5 rounded-full whitespace-nowrap" title="Final price ready — quote can be sent to customer">
+                        </div>
+                        {inquiry.price_ready && !isQuotationSent(inquiry) && (
+                          <span className="inline-flex items-center gap-0.5 text-[9px] font-semibold text-green-700 bg-green-100 px-1.5 py-0.2 rounded-full whitespace-nowrap" title="Final price ready — quote can be sent to customer">
                             <CheckCircle2 className="w-2.5 h-2.5" /> Price Ready
                           </span>
                         )}
@@ -3454,29 +3587,29 @@ export function InquiryTableExcel({
 
                     {/* Purchase Price (Admin Only) */}
                     {canSeePPrice && isColumnVisible('purchase_price') && (
-                      <td className={`px-2 py-1 border-r border-gray-200 font-mono whitespace-nowrap tabular-nums ${getCellChromeClass(inquiry.id, 'purchase_price')}`}>
+                      <td className={`px-1.5 py-1 border-r border-gray-200 font-mono whitespace-nowrap tabular-nums ${getCellChromeClass(inquiry.id, 'purchase_price')}`}>
                         {renderExcelTextCell(
                           inquiry,
                           'purchase_price',
                           inquiry.purchase_price
                             ? `$${inquiry.purchase_price.toLocaleString('en-US', { minimumFractionDigits: 2 })}`
-                            : <span className="text-gray-400 text-xs">Click to add</span>,
-                          { placeholder: '0.00', className: 'text-xs' }
+                            : <span className="text-gray-400 text-[11px]">Add</span>,
+                          { placeholder: '0.00', className: 'text-[11px]' }
                         )}
                       </td>
                     )}
 
                     {/* Offered Price (O.Price) — sales sees only when price_ready=true; warehouse/auditor never see */}
                     {canSeeQuoteColumn && isColumnVisible('offered_price') && (
-                      <td className={`px-2 py-1 border-r border-gray-200 font-mono whitespace-nowrap tabular-nums ${getCellChromeClass(inquiry.id, 'offered_price')}`}>
+                      <td className={`px-1.5 py-1 border-r border-gray-200 font-mono whitespace-nowrap tabular-nums ${getCellChromeClass(inquiry.id, 'offered_price')}`}>
                         {(() => {
                           const allowed = canSeeFinalQuote(profile?.role, inquiry.price_ready);
                           if (!allowed) {
-                            return <span className="px-2 py-1 text-xs text-gray-400 italic">Restricted</span>;
+                            return <span className="px-1 py-0.5 text-[11px] text-gray-400 italic">Restricted</span>;
                           }
                           if (!canManage || isSalesRole) {
                             return (
-                              <div className="px-2 py-1 text-xs">
+                              <div className="px-1 py-0.5 text-[11px]">
                                 {inquiry.offered_price
                                   ? `$${inquiry.offered_price.toLocaleString('en-US', { minimumFractionDigits: 2 })}`
                                   : '-'}
@@ -3488,15 +3621,15 @@ export function InquiryTableExcel({
                             'offered_price',
                             inquiry.offered_price
                               ? `$${inquiry.offered_price.toLocaleString('en-US', { minimumFractionDigits: 2 })}`
-                              : <span className="text-gray-400 text-xs">Click to add</span>,
-                            { placeholder: '0.00', className: 'text-xs' }
+                              : <span className="text-gray-400 text-[11px]">Add</span>,
+                            { placeholder: '0.00', className: 'text-[11px]' }
                           );
                         })()}
                       </td>
                     )}
 
                     {/* Requirements / Documents / Our Side */}
-                    {isColumnVisible('our_side') && <td className="px-3 py-1.5 border-r border-gray-200">
+                    {isColumnVisible('our_side') && <td className="px-1.5 py-1 border-r border-gray-200">
                       <div className="flex items-center justify-center">
                         <OurSideChips
                           inquiry={inquiry}
@@ -3509,11 +3642,11 @@ export function InquiryTableExcel({
 
                     {/* Quote Status */}
                     {isColumnVisible('quote_status') && (
-                      <td className="px-3 py-1.5 border-r border-gray-200 whitespace-nowrap">
+                      <td className="px-1.5 py-1 border-r border-gray-200 whitespace-nowrap">
                         {(() => {
                           const q = getQuoteStatus(inquiry);
                           return (
-                            <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-medium border ${getToneBadgeClass(q.tone)}`}>
+                            <span className={`inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-medium border ${getToneBadgeClass(q.tone)}`}>
                               {q.label}
                             </span>
                           );
@@ -3522,14 +3655,14 @@ export function InquiryTableExcel({
                     )}
 
                     {/* Pending / Next Action */}
-                    {isColumnVisible('status_next') && <td className="px-3 py-1.5 border-r border-gray-200">
+                    {isColumnVisible('status_next') && <td className="px-1.5 py-1 border-r border-gray-200">
                       {(() => {
                         const opStatus = getOperationalStatus(inquiry as any);
                         const aging = calculateSourcingAging(inquiry as any);
                         const pending = getPendingAction(inquiry);
                         const docTypes = getInquiryDocTypeLabels(inquiry);
                         return (
-                          <div className="space-y-1" title={workflowTooltip(inquiry)}>
+                          <div className="space-y-0.5" title={workflowTooltip(inquiry)}>
                             <div className="flex flex-wrap items-center gap-1">
                               <span
                                 className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold leading-4 whitespace-nowrap ${opStatus.badgeClass}`}
@@ -3589,12 +3722,12 @@ export function InquiryTableExcel({
                     )}
 
                     {/* Pipeline Status */}
-                    {isColumnVisible('pipeline_status') && <td className="px-3 py-1.5 border-r border-gray-200">
+                    {isColumnVisible('pipeline_status') && <td className="px-1.5 py-1 border-r border-gray-200">
                       <select name="inquiry" aria-label="Inquiry"
                         value={inquiry.pipeline_status || 'new'}
                         onChange={(e) => updatePipelineStatus(inquiry, e.target.value)}
                         disabled={!canManage}
-                        className="w-full px-2 py-1 border border-gray-300 rounded text-xs focus:border-blue-500 focus:outline-none cursor-pointer bg-white"
+                        className="w-full px-1.5 py-0.5 border border-gray-300 rounded text-[11px] focus:border-blue-500 focus:outline-none cursor-pointer bg-white"
                       >
                         {pipelineStatusOptions.map(opt => (
                           <option key={opt.value} value={opt.value}>{opt.label}</option>
@@ -3603,12 +3736,12 @@ export function InquiryTableExcel({
                     </td>}
 
                     {/* Priority */}
-                    {isColumnVisible('priority') && <td className="px-3 py-1.5 border-r border-gray-200">
+                    {isColumnVisible('priority') && <td className="px-1.5 py-1 border-r border-gray-200">
                       <select name="inquiry" aria-label="Inquiry"
                         value={inquiry.priority}
                         onChange={(e) => updatePriority(inquiry, e.target.value)}
                         disabled={!canManage}
-                        className="w-full px-2 py-1 border border-gray-300 rounded text-xs focus:border-blue-500 focus:outline-none cursor-pointer"
+                        className="w-full px-1.5 py-0.5 border border-gray-300 rounded text-[11px] focus:border-blue-500 focus:outline-none cursor-pointer"
                       >
                         {priorityOptions.map(opt => (
                           <option key={opt.value} value={opt.value}>{opt.label}</option>
@@ -3645,11 +3778,11 @@ export function InquiryTableExcel({
 
                     {/* Actions / Detail */}
                     {isColumnVisible('actions') && (
-                      <td className="px-2 py-1.5 border-r border-gray-200 text-center whitespace-nowrap">
+                      <td className="px-1 py-1 border-r border-gray-200 text-center whitespace-nowrap">
                         <button
                           type="button"
                           onClick={() => onOpenDrawer?.(inquiry)}
-                          className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded border border-blue-200 transition"
+                          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[11px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded border border-blue-200 transition"
                           title="Open supplementary inquiry drawer"
                         >
                           <ExternalLink className="w-3 h-3" />

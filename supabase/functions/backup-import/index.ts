@@ -156,11 +156,11 @@ Deno.serve(async (req: Request) => {
 
     const { data: profile } = await adminClient
       .from("user_profiles")
-      .select("role")
+      .select("role, is_active")
       .eq("id", user.id)
       .maybeSingle();
 
-    if (!profile || profile.role !== "admin") {
+    if (!profile || profile.role !== "admin" || profile.is_active !== true) {
       return new Response(JSON.stringify({ error: "Unauthorized" }), {
         status: 403,
         headers: { ...corsHeaders, "Content-Type": "application/json" },
