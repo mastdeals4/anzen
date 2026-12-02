@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import DOMPurify from 'dompurify';
 import { supabase } from '../../../lib/supabase';
@@ -278,9 +278,14 @@ export function CrmOmnichannelInbox({
         }
       }
 
-      // Ensure full message (body, bodyHtml, attachments, date) is loaded even if user clicked before thread finished
-      let latestMsg = threadMessages[threadMessages.length - 1];
-      if ((!latestMsg || (!latestMsg.bodyHtml && !latestMsg.body)) && conv.channel === 'email' && (conv.gmailThreadId || conv.gmailMessageId)) {
+      // Ensure full thread messages (including bodyHtml & earlier messages containing product tables) are loaded
+      let allThreadMsgs: any[] = Array.isArray(threadMessages) ? [...threadMessages] : [];
+      const needsFullThreadFetch =
+        conv.channel === 'email' &&
+        (conv.gmailThreadId || conv.gmailMessageId) &&
+        (allThreadMsgs.length === 0 || allThreadMsgs.some((m) => !m?.bodyHtml && !m?.body) || allThreadMsgs.length === 1);
+
+      if (needsFullThreadFetch) {
         const threadMailbox = conv.mailboxAccount || activeMailbox;
         const { data: msgData } = await supabase.functions.invoke('gmail-inbox-message', {
           body: {
@@ -292,8 +297,7 @@ export function CrmOmnichannelInbox({
           },
         });
         if (msgData?.success && Array.isArray(msgData.thread_messages) && msgData.thread_messages.length > 0) {
-          const m = msgData.thread_messages[msgData.thread_messages.length - 1];
-          latestMsg = {
+          allThreadMsgs = msgData.thread_messages.map((m: any) => ({
             id: m.messageId,
             from: m.from,
             to: m.to,
@@ -304,19 +308,57 @@ export function CrmOmnichannelInbox({
             bodyHtml: m.bodyHtml,
             snippet: m.snippet,
             attachments: m.attachments || [],
-            direction: 'inbound',
-          };
+            direction: m.direction || 'inbound',
+          }));
         }
       }
 
-      const emailBody = latestMsg?.body || conv.snippet || '';
-      const emailBodyHtml = latestMsg?.bodyHtml || null;
-      const emailSubject = conv.subject || latestMsg?.subject || '';
-      const fromEmail = conv.senderAddress || latestMsg?.from || '';
+      const emailSubject = conv.subject || allThreadMsgs[allThreadMsgs.length - 1]?.subject || '';
+      const internalDomains = ['avira.co.id', 'sapharmajaya.co.id', 'anzen.co.in'];
+      const isInternalSender = (fromVal?: string) =>
+        internalDomains.some((d) => String(fromVal || '').toLowerCase().includes(`@${d}`));
+
+      // Inspect every message in the thread to locate the actual message containing the product table
+      let targetMsg = allThreadMsgs[allThreadMsgs.length - 1];
+      let bestDeterministic = extractInquiryFromEmail({
+        emailSubject,
+        emailBody: targetMsg?.body || conv.snippet || '',
+        emailBodyHtml: targetMsg?.bodyHtml || null,
+        fromEmail: conv.senderAddress || targetMsg?.from || '',
+        fromName: conv.senderName && conv.senderName !== 'Email Sender' ? conv.senderName : '',
+        receivedDate: targetMsg?.date || conv.timestamp || undefined,
+        attachments: targetMsg?.attachments || [],
+        knownCompanyName: conv.customerName,
+      });
+      let bestScore = bestDeterministic.products.length * 10 + (targetMsg?.bodyHtml ? 2 : 0) + (!isInternalSender(targetMsg?.from) ? 1 : 0);
+
+      for (const m of allThreadMsgs) {
+        const candidateFrom = m?.from || conv.senderAddress || '';
+        const candidateDet = extractInquiryFromEmail({
+          emailSubject: m?.subject || emailSubject,
+          emailBody: m?.body || '',
+          emailBodyHtml: m?.bodyHtml || null,
+          fromEmail: candidateFrom,
+          fromName: !isInternalSender(candidateFrom) ? (conv.senderName && conv.senderName !== 'Email Sender' ? conv.senderName : '') : '',
+          receivedDate: m?.date || conv.timestamp || undefined,
+          attachments: m?.attachments || [],
+          knownCompanyName: conv.customerName,
+        });
+        const score = candidateDet.products.length * 10 + (m?.bodyHtml ? 2 : 0) + (!isInternalSender(candidateFrom) ? 1 : 0);
+        if (score > bestScore) {
+          bestScore = score;
+          targetMsg = m;
+          bestDeterministic = candidateDet;
+        }
+      }
+
+      const emailBody = targetMsg?.body || conv.snippet || '';
+      const emailBodyHtml = targetMsg?.bodyHtml || null;
+      const fromEmail = (!isInternalSender(targetMsg?.from) ? targetMsg?.from : '') || conv.senderAddress || targetMsg?.from || '';
       const fromName = conv.senderName && conv.senderName !== 'Email Sender' ? conv.senderName : '';
-      const receivedDate = latestMsg?.date || conv.timestamp || undefined;
-      const attachments = latestMsg?.attachments || [];
-      const gmailMessageId = latestMsg?.id || conv.gmailMessageId || '';
+      const receivedDate = targetMsg?.date || conv.timestamp || undefined;
+      const attachments = targetMsg?.attachments || [];
+      const gmailMessageId = targetMsg?.id || conv.gmailMessageId || '';
 
       // Fetch actual PDF bytes for PDF attachments via authenticated gmail-attachment-view
       // so parse-pharma-email sends real document bytes (not just filename/metadata) to extraction.
@@ -381,17 +423,27 @@ export function CrmOmnichannelInbox({
         console.warn('AI extraction invoke failed, using deterministic HTML/email extractor:', invokeErr);
       }
 
-      // Deterministic HTML-aware fallback/enrichment so raw email body is NEVER dumped into Remarks
-      const deterministic = extractInquiryFromEmail({
-        emailSubject,
-        emailBody,
-        emailBodyHtml,
-        fromEmail,
-        fromName,
-        receivedDate,
-        attachments,
-        knownCompanyName: conv.customerName,
-      });
+      // Use the best deterministic extraction across all thread messages (and enrich quotationDeadline from any reply if needed)
+      const deterministic = bestDeterministic;
+      if (!deterministic.quotationDeadline) {
+        for (const m of allThreadMsgs) {
+          const replyDet = extractInquiryFromEmail({
+            emailSubject: m?.subject || emailSubject,
+            emailBody: m?.body || '',
+            emailBodyHtml: m?.bodyHtml || null,
+            fromEmail: m?.from || fromEmail,
+            receivedDate: m?.date,
+          });
+          if (replyDet.quotationDeadline) {
+            deterministic.quotationDeadline = replyDet.quotationDeadline;
+            deterministic.quotationDeadlineRaw = replyDet.quotationDeadlineRaw;
+            if (replyDet.remarks && (!deterministic.remarks || !deterministic.remarks.includes('Quotation deadline'))) {
+              deterministic.remarks = [replyDet.remarks, deterministic.remarks].filter(Boolean).join('; ');
+            }
+            break;
+          }
+        }
+      }
 
       const aiProducts = Array.isArray(parsedResult?.products)
         ? parsedResult.products.filter(
@@ -416,7 +468,7 @@ export function CrmOmnichannelInbox({
 
       const useDeterministicProducts =
         deterministic.products.length > 1 && aiProducts.length <= 1;
-      const finalProducts = useDeterministicProducts
+      const finalProducts = (useDeterministicProducts
         ? deterministic.products
         : aiProducts.length > 0
           ? aiProducts.map((p: any, idx: number) => {
@@ -430,7 +482,8 @@ export function CrmOmnichannelInbox({
                 dateAmbiguous: p.dateAmbiguous ?? det?.dateAmbiguous ?? false,
               };
             })
-          : deterministic.products;
+          : deterministic.products
+      ).filter((p: any) => String(p?.productName || '').trim().length > 0);
 
       const firstFinal = finalProducts[0];
       const aiDeliveryMatchesDeadline =
@@ -582,8 +635,11 @@ export function CrmOmnichannelInbox({
     };
   };
 
+  const loadSeqRef = useRef(0);
+
   // Load conversations list
   const loadConversations = async (overrideSearch?: string) => {
+    const seq = ++loadSeqRef.current;
     const isExplicitSearch = overrideSearch !== undefined;
     const effectiveSearch = (isExplicitSearch ? overrideSearch : activeGmailSearch).trim();
 
@@ -782,6 +838,7 @@ export function CrmOmnichannelInbox({
             )
           : null;
 
+        if (seq !== loadSeqRef.current) return;
         if (found) {
           setSelectedId(found.id);
         } else if (isExplicitSearch || !selectedId || !finalItems.some((i) => i.id === selectedId)) {
@@ -791,15 +848,19 @@ export function CrmOmnichannelInbox({
           }
         }
       } else {
+        if (seq !== loadSeqRef.current) return;
         setSelectedId(null);
         setThreadMessages([]);
         setDetailError(null);
       }
     } catch (err: any) {
+      if (seq !== loadSeqRef.current) return;
       console.error('[CrmOmnichannelInbox] Load error:', err);
       setListError(err.message || 'Failed to load conversations');
     } finally {
-      setLoadingList(false);
+      if (seq === loadSeqRef.current) {
+        setLoadingList(false);
+      }
     }
   };
 
@@ -1753,9 +1814,17 @@ export function CrmOmnichannelInbox({
             className="flex-1 overflow-y-auto divide-y divide-gray-100"
           >
             {loadingList && conversations.length === 0 && (
-              <div className="p-8 text-center text-xs text-gray-500">
-                <RefreshCw className="w-4 h-4 animate-spin mx-auto mb-2 text-blue-600" />
-                Loading communications...
+              <div className="divide-y divide-gray-100 animate-pulse" aria-label="Loading email list">
+                {Array.from({ length: 7 }).map((_, idx) => (
+                  <div key={idx} className="p-3 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="h-3 bg-slate-200 rounded w-36" />
+                      <div className="h-2.5 bg-slate-100 rounded w-14" />
+                    </div>
+                    <div className="h-3 bg-slate-200/80 rounded w-4/5" />
+                    <div className="h-2.5 bg-slate-100 rounded w-3/5" />
+                  </div>
+                ))}
               </div>
             )}
 
@@ -1919,14 +1988,36 @@ export function CrmOmnichannelInbox({
           } flex-1 flex-col bg-white overflow-hidden min-w-0 border-r border-gray-200`}
         >
           {!selectedConversation ? (
-            <div className="flex-1 flex flex-col items-center justify-center text-gray-400 p-8 text-center">
-              <Inbox className="w-12 h-12 text-gray-200 mb-3" />
-              <div className="font-semibold text-gray-600 text-sm">Select a Conversation</div>
-              <p className="text-xs max-w-sm mt-1">
-                Choose an email or WhatsApp thread from the left panel to review message history,
-                attachments, and reply.
-              </p>
-            </div>
+            loadingList ? (
+              <div className="flex-1 flex flex-col overflow-hidden animate-pulse" aria-label="Loading conversation">
+                <div className="p-4 border-b border-gray-200 space-y-2.5">
+                  <div className="h-4 bg-slate-200 rounded w-2/3" />
+                  <div className="h-3 bg-slate-100 rounded w-1/2" />
+                  <div className="h-3 bg-slate-100 rounded w-1/3" />
+                </div>
+                <div className="flex-1 p-4 space-y-3 bg-gray-50/40">
+                  {Array.from({ length: 3 }).map((_, idx) => (
+                    <div key={idx} className="bg-white border border-gray-200 rounded-lg p-4 space-y-2">
+                      <div className="flex justify-between">
+                        <div className="h-3 bg-slate-200 rounded w-40" />
+                        <div className="h-2.5 bg-slate-100 rounded w-20" />
+                      </div>
+                      <div className="h-3 bg-slate-100 rounded w-full" />
+                      <div className="h-3 bg-slate-100 rounded w-4/5" />
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <div className="flex-1 flex flex-col items-center justify-center text-gray-400 p-8 text-center">
+                <Inbox className="w-12 h-12 text-gray-200 mb-3" />
+                <div className="font-semibold text-gray-600 text-sm">Select a Conversation</div>
+                <p className="text-xs max-w-sm mt-1">
+                  Choose an email or WhatsApp thread from the left panel to review message history,
+                  attachments, and reply.
+                </p>
+              </div>
+            )
           ) : selectedConversation.channel === 'whatsapp' ? (
             <WhatsAppChatArea
               conversationTitle={
@@ -2150,9 +2241,17 @@ export function CrmOmnichannelInbox({
               {/* Message Thread Scrollable */}
               <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-gray-50/40">
                 {loadingDetail && (
-                  <div className="p-12 text-center text-xs text-gray-500">
-                    <RefreshCw className="w-5 h-5 animate-spin mx-auto mb-2 text-blue-600" />
-                    Loading conversation thread...
+                  <div className="space-y-3 animate-pulse" aria-label="Loading conversation thread">
+                    {Array.from({ length: 2 }).map((_, idx) => (
+                      <div key={idx} className="bg-white border border-gray-200 rounded-lg p-4 space-y-2">
+                        <div className="flex justify-between">
+                          <div className="h-3 bg-slate-200 rounded w-44" />
+                          <div className="h-2.5 bg-slate-100 rounded w-24" />
+                        </div>
+                        <div className="h-3 bg-slate-100 rounded w-full" />
+                        <div className="h-3 bg-slate-100 rounded w-5/6" />
+                      </div>
+                    ))}
                   </div>
                 )}
 

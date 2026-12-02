@@ -664,18 +664,29 @@ export function extractInquiryFromEmail(input: EmailExtractionInput): ExtractedE
   const { primary } = splitPrimaryAndQuotedText(structuredBody || input.emailBody || '');
   const searchText = primary || structuredBody || input.emailBody || '';
 
-  const tableProducts = parsePipeTables(searchText);
-  const lineProducts = tableProducts.length === 0 ? parseStructuredProductLines(searchText) : [];
+  const tableProductsPrimary = parsePipeTables(searchText);
+  const tableProductsFull = tableProductsPrimary.length === 0 && structuredBody && structuredBody !== searchText
+    ? parsePipeTables(structuredBody)
+    : [];
+  const tableProducts = tableProductsPrimary.length > 0 ? tableProductsPrimary : tableProductsFull;
+
+  const lineProductsPrimary = tableProducts.length === 0 ? parseStructuredProductLines(searchText) : [];
+  const lineProductsFull = tableProducts.length === 0 && lineProductsPrimary.length === 0 && structuredBody && structuredBody !== searchText
+    ? parseStructuredProductLines(structuredBody)
+    : [];
+  const lineProducts = lineProductsPrimary.length > 0 ? lineProductsPrimary : lineProductsFull;
+
   const kvProduct = tableProducts.length === 0 && lineProducts.length === 0
     ? parseKeyValueProduct(searchText, input.emailSubject)
     : null;
-  const products = tableProducts.length > 0
+  const products = (tableProducts.length > 0
     ? tableProducts
     : lineProducts.length > 0
       ? lineProducts
       : kvProduct
         ? [kvProduct]
-        : [];
+        : []
+  ).filter((p) => p.productName && p.productName.trim().length > 0);
   const firstProd = products[0] || null;
 
   // Separate quotation submission deadline from product ETD PO / delivery dates

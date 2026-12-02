@@ -131,8 +131,14 @@ export function CRM() {
 
   // Primary CRM destination initialized from URL
   const [activeTab, setActiveTab] = useState<CrmPrimaryTab>(resolveActiveTabFromUrl);
+  const pendingTabRef = useRef<CrmPrimaryTab | null>(null);
 
   const handleTabChange = useCallback((newTab: CrmPrimaryTab) => {
+    const currentUrlTab = resolveActiveTabFromUrl();
+    if (newTab === activeTab && currentUrlTab === newTab) {
+      return;
+    }
+    pendingTabRef.current = newTab;
     setActiveTab(newTab);
     const newParams = new URLSearchParams(searchParams);
     // Remove tab-specific IDs when switching main tab
@@ -141,15 +147,20 @@ export function CRM() {
     newParams.delete('id');
     const paramStr = newParams.toString() ? `?${newParams.toString()}` : '';
     navigate(`/crm/${newTab}${paramStr}`);
-  }, [navigate, searchParams]);
+  }, [activeTab, navigate, resolveActiveTabFromUrl, searchParams]);
 
-  // Synchronize activeTab with URL when navigating back/forward or externally
+  // Synchronize activeTab with URL only when URL actually changes (never revert during pending tab switch)
   useEffect(() => {
     const resolved = resolveActiveTabFromUrl();
-    if (resolved !== activeTab) {
-      setActiveTab(resolved);
+    if (pendingTabRef.current) {
+      if (resolved === pendingTabRef.current) {
+        pendingTabRef.current = null;
+      } else {
+        return;
+      }
     }
-  }, [resolveActiveTabFromUrl, activeTab]);
+    setActiveTab((prev) => (prev !== resolved ? resolved : prev));
+  }, [resolveActiveTabFromUrl]);
 
   const { inquiries, loading, error: crmError, refresh: loadInquiries } = useCrmInquiries();
   const error = crmError ? t('errors.failedToLoadInquiries') : null;
@@ -334,7 +345,8 @@ export function CRM() {
     setEditingInquiry(null);
     setInquirySaveError(null);
     createdInquiryIdRef.current = null;
-    const products = Array.isArray(parsed?.products) ? parsed.products : [];
+    const rawProducts = Array.isArray(parsed?.products) ? parsed.products : [];
+    const products = rawProducts.filter((p: any) => String(p?.productName || p?.product_name || '').trim().length > 0);
     const firstProd = products[0] || {};
     const safeCompany =
       parsed?.companyName &&
@@ -910,8 +922,15 @@ export function CRM() {
             canManage={canManage}
             onAddInquiry={() => {
               setEditingInquiry(null);
-    setInquirySaveError(null);
-    createdInquiryIdRef.current = null;
+              setInquirySaveError(null);
+              createdInquiryIdRef.current = null;
+              setPrefillInquiry(null);
+              setModalOpen(true);
+            }}
+            onEditInquiry={(inq) => {
+              setEditingInquiry(inq);
+              setInquirySaveError(null);
+              createdInquiryIdRef.current = null;
               setPrefillInquiry(null);
               setModalOpen(true);
             }}
@@ -1006,6 +1025,7 @@ export function CRM() {
         >
           <CrmErrorBoundary onReset={() => setModalOpen(false)}>
             <CompactInquiryForm
+              key={editingInquiry?.id || prefillInquiry?.external_gmail_message_id || prefillInquiry?.source_email_id || 'new'}
               onSubmit={handleFormSubmit}
               onCancel={() => {
                 setModalOpen(false);

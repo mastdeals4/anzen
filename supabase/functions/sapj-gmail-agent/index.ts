@@ -972,26 +972,29 @@ Deno.serve(async (req: Request) => {
     const forceReprocess = body.forceReprocess === true;
     const forceMessageId = body.forceMessageId ? String(body.forceMessageId).trim() : null;
 
-    // 2. Retrieve connected Gmail accounts
+    // 2. Retrieve connected Gmail account strictly scoped to Kunal Pricing AI's mailbox
+    const KUNAL_PRICING_MAILBOX = "kunal@avira.co.id";
+    const isKunalPricingMailbox = (conn: GmailConnectionSecret | null | undefined): conn is GmailConnectionSecret =>
+      Boolean(conn && String(conn.email_address || "").trim().toLowerCase() === KUNAL_PRICING_MAILBOX);
+
     let connections: GmailConnectionSecret[] = [];
     if (body.connectionId) {
       const conn = await getGmailConnectionSecret(adminClient, { connectionId: body.connectionId });
-      if (conn) connections = [conn];
-    } else if (callingUserId) {
-      connections = await listGmailConnectionSecrets(adminClient, { userId: callingUserId, syncEnabled: true });
-      if (connections.length === 0) {
-        // Fall back to any active connection if admin
-        connections = await listGmailConnectionSecrets(adminClient, { syncEnabled: true });
-      }
+      if (isKunalPricingMailbox(conn)) connections = [conn];
     } else {
-      connections = await listGmailConnectionSecrets(adminClient, { syncEnabled: true });
+      const allSyncEnabled = await listGmailConnectionSecrets(adminClient, { syncEnabled: true });
+      connections = allSyncEnabled.filter(isKunalPricingMailbox);
+      if (connections.length === 0) {
+        const allConnected = await listGmailConnectionSecrets(adminClient, {});
+        connections = allConnected.filter(isKunalPricingMailbox);
+      }
     }
 
     if (connections.length === 0) {
       return json({
         success: false,
         code: "NO_GMAIL_CONNECTED",
-        error: "No active Gmail connections found to scan.",
+        error: `No active Gmail connection found for ${KUNAL_PRICING_MAILBOX}.`,
         mailbox: "none",
         messages_found: 0,
         messages_processed: 0,

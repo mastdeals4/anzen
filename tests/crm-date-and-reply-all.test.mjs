@@ -431,4 +431,31 @@ test('extractInquiryFromEmail extracts PT Novell multi-product HTML table, item 
   assert.ok(result.missingFields.includes('Offered Price'));
   assert.ok(result.uncertainFields.some((u) => u.includes('02/01/2027')));
   assert.ok(result.uncertainFields.some((u) => u.includes('09/03/2027')));
+
+  // Also verify exact | ETD PO | Item Code | Product | Quantity | column order even inside a quoted reply
+  const quotedHtml = `
+    <p>Please quote before 4 December 2026.</p>
+    <div>On 01/12/2026 buyer@novellpharm.com wrote:</div>
+    <blockquote>
+      <table>
+        <tr><th>ETD PO</th><th>Item Code</th><th>Product</th><th>Quantity</th></tr>
+        <tr><td>02/01/2027</td><td>IG8073</td><td>Monobasic Sodium PO4·H2O</td><td>190 KG</td></tr>
+        <tr><td>02/01/2027</td><td>IG8074</td><td>Dibasic Sodium PO4·7H2O</td><td>75 KG</td></tr>
+        <tr><td>09/03/2027</td><td>159544</td><td>IPRATROPIUM BROMIDE</td><td>300 G</td></tr>
+      </table>
+    </blockquote>
+  `;
+  const quotedRes = extractInquiryFromEmail({
+    emailSubject: 'RE: PT NOVELL - INQUIRY DECEMBER 1',
+    emailBody: '',
+    emailBodyHtml: quotedHtml,
+    fromEmail: 'buyer@novellpharm.com',
+  });
+  assert.equal(quotedRes.products.length, 3);
+  assert.equal(quotedRes.products[0].itemNumber, 'IG8073');
+  assert.equal(quotedRes.products[0].deliveryDate, '2027-01-02');
+  assert.equal(quotedRes.products[2].productName, 'IPRATROPIUM BROMIDE');
+  assert.equal(quotedRes.products[2].quantity, '300 G');
+  assert.equal(quotedRes.products[2].deliveryDate, '2027-03-09');
+  assert.equal(quotedRes.quotationDeadline, '2026-12-04');
 });

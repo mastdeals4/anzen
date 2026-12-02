@@ -107,6 +107,89 @@ export function CompactInquiryForm({ onSubmit, onCancel, initialData, isEditing 
     loadCustomers();
   }, []);
 
+  // Sync form state whenever initialData changes (e.g. AI Extract & Create prefill)
+  useEffect(() => {
+    if (!initialData) return;
+    const prefilledProducts = Array.isArray(initialData.products)
+      ? initialData.products.filter((p: any) => String(p?.productName || p?.product_name || '').trim().length > 0)
+      : [];
+    setFormData((prev) => ({
+      ...prev,
+      product_name: initialData.product_name || '',
+      specification: initialData.specification || '',
+      quantity: initialData.quantity || '',
+      priority: initialData.priority || 'medium',
+      inquiry_source: initialData.inquiry_source || 'email',
+      supplier_name: initialData.supplier_name || '',
+      supplier_country: initialData.supplier_country || '',
+      crm_contact_id: initialData.crm_contact_id || '',
+      company_name: initialData.company_name || '',
+      contact_person: initialData.contact_person || '',
+      contact_email: initialData.contact_email || '',
+      contact_phone: initialData.contact_phone || '',
+      price_required: initialData.price_required || false,
+      coa_required: initialData.coa_required || false,
+      sample_required: initialData.sample_required || false,
+      agency_letter_required: initialData.agency_letter_required || false,
+      others_required: initialData.others_required || false,
+      purchase_price: initialData.purchase_price || '',
+      purchase_price_currency: initialData.purchase_price_currency || 'USD',
+      offered_price: initialData.offered_price || '',
+      offered_price_currency: initialData.offered_price_currency || 'USD',
+      delivery_date: initialData.delivery_date || '',
+      delivery_terms: initialData.delivery_terms || '',
+      aceerp_no: initialData.aceerp_no || '',
+      mail_subject: initialData.mail_subject || '',
+      email_body: initialData.email_body ?? null,
+      source_email_id: initialData.source_email_id || '',
+      pipeline_status: initialData.pipeline_status || 'new',
+      remarks: initialData.remarks || '',
+      internal_notes: initialData.internal_notes || '',
+      is_multi_product: Boolean(initialData.is_multi_product) || prefilledProducts.length > 1,
+      products: prefilledProducts,
+    }));
+  }, [initialData]);
+
+  // When editing an existing inquiry that has child items in crm_inquiry_items, load them so all products are editable
+  useEffect(() => {
+    let active = true;
+    if (!isEditing || !initialData?.id || !initialData?.has_items) return;
+    if (Array.isArray(initialData?.products) && initialData.products.length > 0) return;
+
+    supabase
+      .from('crm_inquiry_items')
+      .select('*')
+      .eq('parent_inquiry_id', initialData.id)
+      .order('inquiry_number', { ascending: true })
+      .then(({ data }) => {
+        if (!active) return;
+        if (data && data.length > 0) {
+          setFormData((prev) => ({
+            ...prev,
+            is_multi_product: true,
+            products: data.map((item: any) => ({
+              id: item.id,
+              productName: item.product_name || '',
+              itemNumber: item.item_number || '',
+              specification: item.specification || '',
+              quantity: item.quantity || '',
+              supplierName: item.supplier_name || item.make || '',
+              supplierCountry: item.supplier_country || '',
+              deliveryDate: item.delivery_date || '',
+              deliveryTerms: item.delivery_terms || '',
+            })),
+          }));
+        } else {
+          // Multi-product sibling row stored directly in crm_inquiries: edit its own fields directly
+          setFormData((prev) => ({ ...prev, is_multi_product: false }));
+        }
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [isEditing, initialData?.id, initialData?.has_items]);
+
   const debouncedProductQuery = useDebounce(formData.product_name, 250);
   const debouncedSpecQuery = useDebounce(formData.specification, 250);
   const debouncedCountryQuery = useDebounce(formData.supplier_country, 250);
@@ -326,6 +409,7 @@ export function CompactInquiryForm({ onSubmit, onCancel, initialData, isEditing 
         ...formData.products,
         {
           productName: '',
+          itemNumber: '',
           specification: '',
           quantity: '',
           supplierName: '',

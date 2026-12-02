@@ -95,6 +95,7 @@ interface InquiryRow {
 interface Props {
   canManage?: boolean;
   onAddInquiry?: () => void;
+  onEditInquiry?: (inquiry: any) => void;
   onOpenCustomer?: (customerId: string) => void;
   initialInquiryId?: string | null;
 }
@@ -102,6 +103,7 @@ interface Props {
 export function CrmInquiriesWorkspace({
   canManage = true,
   onAddInquiry,
+  onEditInquiry,
   onOpenCustomer,
   initialInquiryId,
 }: Props) {
@@ -768,6 +770,7 @@ export function CrmInquiriesWorkspace({
             onRefresh={loadInquiries}
             canManage={canManage}
             onAddInquiry={onAddInquiry}
+            onEditInquiry={onEditInquiry}
             onOpenDrawer={handleOpenInquiryDrawer}
             onOpenCustomer={onOpenCustomer}
           />

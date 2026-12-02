@@ -15,11 +15,12 @@ interface OurSideChipsProps {
   };
   compact?: boolean;
   onMarkSent?: (type: 'price' | 'coa' | 'sample' | 'agency_letter' | 'others') => void;
+  onEditRequirements?: () => void;
   documentTypes?: string[];
   onPreviewDocuments?: () => void;
 }
 
-export function OurSideChips({ inquiry, compact = false, onMarkSent, documentTypes = [], onPreviewDocuments }: OurSideChipsProps) {
+export function OurSideChips({ inquiry, compact = false, onMarkSent, onEditRequirements, documentTypes = [], onPreviewDocuments }: OurSideChipsProps) {
   const requirements = [
     { type: 'price' as const, letter: 'P', required: inquiry.price_required ?? true, sent: inquiry.price_sent_at, label: 'Price' },
     { type: 'coa' as const, letter: 'C', required: inquiry.coa_required ?? true, sent: inquiry.coa_sent_at, label: 'COA' },
@@ -30,27 +31,49 @@ export function OurSideChips({ inquiry, compact = false, onMarkSent, documentTyp
 
   const anyRequired = requirements.some(r => r.required);
 
-  // If nothing required at all, show neutral state
+  // If nothing required at all, show neutral text/control (clickable when editable)
   if (!anyRequired) {
     return (
-      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-gray-100 text-gray-500 whitespace-nowrap">
-        <Minus className="w-2.5 h-2.5 shrink-0" />
-        {!compact && 'Nothing required'}
+      <span
+        onClick={onEditRequirements}
+        className={`inline-flex items-center gap-1 text-[10.5px] text-slate-500 whitespace-nowrap ${
+          onEditRequirements ? 'cursor-pointer hover:text-blue-600' : ''
+        }`}
+        title={onEditRequirements ? 'Click to set required documents' : undefined}
+      >
+        <span>{compact ? 'None' : 'Nothing required'}</span>
+        {onPreviewDocuments && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onPreviewDocuments();
+            }}
+            className="no-compact inline-flex items-center justify-center w-4 h-4 rounded text-blue-600 hover:bg-blue-50 transition-colors"
+            title={`Preview uploaded documents${documentTypes.length ? `: ${documentTypes.join(', ')}` : ''}`}
+          >
+            <Paperclip className="w-3 h-3" />
+          </button>
+        )}
       </span>
     );
   }
 
-  // Always show letter buttons horizontally on a single line
+  // Always show 16px square letter buttons horizontally on a single line
   return (
-    <div className="flex flex-nowrap gap-1 items-center whitespace-nowrap">
+    <div className="flex flex-nowrap gap-0.5 items-center whitespace-nowrap">
       {requirements.filter(r => r.required).map(req => (
         <button
           key={req.type}
-          onClick={() => onMarkSent?.(req.type)}
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onMarkSent?.(req.type);
+          }}
           disabled={!onMarkSent}
           className={`
-            inline-flex items-center justify-center shrink-0
-            w-5 h-5 rounded text-[10px] font-bold
+            no-compact inline-flex items-center justify-center shrink-0
+            w-4 h-4 rounded text-[9px] font-bold leading-none
             transition-colors duration-150
             ${req.sent
               ? 'bg-green-100 text-green-700 hover:bg-green-200 cursor-pointer'
@@ -66,8 +89,11 @@ export function OurSideChips({ inquiry, compact = false, onMarkSent, documentTyp
       {onPreviewDocuments && (
         <button
           type="button"
-          onClick={onPreviewDocuments}
-          className="inline-flex items-center justify-center shrink-0 w-5 h-5 rounded text-[10px] font-bold bg-blue-100 text-blue-700 hover:bg-blue-200 transition-colors"
+          onClick={(e) => {
+            e.stopPropagation();
+            onPreviewDocuments();
+          }}
+          className="no-compact inline-flex items-center justify-center shrink-0 w-4 h-4 rounded text-blue-600 hover:bg-blue-50 transition-colors"
           title={`Preview uploaded documents${documentTypes.length ? `: ${documentTypes.join(', ')}` : ''}`}
         >
           <Paperclip className="w-3 h-3" />

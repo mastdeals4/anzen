@@ -119,16 +119,16 @@ button {
   }
 
   /* Compact table styling — preserves 1440px+ density, tightens compact laptop/tablet/mobile,
-     and excludes print documents & rich email content */
-  table:not(.doc-print-sheet table):not(.email-content table) {
+     and excludes print documents, rich email content & Excel inquiry grid */
+  table:not(.doc-print-sheet table):not(.email-content table):not(.excel-inquiry-table) {
     @apply text-[13px] 2xl:text-sm;
   }
 
-  table:not(.doc-print-sheet table):not(.email-content table) thead th {
+  table:not(.doc-print-sheet table):not(.email-content table):not(.excel-inquiry-table) thead th {
     @apply px-2.5 py-1.5 2xl:px-4 2xl:py-2 text-[11px] 2xl:text-xs;
   }
 
-  table:not(.doc-print-sheet table):not(.email-content table) tbody td {
+  table:not(.doc-print-sheet table):not(.email-content table):not(.excel-inquiry-table) tbody td {
     @apply px-2.5 py-1.5 2xl:px-4 2xl:py-2.5 text-[13px] 2xl:text-sm;
   }
 

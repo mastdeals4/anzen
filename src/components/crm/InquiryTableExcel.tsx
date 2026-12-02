@@ -4,7 +4,7 @@ import * as XLSX from 'xlsx';
 import {
   ChevronDown, X, Mail, Phone, FileText, Calendar,
   Flame, ArrowUp, Minus, Send, MessageSquare, CheckSquare,
-  Download, FileSpreadsheet, ArrowUpDown, ArrowDown, XCircle, Plus, ChevronRight, Layers, Clock, CheckCircle2, Calculator, Search, ExternalLink, Loader, Upload
+  Download, FileSpreadsheet, ArrowUpDown, ArrowDown, XCircle, Plus, ChevronRight, Layers, Clock, CheckCircle2, Calculator, Search, ExternalLink, Loader, Upload, Edit2
 } from 'lucide-react';
 import { Modal } from '../Modal';
 import { ResponsiveFilterBar } from '../ui/ResponsiveFilterBar';
@@ -162,6 +162,7 @@ interface InquiryTableProps {
   onRefresh: () => void;
   canManage: boolean;
   onAddInquiry?: () => void;
+  onEditInquiry?: (inquiry: Inquiry) => void;
   onOpenDrawer?: (inquiry: Inquiry) => void;
   onOpenCustomer?: (customerId: string) => void;
 }
@@ -171,6 +172,7 @@ export function InquiryTableExcel({
   onRefresh,
   canManage,
   onAddInquiry,
+  onEditInquiry,
   onOpenDrawer,
   onOpenCustomer,
 }: InquiryTableProps) {
@@ -277,15 +279,15 @@ export function InquiryTableExcel({
     aceerp_no: 90,
     purchase_price: 78,
     offered_price: 78,
-    our_side: 120,
-    quote_status: 104,
-    status_next: 162,
-    delivery_date: 88,
+    our_side: 108,
+    quote_status: 96,
+    status_next: 158,
+    delivery_date: 86,
     pipeline_status: 108,
     priority: 84,
     mail_subject: 140,
     remarks: 130,
-    actions: 68,
+    actions: 96,
   };
 
   const MIN_COLUMN_WIDTHS: Record<string, number> = {
@@ -300,15 +302,15 @@ export function InquiryTableExcel({
     aceerp_no: 80,
     purchase_price: 72,
     offered_price: 72,
-    our_side: 112,
-    quote_status: 96,
-    status_next: 148,
+    our_side: 96,
+    quote_status: 88,
+    status_next: 140,
     delivery_date: 84,
     pipeline_status: 96,
     priority: 76,
     mail_subject: 110,
     remarks: 100,
-    actions: 64,
+    actions: 88,
   };
 
   const [columnWidths, setColumnWidths] = useState<Record<string, number>>(DEFAULT_COLUMN_WIDTHS);
@@ -346,14 +348,16 @@ export function InquiryTableExcel({
   const [importMenuOpen, setImportMenuOpen] = useState(false);
   const [viewsMenuOpen, setViewsMenuOpen] = useState(false);
   const [moreActionsOpen, setMoreActionsOpen] = useState(false);
+  const [editingDocsInquiryId, setEditingDocsInquiryId] = useState<string | null>(null);
   const [timelineExpanded, setTimelineExpanded] = useState(false);
   const viewsMenuRef = useRef<HTMLDivElement>(null);
   const moreActionsRef = useRef<HTMLDivElement>(null);
+  const docsPopoverRef = useRef<HTMLDivElement>(null);
   const [resizing, setResizing] = useState<{ column: string; startX: number; startWidth: number } | null>(null);
   const selectedInquiry = filteredData.find(i => selectedRows.has(i.id));
 
   useEffect(() => {
-    if (!viewsMenuOpen && !moreActionsOpen) return;
+    if (!viewsMenuOpen && !moreActionsOpen && !editingDocsInquiryId) return;
     const handleOutside = (e: MouseEvent) => {
       if (viewsMenuOpen && viewsMenuRef.current && !viewsMenuRef.current.contains(e.target as Node)) {
         setViewsMenuOpen(false);
@@ -361,34 +365,13 @@ export function InquiryTableExcel({
       if (moreActionsOpen && moreActionsRef.current && !moreActionsRef.current.contains(e.target as Node)) {
         setMoreActionsOpen(false);
       }
+      if (editingDocsInquiryId && docsPopoverRef.current && !docsPopoverRef.current.contains(e.target as Node)) {
+        setEditingDocsInquiryId(null);
+      }
     };
     document.addEventListener('mousedown', handleOutside);
-    const visibleGridColumns = [
-    'checkbox',
-    ...(isColumnVisible('inquiry_number') ? ['inquiry_number'] : []),
-    ...(isColumnVisible('inquiry_date') ? ['inquiry_date'] : []),
-    ...(isColumnVisible('company_name') ? ['company_name'] : []),
-    ...(isColumnVisible('product_name') ? ['product_name'] : []),
-    ...(isColumnVisible('specification') ? ['specification'] : []),
-    ...(isColumnVisible('quantity') ? ['quantity'] : []),
-    ...(isColumnVisible('supplier_name') ? ['supplier_name'] : []),
-    ...(isColumnVisible('aceerp_no') ? ['aceerp_no'] : []),
-    ...(canSeePPrice && isColumnVisible('purchase_price') ? ['purchase_price'] : []),
-    ...(canSeeQuoteColumn && isColumnVisible('offered_price') ? ['offered_price'] : []),
-    ...(isColumnVisible('our_side') ? ['our_side'] : []),
-    ...(isColumnVisible('quote_status') ? ['quote_status'] : []),
-    ...(isColumnVisible('status_next') ? ['status_next'] : []),
-    ...(isColumnVisible('delivery_date') ? ['delivery_date'] : []),
-    ...(isColumnVisible('pipeline_status') ? ['pipeline_status'] : []),
-    ...(isColumnVisible('priority') ? ['priority'] : []),
-    ...(isColumnVisible('mail_subject') ? ['mail_subject'] : []),
-    ...(isColumnVisible('remarks') ? ['remarks'] : []),
-    ...(isColumnVisible('actions') ? ['actions'] : []),
-  ];
-  const totalGridWidth = visibleGridColumns.reduce((sum, col) => sum + (columnWidths[col] ?? 80), 0);
-
-  return () => document.removeEventListener('mousedown', handleOutside);
-  }, [viewsMenuOpen, moreActionsOpen]);
+    return () => document.removeEventListener('mousedown', handleOutside);
+  }, [viewsMenuOpen, moreActionsOpen, editingDocsInquiryId]);
 
   const priorityOptions = [
     { value: 'urgent', label: 'Urgent', icon: <Flame className="w-3 h-3 text-red-600" /> },
@@ -417,31 +400,7 @@ export function InquiryTableExcel({
         console.error('Error loading CRM customers for grid dropdown:', err);
       }
     })();
-    const visibleGridColumns = [
-    'checkbox',
-    ...(isColumnVisible('inquiry_number') ? ['inquiry_number'] : []),
-    ...(isColumnVisible('inquiry_date') ? ['inquiry_date'] : []),
-    ...(isColumnVisible('company_name') ? ['company_name'] : []),
-    ...(isColumnVisible('product_name') ? ['product_name'] : []),
-    ...(isColumnVisible('specification') ? ['specification'] : []),
-    ...(isColumnVisible('quantity') ? ['quantity'] : []),
-    ...(isColumnVisible('supplier_name') ? ['supplier_name'] : []),
-    ...(isColumnVisible('aceerp_no') ? ['aceerp_no'] : []),
-    ...(canSeePPrice && isColumnVisible('purchase_price') ? ['purchase_price'] : []),
-    ...(canSeeQuoteColumn && isColumnVisible('offered_price') ? ['offered_price'] : []),
-    ...(isColumnVisible('our_side') ? ['our_side'] : []),
-    ...(isColumnVisible('quote_status') ? ['quote_status'] : []),
-    ...(isColumnVisible('status_next') ? ['status_next'] : []),
-    ...(isColumnVisible('delivery_date') ? ['delivery_date'] : []),
-    ...(isColumnVisible('pipeline_status') ? ['pipeline_status'] : []),
-    ...(isColumnVisible('priority') ? ['priority'] : []),
-    ...(isColumnVisible('mail_subject') ? ['mail_subject'] : []),
-    ...(isColumnVisible('remarks') ? ['remarks'] : []),
-    ...(isColumnVisible('actions') ? ['actions'] : []),
-  ];
-  const totalGridWidth = visibleGridColumns.reduce((sum, col) => sum + (columnWidths[col] ?? 80), 0);
-
-  return () => {
+return () => {
       mounted = false;
     };
   }, []);
@@ -500,31 +459,7 @@ export function InquiryTableExcel({
       }
     }
     document.addEventListener('mousedown', handleClickOutside);
-    const visibleGridColumns = [
-    'checkbox',
-    ...(isColumnVisible('inquiry_number') ? ['inquiry_number'] : []),
-    ...(isColumnVisible('inquiry_date') ? ['inquiry_date'] : []),
-    ...(isColumnVisible('company_name') ? ['company_name'] : []),
-    ...(isColumnVisible('product_name') ? ['product_name'] : []),
-    ...(isColumnVisible('specification') ? ['specification'] : []),
-    ...(isColumnVisible('quantity') ? ['quantity'] : []),
-    ...(isColumnVisible('supplier_name') ? ['supplier_name'] : []),
-    ...(isColumnVisible('aceerp_no') ? ['aceerp_no'] : []),
-    ...(canSeePPrice && isColumnVisible('purchase_price') ? ['purchase_price'] : []),
-    ...(canSeeQuoteColumn && isColumnVisible('offered_price') ? ['offered_price'] : []),
-    ...(isColumnVisible('our_side') ? ['our_side'] : []),
-    ...(isColumnVisible('quote_status') ? ['quote_status'] : []),
-    ...(isColumnVisible('status_next') ? ['status_next'] : []),
-    ...(isColumnVisible('delivery_date') ? ['delivery_date'] : []),
-    ...(isColumnVisible('pipeline_status') ? ['pipeline_status'] : []),
-    ...(isColumnVisible('priority') ? ['priority'] : []),
-    ...(isColumnVisible('mail_subject') ? ['mail_subject'] : []),
-    ...(isColumnVisible('remarks') ? ['remarks'] : []),
-    ...(isColumnVisible('actions') ? ['actions'] : []),
-  ];
-  const totalGridWidth = visibleGridColumns.reduce((sum, col) => sum + (columnWidths[col] ?? 80), 0);
-
-  return () => document.removeEventListener('mousedown', handleClickOutside);
+return () => document.removeEventListener('mousedown', handleClickOutside);
   }, []);
 
   useEffect(() => {
@@ -543,31 +478,7 @@ export function InquiryTableExcel({
     if (resizing) {
       document.addEventListener('mousemove', handleMouseMove);
       document.addEventListener('mouseup', handleMouseUp);
-      const visibleGridColumns = [
-    'checkbox',
-    ...(isColumnVisible('inquiry_number') ? ['inquiry_number'] : []),
-    ...(isColumnVisible('inquiry_date') ? ['inquiry_date'] : []),
-    ...(isColumnVisible('company_name') ? ['company_name'] : []),
-    ...(isColumnVisible('product_name') ? ['product_name'] : []),
-    ...(isColumnVisible('specification') ? ['specification'] : []),
-    ...(isColumnVisible('quantity') ? ['quantity'] : []),
-    ...(isColumnVisible('supplier_name') ? ['supplier_name'] : []),
-    ...(isColumnVisible('aceerp_no') ? ['aceerp_no'] : []),
-    ...(canSeePPrice && isColumnVisible('purchase_price') ? ['purchase_price'] : []),
-    ...(canSeeQuoteColumn && isColumnVisible('offered_price') ? ['offered_price'] : []),
-    ...(isColumnVisible('our_side') ? ['our_side'] : []),
-    ...(isColumnVisible('quote_status') ? ['quote_status'] : []),
-    ...(isColumnVisible('status_next') ? ['status_next'] : []),
-    ...(isColumnVisible('delivery_date') ? ['delivery_date'] : []),
-    ...(isColumnVisible('pipeline_status') ? ['pipeline_status'] : []),
-    ...(isColumnVisible('priority') ? ['priority'] : []),
-    ...(isColumnVisible('mail_subject') ? ['mail_subject'] : []),
-    ...(isColumnVisible('remarks') ? ['remarks'] : []),
-    ...(isColumnVisible('actions') ? ['actions'] : []),
-  ];
-  const totalGridWidth = visibleGridColumns.reduce((sum, col) => sum + (columnWidths[col] ?? 80), 0);
-
-  return () => {
+return () => {
         document.removeEventListener('mousemove', handleMouseMove);
         document.removeEventListener('mouseup', handleMouseUp);
       };
@@ -613,31 +524,7 @@ export function InquiryTableExcel({
     className?: string;
   }) => {
     if (columnVisibility[column] === false) return null;
-    const visibleGridColumns = [
-    'checkbox',
-    ...(isColumnVisible('inquiry_number') ? ['inquiry_number'] : []),
-    ...(isColumnVisible('inquiry_date') ? ['inquiry_date'] : []),
-    ...(isColumnVisible('company_name') ? ['company_name'] : []),
-    ...(isColumnVisible('product_name') ? ['product_name'] : []),
-    ...(isColumnVisible('specification') ? ['specification'] : []),
-    ...(isColumnVisible('quantity') ? ['quantity'] : []),
-    ...(isColumnVisible('supplier_name') ? ['supplier_name'] : []),
-    ...(isColumnVisible('aceerp_no') ? ['aceerp_no'] : []),
-    ...(canSeePPrice && isColumnVisible('purchase_price') ? ['purchase_price'] : []),
-    ...(canSeeQuoteColumn && isColumnVisible('offered_price') ? ['offered_price'] : []),
-    ...(isColumnVisible('our_side') ? ['our_side'] : []),
-    ...(isColumnVisible('quote_status') ? ['quote_status'] : []),
-    ...(isColumnVisible('status_next') ? ['status_next'] : []),
-    ...(isColumnVisible('delivery_date') ? ['delivery_date'] : []),
-    ...(isColumnVisible('pipeline_status') ? ['pipeline_status'] : []),
-    ...(isColumnVisible('priority') ? ['priority'] : []),
-    ...(isColumnVisible('mail_subject') ? ['mail_subject'] : []),
-    ...(isColumnVisible('remarks') ? ['remarks'] : []),
-    ...(isColumnVisible('actions') ? ['actions'] : []),
-  ];
-  const totalGridWidth = visibleGridColumns.reduce((sum, col) => sum + (columnWidths[col] ?? 80), 0);
-
-  return (
+return (
     <th
       style={{ width: columnWidths[column] }}
       className={`relative px-1.5 py-1.5 text-left text-[11px] font-semibold text-gray-700 border-r border-gray-300 ${sortable ? 'cursor-pointer hover:bg-gray-100 select-none' : ''} ${className}`}
@@ -2369,31 +2256,7 @@ export function InquiryTableExcel({
     const errMsg = cellErrors[cellKey];
 
     if (isEditing) {
-      const visibleGridColumns = [
-    'checkbox',
-    ...(isColumnVisible('inquiry_number') ? ['inquiry_number'] : []),
-    ...(isColumnVisible('inquiry_date') ? ['inquiry_date'] : []),
-    ...(isColumnVisible('company_name') ? ['company_name'] : []),
-    ...(isColumnVisible('product_name') ? ['product_name'] : []),
-    ...(isColumnVisible('specification') ? ['specification'] : []),
-    ...(isColumnVisible('quantity') ? ['quantity'] : []),
-    ...(isColumnVisible('supplier_name') ? ['supplier_name'] : []),
-    ...(isColumnVisible('aceerp_no') ? ['aceerp_no'] : []),
-    ...(canSeePPrice && isColumnVisible('purchase_price') ? ['purchase_price'] : []),
-    ...(canSeeQuoteColumn && isColumnVisible('offered_price') ? ['offered_price'] : []),
-    ...(isColumnVisible('our_side') ? ['our_side'] : []),
-    ...(isColumnVisible('quote_status') ? ['quote_status'] : []),
-    ...(isColumnVisible('status_next') ? ['status_next'] : []),
-    ...(isColumnVisible('delivery_date') ? ['delivery_date'] : []),
-    ...(isColumnVisible('pipeline_status') ? ['pipeline_status'] : []),
-    ...(isColumnVisible('priority') ? ['priority'] : []),
-    ...(isColumnVisible('mail_subject') ? ['mail_subject'] : []),
-    ...(isColumnVisible('remarks') ? ['remarks'] : []),
-    ...(isColumnVisible('actions') ? ['actions'] : []),
-  ];
-  const totalGridWidth = visibleGridColumns.reduce((sum, col) => sum + (columnWidths[col] ?? 80), 0);
-
-  return (
+return (
         <input
           name="value"
           aria-label={fieldName}
@@ -2427,31 +2290,7 @@ export function InquiryTableExcel({
       );
     }
 
-    const visibleGridColumns = [
-    'checkbox',
-    ...(isColumnVisible('inquiry_number') ? ['inquiry_number'] : []),
-    ...(isColumnVisible('inquiry_date') ? ['inquiry_date'] : []),
-    ...(isColumnVisible('company_name') ? ['company_name'] : []),
-    ...(isColumnVisible('product_name') ? ['product_name'] : []),
-    ...(isColumnVisible('specification') ? ['specification'] : []),
-    ...(isColumnVisible('quantity') ? ['quantity'] : []),
-    ...(isColumnVisible('supplier_name') ? ['supplier_name'] : []),
-    ...(isColumnVisible('aceerp_no') ? ['aceerp_no'] : []),
-    ...(canSeePPrice && isColumnVisible('purchase_price') ? ['purchase_price'] : []),
-    ...(canSeeQuoteColumn && isColumnVisible('offered_price') ? ['offered_price'] : []),
-    ...(isColumnVisible('our_side') ? ['our_side'] : []),
-    ...(isColumnVisible('quote_status') ? ['quote_status'] : []),
-    ...(isColumnVisible('status_next') ? ['status_next'] : []),
-    ...(isColumnVisible('delivery_date') ? ['delivery_date'] : []),
-    ...(isColumnVisible('pipeline_status') ? ['pipeline_status'] : []),
-    ...(isColumnVisible('priority') ? ['priority'] : []),
-    ...(isColumnVisible('mail_subject') ? ['mail_subject'] : []),
-    ...(isColumnVisible('remarks') ? ['remarks'] : []),
-    ...(isColumnVisible('actions') ? ['actions'] : []),
-  ];
-  const totalGridWidth = visibleGridColumns.reduce((sum, col) => sum + (columnWidths[col] ?? 80), 0);
-
-  return (
+return (
       <div
         ref={(el) => {
           if (el) cellNodeRefs.current.set(cellKey, el);
@@ -2562,7 +2401,7 @@ export function InquiryTableExcel({
   ];
   const totalGridWidth = visibleGridColumns.reduce((sum, col) => sum + (columnWidths[col] ?? 80), 0);
 
-  return (
+return (
     <div className="space-y-1.5">
       {/* Compact Excel Toolbar — Actions, Group by Customer, Views Dropdown, Autosave & Count */}
       <div className="flex flex-wrap items-center justify-between gap-1.5">
@@ -2837,31 +2676,7 @@ export function InquiryTableExcel({
       {selectedRows.size > 0 && canManage && selectedInquiry && (() => {
         const allHaveAceRef = filteredData.filter(i => selectedRows.has(i.id)).every(i => !!i.aceerp_no);
         const btn = 'inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded border transition whitespace-nowrap';
-        const visibleGridColumns = [
-    'checkbox',
-    ...(isColumnVisible('inquiry_number') ? ['inquiry_number'] : []),
-    ...(isColumnVisible('inquiry_date') ? ['inquiry_date'] : []),
-    ...(isColumnVisible('company_name') ? ['company_name'] : []),
-    ...(isColumnVisible('product_name') ? ['product_name'] : []),
-    ...(isColumnVisible('specification') ? ['specification'] : []),
-    ...(isColumnVisible('quantity') ? ['quantity'] : []),
-    ...(isColumnVisible('supplier_name') ? ['supplier_name'] : []),
-    ...(isColumnVisible('aceerp_no') ? ['aceerp_no'] : []),
-    ...(canSeePPrice && isColumnVisible('purchase_price') ? ['purchase_price'] : []),
-    ...(canSeeQuoteColumn && isColumnVisible('offered_price') ? ['offered_price'] : []),
-    ...(isColumnVisible('our_side') ? ['our_side'] : []),
-    ...(isColumnVisible('quote_status') ? ['quote_status'] : []),
-    ...(isColumnVisible('status_next') ? ['status_next'] : []),
-    ...(isColumnVisible('delivery_date') ? ['delivery_date'] : []),
-    ...(isColumnVisible('pipeline_status') ? ['pipeline_status'] : []),
-    ...(isColumnVisible('priority') ? ['priority'] : []),
-    ...(isColumnVisible('mail_subject') ? ['mail_subject'] : []),
-    ...(isColumnVisible('remarks') ? ['remarks'] : []),
-    ...(isColumnVisible('actions') ? ['actions'] : []),
-  ];
-  const totalGridWidth = visibleGridColumns.reduce((sum, col) => sum + (columnWidths[col] ?? 80), 0);
-
-  return (
+return (
           <div className="bg-blue-50/90 border border-blue-200 rounded-md px-2 py-1 flex items-center gap-2 flex-wrap">
             <span className="text-[11px] text-blue-900 font-medium">
               <span className="inline-flex items-center px-1.5 py-0.2 rounded bg-blue-600 text-white text-[10px] font-semibold mr-1.5">
@@ -3071,31 +2886,7 @@ export function InquiryTableExcel({
               });
             };
 
-            const visibleGridColumns = [
-    'checkbox',
-    ...(isColumnVisible('inquiry_number') ? ['inquiry_number'] : []),
-    ...(isColumnVisible('inquiry_date') ? ['inquiry_date'] : []),
-    ...(isColumnVisible('company_name') ? ['company_name'] : []),
-    ...(isColumnVisible('product_name') ? ['product_name'] : []),
-    ...(isColumnVisible('specification') ? ['specification'] : []),
-    ...(isColumnVisible('quantity') ? ['quantity'] : []),
-    ...(isColumnVisible('supplier_name') ? ['supplier_name'] : []),
-    ...(isColumnVisible('aceerp_no') ? ['aceerp_no'] : []),
-    ...(canSeePPrice && isColumnVisible('purchase_price') ? ['purchase_price'] : []),
-    ...(canSeeQuoteColumn && isColumnVisible('offered_price') ? ['offered_price'] : []),
-    ...(isColumnVisible('our_side') ? ['our_side'] : []),
-    ...(isColumnVisible('quote_status') ? ['quote_status'] : []),
-    ...(isColumnVisible('status_next') ? ['status_next'] : []),
-    ...(isColumnVisible('delivery_date') ? ['delivery_date'] : []),
-    ...(isColumnVisible('pipeline_status') ? ['pipeline_status'] : []),
-    ...(isColumnVisible('priority') ? ['priority'] : []),
-    ...(isColumnVisible('mail_subject') ? ['mail_subject'] : []),
-    ...(isColumnVisible('remarks') ? ['remarks'] : []),
-    ...(isColumnVisible('actions') ? ['actions'] : []),
-  ];
-  const totalGridWidth = visibleGridColumns.reduce((sum, col) => sum + (columnWidths[col] ?? 80), 0);
-
-  return (
+return (
               <div
                 key={inquiry.id}
                 className="bg-white rounded-xl border border-gray-200 shadow-2xs p-2.5 space-y-1.5"
@@ -3201,7 +2992,7 @@ export function InquiryTableExcel({
       <div className="hidden lg:block bg-white rounded-lg shadow overflow-hidden border border-gray-200 min-w-0">
         <div className="overflow-x-auto overflow-y-auto" style={{ maxHeight: 'calc(100vh - 185px)' }}>
           <table
-            className="text-xs border-collapse table-fixed"
+            className="excel-inquiry-table text-xs border-collapse table-fixed"
             style={{
               tableLayout: 'fixed',
               width: `${totalGridWidth}px`,
@@ -3256,31 +3047,7 @@ export function InquiryTableExcel({
                       <div className="p-2 max-h-64 overflow-y-auto">
                         {getUniqueValues('company_name').map(company => {
                           const isSelected = filters.find(f => f.column === 'company_name')?.values.includes(String(company));
-                          const visibleGridColumns = [
-    'checkbox',
-    ...(isColumnVisible('inquiry_number') ? ['inquiry_number'] : []),
-    ...(isColumnVisible('inquiry_date') ? ['inquiry_date'] : []),
-    ...(isColumnVisible('company_name') ? ['company_name'] : []),
-    ...(isColumnVisible('product_name') ? ['product_name'] : []),
-    ...(isColumnVisible('specification') ? ['specification'] : []),
-    ...(isColumnVisible('quantity') ? ['quantity'] : []),
-    ...(isColumnVisible('supplier_name') ? ['supplier_name'] : []),
-    ...(isColumnVisible('aceerp_no') ? ['aceerp_no'] : []),
-    ...(canSeePPrice && isColumnVisible('purchase_price') ? ['purchase_price'] : []),
-    ...(canSeeQuoteColumn && isColumnVisible('offered_price') ? ['offered_price'] : []),
-    ...(isColumnVisible('our_side') ? ['our_side'] : []),
-    ...(isColumnVisible('quote_status') ? ['quote_status'] : []),
-    ...(isColumnVisible('status_next') ? ['status_next'] : []),
-    ...(isColumnVisible('delivery_date') ? ['delivery_date'] : []),
-    ...(isColumnVisible('pipeline_status') ? ['pipeline_status'] : []),
-    ...(isColumnVisible('priority') ? ['priority'] : []),
-    ...(isColumnVisible('mail_subject') ? ['mail_subject'] : []),
-    ...(isColumnVisible('remarks') ? ['remarks'] : []),
-    ...(isColumnVisible('actions') ? ['actions'] : []),
-  ];
-  const totalGridWidth = visibleGridColumns.reduce((sum, col) => sum + (columnWidths[col] ?? 80), 0);
-
-  return (
+return (
                             <label key={String(company)} className="flex items-center gap-2 p-1.5 hover:bg-gray-50 rounded cursor-pointer">
                               <input name="checkbox" aria-label="Checkbox"
                                 type="checkbox"
@@ -3334,31 +3101,7 @@ export function InquiryTableExcel({
                       <div className="p-2 max-h-64 overflow-y-auto">
                         {getUniqueValues('aceerp_no').map(aceVal => {
                           const isSelected = filters.find(f => f.column === 'aceerp_no')?.values.includes(String(aceVal));
-                          const visibleGridColumns = [
-    'checkbox',
-    ...(isColumnVisible('inquiry_number') ? ['inquiry_number'] : []),
-    ...(isColumnVisible('inquiry_date') ? ['inquiry_date'] : []),
-    ...(isColumnVisible('company_name') ? ['company_name'] : []),
-    ...(isColumnVisible('product_name') ? ['product_name'] : []),
-    ...(isColumnVisible('specification') ? ['specification'] : []),
-    ...(isColumnVisible('quantity') ? ['quantity'] : []),
-    ...(isColumnVisible('supplier_name') ? ['supplier_name'] : []),
-    ...(isColumnVisible('aceerp_no') ? ['aceerp_no'] : []),
-    ...(canSeePPrice && isColumnVisible('purchase_price') ? ['purchase_price'] : []),
-    ...(canSeeQuoteColumn && isColumnVisible('offered_price') ? ['offered_price'] : []),
-    ...(isColumnVisible('our_side') ? ['our_side'] : []),
-    ...(isColumnVisible('quote_status') ? ['quote_status'] : []),
-    ...(isColumnVisible('status_next') ? ['status_next'] : []),
-    ...(isColumnVisible('delivery_date') ? ['delivery_date'] : []),
-    ...(isColumnVisible('pipeline_status') ? ['pipeline_status'] : []),
-    ...(isColumnVisible('priority') ? ['priority'] : []),
-    ...(isColumnVisible('mail_subject') ? ['mail_subject'] : []),
-    ...(isColumnVisible('remarks') ? ['remarks'] : []),
-    ...(isColumnVisible('actions') ? ['actions'] : []),
-  ];
-  const totalGridWidth = visibleGridColumns.reduce((sum, col) => sum + (columnWidths[col] ?? 80), 0);
-
-  return (
+return (
                             <label key={String(aceVal)} className="flex items-center gap-2 p-1.5 hover:bg-gray-50 rounded cursor-pointer">
                               <input
                                 type="checkbox"
@@ -3535,31 +3278,7 @@ export function InquiryTableExcel({
                       <div className="p-2 max-h-64 overflow-y-auto">
                         {pipelineStatusOptions.map(option => {
                           const isSelected = filters.find(f => f.column === 'pipeline_status')?.values.includes(option.value);
-                          const visibleGridColumns = [
-    'checkbox',
-    ...(isColumnVisible('inquiry_number') ? ['inquiry_number'] : []),
-    ...(isColumnVisible('inquiry_date') ? ['inquiry_date'] : []),
-    ...(isColumnVisible('company_name') ? ['company_name'] : []),
-    ...(isColumnVisible('product_name') ? ['product_name'] : []),
-    ...(isColumnVisible('specification') ? ['specification'] : []),
-    ...(isColumnVisible('quantity') ? ['quantity'] : []),
-    ...(isColumnVisible('supplier_name') ? ['supplier_name'] : []),
-    ...(isColumnVisible('aceerp_no') ? ['aceerp_no'] : []),
-    ...(canSeePPrice && isColumnVisible('purchase_price') ? ['purchase_price'] : []),
-    ...(canSeeQuoteColumn && isColumnVisible('offered_price') ? ['offered_price'] : []),
-    ...(isColumnVisible('our_side') ? ['our_side'] : []),
-    ...(isColumnVisible('quote_status') ? ['quote_status'] : []),
-    ...(isColumnVisible('status_next') ? ['status_next'] : []),
-    ...(isColumnVisible('delivery_date') ? ['delivery_date'] : []),
-    ...(isColumnVisible('pipeline_status') ? ['pipeline_status'] : []),
-    ...(isColumnVisible('priority') ? ['priority'] : []),
-    ...(isColumnVisible('mail_subject') ? ['mail_subject'] : []),
-    ...(isColumnVisible('remarks') ? ['remarks'] : []),
-    ...(isColumnVisible('actions') ? ['actions'] : []),
-  ];
-  const totalGridWidth = visibleGridColumns.reduce((sum, col) => sum + (columnWidths[col] ?? 80), 0);
-
-  return (
+return (
                             <label key={option.value} className="flex items-center gap-2 p-1.5 hover:bg-gray-50 rounded cursor-pointer">
                               <input name="checkbox" aria-label="Checkbox"
                                 type="checkbox"
@@ -3604,31 +3323,7 @@ export function InquiryTableExcel({
                       <div className="p-2">
                         {priorityOptions.map(option => {
                           const isSelected = filters.find(f => f.column === 'priority')?.values.includes(option.value);
-                          const visibleGridColumns = [
-    'checkbox',
-    ...(isColumnVisible('inquiry_number') ? ['inquiry_number'] : []),
-    ...(isColumnVisible('inquiry_date') ? ['inquiry_date'] : []),
-    ...(isColumnVisible('company_name') ? ['company_name'] : []),
-    ...(isColumnVisible('product_name') ? ['product_name'] : []),
-    ...(isColumnVisible('specification') ? ['specification'] : []),
-    ...(isColumnVisible('quantity') ? ['quantity'] : []),
-    ...(isColumnVisible('supplier_name') ? ['supplier_name'] : []),
-    ...(isColumnVisible('aceerp_no') ? ['aceerp_no'] : []),
-    ...(canSeePPrice && isColumnVisible('purchase_price') ? ['purchase_price'] : []),
-    ...(canSeeQuoteColumn && isColumnVisible('offered_price') ? ['offered_price'] : []),
-    ...(isColumnVisible('our_side') ? ['our_side'] : []),
-    ...(isColumnVisible('quote_status') ? ['quote_status'] : []),
-    ...(isColumnVisible('status_next') ? ['status_next'] : []),
-    ...(isColumnVisible('delivery_date') ? ['delivery_date'] : []),
-    ...(isColumnVisible('pipeline_status') ? ['pipeline_status'] : []),
-    ...(isColumnVisible('priority') ? ['priority'] : []),
-    ...(isColumnVisible('mail_subject') ? ['mail_subject'] : []),
-    ...(isColumnVisible('remarks') ? ['remarks'] : []),
-    ...(isColumnVisible('actions') ? ['actions'] : []),
-  ];
-  const totalGridWidth = visibleGridColumns.reduce((sum, col) => sum + (columnWidths[col] ?? 80), 0);
-
-  return (
+return (
                             <label key={option.value} className="flex items-center gap-2 p-1.5 hover:bg-gray-50 rounded cursor-pointer">
                               <input name="checkbox" aria-label="Checkbox"
                                 type="checkbox"
@@ -3685,31 +3380,7 @@ export function InquiryTableExcel({
                         return next;
                       });
                     };
-                    const visibleGridColumns = [
-    'checkbox',
-    ...(isColumnVisible('inquiry_number') ? ['inquiry_number'] : []),
-    ...(isColumnVisible('inquiry_date') ? ['inquiry_date'] : []),
-    ...(isColumnVisible('company_name') ? ['company_name'] : []),
-    ...(isColumnVisible('product_name') ? ['product_name'] : []),
-    ...(isColumnVisible('specification') ? ['specification'] : []),
-    ...(isColumnVisible('quantity') ? ['quantity'] : []),
-    ...(isColumnVisible('supplier_name') ? ['supplier_name'] : []),
-    ...(isColumnVisible('aceerp_no') ? ['aceerp_no'] : []),
-    ...(canSeePPrice && isColumnVisible('purchase_price') ? ['purchase_price'] : []),
-    ...(canSeeQuoteColumn && isColumnVisible('offered_price') ? ['offered_price'] : []),
-    ...(isColumnVisible('our_side') ? ['our_side'] : []),
-    ...(isColumnVisible('quote_status') ? ['quote_status'] : []),
-    ...(isColumnVisible('status_next') ? ['status_next'] : []),
-    ...(isColumnVisible('delivery_date') ? ['delivery_date'] : []),
-    ...(isColumnVisible('pipeline_status') ? ['pipeline_status'] : []),
-    ...(isColumnVisible('priority') ? ['priority'] : []),
-    ...(isColumnVisible('mail_subject') ? ['mail_subject'] : []),
-    ...(isColumnVisible('remarks') ? ['remarks'] : []),
-    ...(isColumnVisible('actions') ? ['actions'] : []),
-  ];
-  const totalGridWidth = visibleGridColumns.reduce((sum, col) => sum + (columnWidths[col] ?? 80), 0);
-
-  return (
+return (
                       <tr
                         key={entry.groupKey}
                         className="bg-slate-100/80 border-b border-gray-300 hover:bg-slate-200/60 transition"
@@ -3762,38 +3433,14 @@ export function InquiryTableExcel({
                     );
                   }
                   const inquiry = entry.inquiry;
-                  const visibleGridColumns = [
-    'checkbox',
-    ...(isColumnVisible('inquiry_number') ? ['inquiry_number'] : []),
-    ...(isColumnVisible('inquiry_date') ? ['inquiry_date'] : []),
-    ...(isColumnVisible('company_name') ? ['company_name'] : []),
-    ...(isColumnVisible('product_name') ? ['product_name'] : []),
-    ...(isColumnVisible('specification') ? ['specification'] : []),
-    ...(isColumnVisible('quantity') ? ['quantity'] : []),
-    ...(isColumnVisible('supplier_name') ? ['supplier_name'] : []),
-    ...(isColumnVisible('aceerp_no') ? ['aceerp_no'] : []),
-    ...(canSeePPrice && isColumnVisible('purchase_price') ? ['purchase_price'] : []),
-    ...(canSeeQuoteColumn && isColumnVisible('offered_price') ? ['offered_price'] : []),
-    ...(isColumnVisible('our_side') ? ['our_side'] : []),
-    ...(isColumnVisible('quote_status') ? ['quote_status'] : []),
-    ...(isColumnVisible('status_next') ? ['status_next'] : []),
-    ...(isColumnVisible('delivery_date') ? ['delivery_date'] : []),
-    ...(isColumnVisible('pipeline_status') ? ['pipeline_status'] : []),
-    ...(isColumnVisible('priority') ? ['priority'] : []),
-    ...(isColumnVisible('mail_subject') ? ['mail_subject'] : []),
-    ...(isColumnVisible('remarks') ? ['remarks'] : []),
-    ...(isColumnVisible('actions') ? ['actions'] : []),
-  ];
-  const totalGridWidth = visibleGridColumns.reduce((sum, col) => sum + (columnWidths[col] ?? 80), 0);
-
-  return (
+return (
                   <React.Fragment key={inquiry.id}>
                   <tr
                     className={`border-b border-gray-200 hover:bg-blue-50/50 transition ${
                       selectedRows.has(inquiry.id) ? 'bg-blue-100' : entry.isChild ? 'bg-slate-50/40' : ''
                     }`}
                   >
-                    <td className="px-1 py-1 text-center border-r border-gray-200 align-middle overflow-hidden">
+                    <td className="px-0.5 py-1 text-center border-r border-gray-200 align-middle overflow-hidden">
                       <input name="selected" aria-label="Select item"
                         type="checkbox"
                         checked={selectedRows.has(inquiry.id)}
@@ -3802,7 +3449,7 @@ export function InquiryTableExcel({
                       />
                     </td>
 
-                    <td className="px-1.5 py-1 border-r border-gray-200 font-medium text-blue-600 align-middle overflow-hidden">
+                    <td className="px-1.5 py-1 border-r border-gray-200 align-middle overflow-hidden">
                       <div className="flex flex-col items-start gap-0.5 min-w-0">
                         <div className="flex items-center gap-1 whitespace-nowrap">
                           {inquiry.has_items && (
@@ -3812,7 +3459,7 @@ export function InquiryTableExcel({
                                 e.stopPropagation();
                                 void toggleRowExpansion(inquiry.id);
                               }}
-                              className="hover:bg-blue-100 rounded p-0.5 transition shrink-0"
+                              className="no-compact hover:bg-blue-100 rounded p-0.5 transition shrink-0"
                               title={expandedRows.has(inquiry.id) ? "Collapse products" : "Expand products"}
                             >
                               {expandedRows.has(inquiry.id) ? (
@@ -3825,22 +3472,22 @@ export function InquiryTableExcel({
                           <button
                             type="button"
                             onClick={() => onOpenDrawer?.(inquiry)}
-                            className="text-[11px] font-semibold leading-tight hover:underline text-blue-600 text-left whitespace-nowrap p-0"
+                            className="no-compact text-[11px] font-normal leading-tight text-slate-700 hover:text-blue-600 hover:underline text-left whitespace-nowrap p-0"
                             title="Click to view full inquiry details"
                           >
                             {inquiry.inquiry_number}
                           </button>
                         </div>
                         {inquiry.price_ready && !isQuotationSent(inquiry) && (
-                          <span className="inline-flex items-center gap-0.5 text-[9px] font-semibold text-green-700 bg-green-100 px-1.5 py-0.2 rounded-full whitespace-nowrap" title="Final price ready — quote can be sent to customer">
-                            <CheckCircle2 className="w-2.5 h-2.5" /> Price Ready
+                          <span className="text-[10px] font-medium text-emerald-700 whitespace-nowrap leading-tight" title="Final price ready — quote can be sent to customer">
+                            Price Ready
                           </span>
                         )}
                       </div>
                     </td>
 
                     {isColumnVisible('inquiry_date') && (
-                      <td className={`px-1.5 py-1 border-r border-gray-200 text-gray-600 whitespace-nowrap align-middle overflow-hidden ${getCellChromeClass(inquiry.id, 'inquiry_date')}`}>
+                      <td className={`px-1.5 py-1 border-r border-gray-200 text-left text-[11px] text-gray-600 whitespace-nowrap align-middle overflow-hidden ${getCellChromeClass(inquiry.id, 'inquiry_date')}`}>
                         {renderExcelTextCell(
                           inquiry,
                           'inquiry_date',
@@ -3849,7 +3496,7 @@ export function InquiryTableExcel({
                             month: 'short',
                             year: 'numeric',
                           }),
-                          { inputType: 'date', className: 'text-xs' }
+                          { inputType: 'date', className: 'text-[11px] px-0 text-left' }
                         )}
                       </td>
                     )}
@@ -4022,31 +3669,7 @@ export function InquiryTableExcel({
                             return <span className="px-1 py-0.5 text-[11px] text-gray-400 italic">Restricted</span>;
                           }
                           if (!canManage || isSalesRole) {
-                            const visibleGridColumns = [
-    'checkbox',
-    ...(isColumnVisible('inquiry_number') ? ['inquiry_number'] : []),
-    ...(isColumnVisible('inquiry_date') ? ['inquiry_date'] : []),
-    ...(isColumnVisible('company_name') ? ['company_name'] : []),
-    ...(isColumnVisible('product_name') ? ['product_name'] : []),
-    ...(isColumnVisible('specification') ? ['specification'] : []),
-    ...(isColumnVisible('quantity') ? ['quantity'] : []),
-    ...(isColumnVisible('supplier_name') ? ['supplier_name'] : []),
-    ...(isColumnVisible('aceerp_no') ? ['aceerp_no'] : []),
-    ...(canSeePPrice && isColumnVisible('purchase_price') ? ['purchase_price'] : []),
-    ...(canSeeQuoteColumn && isColumnVisible('offered_price') ? ['offered_price'] : []),
-    ...(isColumnVisible('our_side') ? ['our_side'] : []),
-    ...(isColumnVisible('quote_status') ? ['quote_status'] : []),
-    ...(isColumnVisible('status_next') ? ['status_next'] : []),
-    ...(isColumnVisible('delivery_date') ? ['delivery_date'] : []),
-    ...(isColumnVisible('pipeline_status') ? ['pipeline_status'] : []),
-    ...(isColumnVisible('priority') ? ['priority'] : []),
-    ...(isColumnVisible('mail_subject') ? ['mail_subject'] : []),
-    ...(isColumnVisible('remarks') ? ['remarks'] : []),
-    ...(isColumnVisible('actions') ? ['actions'] : []),
-  ];
-  const totalGridWidth = visibleGridColumns.reduce((sum, col) => sum + (columnWidths[col] ?? 80), 0);
-
-  return (
+return (
                               <div className="px-1 py-0.5 text-[11px]">
                                 {inquiry.offered_price
                                   ? `$${inquiry.offered_price.toLocaleString('en-US', { minimumFractionDigits: 2 })}`
@@ -4066,49 +3689,98 @@ export function InquiryTableExcel({
                       </td>
                     )}
 
-                    {/* Requirements / Documents / Our Side */}
-                    {isColumnVisible('our_side') && <td className="px-1.5 py-1 border-r border-gray-200 align-middle">
-                      <div className="flex items-center justify-center">
-                        <OurSideChips
-                          inquiry={inquiry}
-                          onMarkSent={canManage ? (type) => markRequirementSent(inquiry, type) : undefined}
-                          documentTypes={getInquiryDocTypeLabels(inquiry)}
-                          onPreviewDocuments={getInquiryDocs(inquiry.id).length > 0 ? () => openDocumentPreview(inquiry) : undefined}
-                        />
-                      </div>
-                    </td>}
+                    {/* Requirements / Documents / Our Side (directly editable) */}
+                    {isColumnVisible('our_side') && (
+                      <td className="px-1.5 py-1 border-r border-gray-200 align-middle relative">
+                        <div className="flex items-center justify-between gap-1">
+                          <OurSideChips
+                            inquiry={inquiry}
+                            onMarkSent={canManage ? (type) => markRequirementSent(inquiry, type) : undefined}
+                            onEditRequirements={canManage ? () => setEditingDocsInquiryId(editingDocsInquiryId === inquiry.id ? null : inquiry.id) : undefined}
+                            documentTypes={getInquiryDocTypeLabels(inquiry)}
+                            onPreviewDocuments={getInquiryDocs(inquiry.id).length > 0 ? () => openDocumentPreview(inquiry) : undefined}
+                          />
+                          {canManage && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setEditingDocsInquiryId(editingDocsInquiryId === inquiry.id ? null : inquiry.id);
+                              }}
+                              className="no-compact p-0.5 text-slate-400 hover:text-blue-600 rounded shrink-0"
+                              title="Edit required documents"
+                            >
+                              <Edit2 className="w-3 h-3" />
+                            </button>
+                          )}
+                        </div>
+                        {editingDocsInquiryId === inquiry.id && (
+                          <div
+                            ref={docsPopoverRef}
+                            onClick={(e) => e.stopPropagation()}
+                            className="absolute left-0 top-full mt-0.5 w-44 bg-white border border-slate-300 rounded-md shadow-lg z-50 p-2 space-y-1 text-xs"
+                          >
+                            <div className="flex items-center justify-between border-b border-slate-100 pb-1 mb-1">
+                              <span className="font-semibold text-slate-700 text-[11px]">Required Docs</span>
+                              <button
+                                type="button"
+                                onClick={() => setEditingDocsInquiryId(null)}
+                                className="no-compact text-slate-400 hover:text-slate-600 p-0.5"
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            </div>
+                            {([
+                              ['price_required', 'P — Price'],
+                              ['coa_required', 'C — COA'],
+                              ['sample_required', 'S — Sample'],
+                              ['agency_letter_required', 'A — Agency Letter'],
+                              ['others_required', 'O — Others'],
+                            ] as const).map(([field, label]) => {
+                              const checked = Boolean(inquiry[field]);
+                              return (
+                                <label key={field} className="flex items-center gap-2 py-0.5 px-1 hover:bg-slate-50 rounded cursor-pointer text-[11px] text-slate-700">
+                                  <input
+                                    type="checkbox"
+                                    checked={checked}
+                                    onChange={() => void commitFieldPatch(inquiry, { [field]: !checked })}
+                                    className="rounded border-gray-300"
+                                  />
+                                  <span>{label}</span>
+                                </label>
+                              );
+                            })}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void commitFieldPatch(inquiry, {
+                                  price_required: false,
+                                  coa_required: false,
+                                  sample_required: false,
+                                  agency_letter_required: false,
+                                  others_required: false,
+                                });
+                                setEditingDocsInquiryId(null);
+                              }}
+                              className="no-compact w-full text-left text-[10.5px] text-slate-500 hover:text-red-600 pt-1 border-t border-slate-100 px-1"
+                            >
+                              Clear all (Nothing required)
+                            </button>
+                          </div>
+                        )}
+                      </td>
+                    )}
 
-                    {/* Quote Status */}
+                    {/* Quote Status (simple coloured text, no button/pill styling) */}
                     {isColumnVisible('quote_status') && (
-                      <td className="px-1.5 py-1 border-r border-gray-200 whitespace-nowrap align-middle">
+                      <td className="px-1.5 py-1 border-r border-gray-200 whitespace-nowrap align-middle overflow-hidden">
                         {(() => {
                           const q = getQuoteStatus(inquiry);
-                          const visibleGridColumns = [
-    'checkbox',
-    ...(isColumnVisible('inquiry_number') ? ['inquiry_number'] : []),
-    ...(isColumnVisible('inquiry_date') ? ['inquiry_date'] : []),
-    ...(isColumnVisible('company_name') ? ['company_name'] : []),
-    ...(isColumnVisible('product_name') ? ['product_name'] : []),
-    ...(isColumnVisible('specification') ? ['specification'] : []),
-    ...(isColumnVisible('quantity') ? ['quantity'] : []),
-    ...(isColumnVisible('supplier_name') ? ['supplier_name'] : []),
-    ...(isColumnVisible('aceerp_no') ? ['aceerp_no'] : []),
-    ...(canSeePPrice && isColumnVisible('purchase_price') ? ['purchase_price'] : []),
-    ...(canSeeQuoteColumn && isColumnVisible('offered_price') ? ['offered_price'] : []),
-    ...(isColumnVisible('our_side') ? ['our_side'] : []),
-    ...(isColumnVisible('quote_status') ? ['quote_status'] : []),
-    ...(isColumnVisible('status_next') ? ['status_next'] : []),
-    ...(isColumnVisible('delivery_date') ? ['delivery_date'] : []),
-    ...(isColumnVisible('pipeline_status') ? ['pipeline_status'] : []),
-    ...(isColumnVisible('priority') ? ['priority'] : []),
-    ...(isColumnVisible('mail_subject') ? ['mail_subject'] : []),
-    ...(isColumnVisible('remarks') ? ['remarks'] : []),
-    ...(isColumnVisible('actions') ? ['actions'] : []),
-  ];
-  const totalGridWidth = visibleGridColumns.reduce((sum, col) => sum + (columnWidths[col] ?? 80), 0);
-
-  return (
-                            <span className={`inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-medium border whitespace-nowrap ${getToneBadgeClass(q.tone)}`}>
+                          const textClass = q.label === 'Sent'
+                            ? 'text-emerald-700 font-medium'
+                            : 'text-slate-500';
+                          return (
+                            <span className={`text-[11px] whitespace-nowrap ${textClass}`}>
                               {q.label}
                             </span>
                           );
@@ -4116,8 +3788,8 @@ export function InquiryTableExcel({
                       </td>
                     )}
 
-                    {/* Pending / Next Action */}
-                    {isColumnVisible('status_next') && <td className="px-1.5 py-1 border-r border-gray-200 align-middle">
+                    {/* Pending / Next Action (simple coloured text + compact secondary line) */}
+                    {isColumnVisible('status_next') && <td className="px-1.5 py-1 border-r border-gray-200 align-middle overflow-hidden">
                       {(() => {
                         const opStatus = getOperationalStatus(inquiry as any);
                         const aging = calculateSourcingAging(inquiry as any);
@@ -4126,41 +3798,25 @@ export function InquiryTableExcel({
                           aging.hasStarted ? aging.formattedAging : null,
                           ...docTypes,
                         ].filter(Boolean);
-                        const visibleGridColumns = [
-    'checkbox',
-    ...(isColumnVisible('inquiry_number') ? ['inquiry_number'] : []),
-    ...(isColumnVisible('inquiry_date') ? ['inquiry_date'] : []),
-    ...(isColumnVisible('company_name') ? ['company_name'] : []),
-    ...(isColumnVisible('product_name') ? ['product_name'] : []),
-    ...(isColumnVisible('specification') ? ['specification'] : []),
-    ...(isColumnVisible('quantity') ? ['quantity'] : []),
-    ...(isColumnVisible('supplier_name') ? ['supplier_name'] : []),
-    ...(isColumnVisible('aceerp_no') ? ['aceerp_no'] : []),
-    ...(canSeePPrice && isColumnVisible('purchase_price') ? ['purchase_price'] : []),
-    ...(canSeeQuoteColumn && isColumnVisible('offered_price') ? ['offered_price'] : []),
-    ...(isColumnVisible('our_side') ? ['our_side'] : []),
-    ...(isColumnVisible('quote_status') ? ['quote_status'] : []),
-    ...(isColumnVisible('status_next') ? ['status_next'] : []),
-    ...(isColumnVisible('delivery_date') ? ['delivery_date'] : []),
-    ...(isColumnVisible('pipeline_status') ? ['pipeline_status'] : []),
-    ...(isColumnVisible('priority') ? ['priority'] : []),
-    ...(isColumnVisible('mail_subject') ? ['mail_subject'] : []),
-    ...(isColumnVisible('remarks') ? ['remarks'] : []),
-    ...(isColumnVisible('actions') ? ['actions'] : []),
-  ];
-  const totalGridWidth = visibleGridColumns.reduce((sum, col) => sum + (columnWidths[col] ?? 80), 0);
-
-  return (
+                        const statusTextClass =
+                          opStatus.key === 'price_submitted'
+                            ? 'text-emerald-700 font-semibold'
+                            : opStatus.label.includes('Price Pending') || opStatus.key === 'price_coa_complete'
+                              ? 'text-blue-700 font-medium'
+                              : opStatus.key === 'new_not_sent'
+                                ? 'text-slate-500 font-medium'
+                                : aging.isOverdue
+                                  ? 'text-rose-700 font-medium'
+                                  : 'text-amber-700 font-medium';
+                        return (
                           <div className="flex flex-col items-start gap-0.5 min-w-0" title={workflowTooltip(inquiry)}>
-                            <span
-                              className={`inline-flex items-center rounded-full border px-1.5 py-0.2 text-[10.5px] font-semibold leading-4 whitespace-nowrap ${opStatus.badgeClass}`}
-                            >
+                            <span className={`text-[11px] leading-tight whitespace-nowrap truncate max-w-full ${statusTextClass}`}>
                               {opStatus.label}
                             </span>
                             {secondaryParts.length > 0 && (
                               <span
                                 className={`text-[10px] leading-tight whitespace-nowrap truncate max-w-full ${
-                                  aging.isOverdue ? 'text-red-600 font-medium' : 'text-slate-500'
+                                  aging.isOverdue ? 'text-rose-600 font-medium' : 'text-slate-500'
                                 }`}
                               >
                                 {secondaryParts.join(' · ')}
@@ -4244,18 +3900,30 @@ export function InquiryTableExcel({
                       </td>
                     )}
 
-                    {/* Actions / Detail */}
+                    {/* Actions / Detail & Full Edit */}
                     {isColumnVisible('actions') && (
-                      <td className="px-1 py-1 border-r border-gray-200 text-center whitespace-nowrap align-middle">
-                        <button
-                          type="button"
-                          onClick={() => onOpenDrawer?.(inquiry)}
-                          className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[11px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded border border-blue-200 transition"
-                          title="Open supplementary inquiry drawer"
-                        >
-                          <ExternalLink className="w-3 h-3" />
-                          Detail
-                        </button>
+                      <td className="px-1 py-1 border-r border-gray-200 text-center whitespace-nowrap align-middle overflow-hidden">
+                        <div className="inline-flex items-center justify-center gap-1">
+                          <button
+                            type="button"
+                            onClick={() => onOpenDrawer?.(inquiry)}
+                            className="no-compact inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10.5px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded border border-blue-200 transition"
+                            title="Open supplementary inquiry drawer"
+                          >
+                            <ExternalLink className="w-2.5 h-2.5" />
+                            <span>Detail</span>
+                          </button>
+                          {canManage && onEditInquiry && (
+                            <button
+                              type="button"
+                              onClick={() => onEditInquiry(inquiry)}
+                              className="no-compact inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10.5px] font-medium text-slate-700 bg-white hover:bg-slate-100 rounded border border-slate-300 transition"
+                              title="Edit full inquiry"
+                            >
+                              <Edit2 className="w-2.5 h-2.5" />
+                            </button>
+                          )}
+                        </div>
                       </td>
                     )}
                   </tr>
@@ -4311,31 +3979,7 @@ export function InquiryTableExcel({
                               return <XCircle className="w-4 h-4 text-gray-400 mx-auto" />;
                             }
 
-                            const visibleGridColumns = [
-    'checkbox',
-    ...(isColumnVisible('inquiry_number') ? ['inquiry_number'] : []),
-    ...(isColumnVisible('inquiry_date') ? ['inquiry_date'] : []),
-    ...(isColumnVisible('company_name') ? ['company_name'] : []),
-    ...(isColumnVisible('product_name') ? ['product_name'] : []),
-    ...(isColumnVisible('specification') ? ['specification'] : []),
-    ...(isColumnVisible('quantity') ? ['quantity'] : []),
-    ...(isColumnVisible('supplier_name') ? ['supplier_name'] : []),
-    ...(isColumnVisible('aceerp_no') ? ['aceerp_no'] : []),
-    ...(canSeePPrice && isColumnVisible('purchase_price') ? ['purchase_price'] : []),
-    ...(canSeeQuoteColumn && isColumnVisible('offered_price') ? ['offered_price'] : []),
-    ...(isColumnVisible('our_side') ? ['our_side'] : []),
-    ...(isColumnVisible('quote_status') ? ['quote_status'] : []),
-    ...(isColumnVisible('status_next') ? ['status_next'] : []),
-    ...(isColumnVisible('delivery_date') ? ['delivery_date'] : []),
-    ...(isColumnVisible('pipeline_status') ? ['pipeline_status'] : []),
-    ...(isColumnVisible('priority') ? ['priority'] : []),
-    ...(isColumnVisible('mail_subject') ? ['mail_subject'] : []),
-    ...(isColumnVisible('remarks') ? ['remarks'] : []),
-    ...(isColumnVisible('actions') ? ['actions'] : []),
-  ];
-  const totalGridWidth = visibleGridColumns.reduce((sum, col) => sum + (columnWidths[col] ?? 80), 0);
-
-  return (
+return (
                               <div className="flex items-center justify-center">
                                 <OurSideChips
                                   inquiry={{
