@@ -415,16 +415,12 @@ export function CrmInquiriesWorkspace({
             type="button"
             onClick={() => setKpiCollapsed((c) => !c)}
             className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] font-semibold text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded shrink-0"
-            title={kpiCollapsed ? 'Expand KPI summary' : 'Collapse KPI summary'}
+            title={kpiCollapsed ? 'Show KPIs' : 'Hide KPIs'}
           >
             {kpiCollapsed ? <ChevronRight className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
-            <span>KPIs</span>
+            <span>{kpiCollapsed ? 'Show KPIs' : 'KPIs'}</span>
           </button>
-          {kpiCollapsed ? (
-            <span className="text-[11px] text-slate-500 truncate">
-              All {kpis.total} · Active {kpis.active} · Attention {kpis.needsAttention} · Price Ready {kpis.priceReady} · Quote Sent {kpis.quoteSent}
-            </span>
-          ) : (
+          {!kpiCollapsed && (
             <div className="flex items-center gap-1 overflow-x-auto flex-1 min-w-0 py-0.5">
               {kpiItems.map(([key, label, count, textColor, iconColor, Icon]) => {
                 const isSelected = quickFilter === key;

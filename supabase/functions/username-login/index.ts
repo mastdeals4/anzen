@@ -4,35 +4,35 @@ import { createClient } from "npm:@supabase/supabase-js@2.57.4";
 const RATE_WINDOW_SECONDS = 300;
 const MAX_ATTEMPTS_PER_WINDOW = 10;
 
-function getAllowedCorsOrigin(req: Request): string {
-  const origin = (req.headers.get("Origin") || "").trim();
-  const configured = (Deno.env.get("APP_ALLOWED_ORIGINS") || "")
-    .split(",")
-    .map((s) => s.trim())
-    .filter(Boolean);
+const ALLOWED_EXACT_ORIGINS = new Set([
+  "https://app.sapharmajaya.co.id",
+  "https://sapharmajaya.co.id",
+  "http://localhost:5173",
+  "http://localhost:4173",
+  "https://dkrtsqienlhpouohmfki.supabase.co",
+  "https://bolt.new",
+]);
 
-  const defaultAllowed = [
-    "http://localhost:5173",
-    "http://localhost:4173",
-    "https://dkrtsqienlhpouohmfki.supabase.co",
-  ];
-  const allowList = [...defaultAllowed, ...configured];
-
-  if (
-    origin &&
-    (allowList.includes(origin) || /^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(origin))
-  ) {
-    return origin;
-  }
-  return defaultAllowed[0];
+function isApprovedOrigin(origin: string): boolean {
+  if (!origin) return false;
+  if (ALLOWED_EXACT_ORIGINS.has(origin)) return true;
+  if (/^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(origin)) return true;
+  if (/^https:\/\/[a-z0-9.-]+\.webcontainer-api\.io$/i.test(origin)) return true;
+  return false;
 }
 
-function buildCorsHeaders(req: Request) {
+function buildCorsHeaders(req: Request): Record<string, string> {
+  const origin = (req.headers.get("Origin") || "").trim();
+  if (origin && isApprovedOrigin(origin)) {
+    return {
+      "Access-Control-Allow-Origin": origin,
+      "Vary": "Origin",
+      "Access-Control-Allow-Methods": "POST, OPTIONS",
+      "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Client-Info, Apikey",
+    };
+  }
   return {
-    "Access-Control-Allow-Origin": getAllowedCorsOrigin(req),
     "Vary": "Origin",
-    "Access-Control-Allow-Methods": "POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Client-Info, Apikey",
   };
 }
 
@@ -44,8 +44,13 @@ function json(req: Request, body: unknown, status = 200) {
 }
 
 Deno.serve(async (req: Request) => {
+  const origin = (req.headers.get("Origin") || "").trim();
+  if (origin && !isApprovedOrigin(origin)) {
+    return json(req, { error: "Origin not allowed" }, 403);
+  }
+
   if (req.method === "OPTIONS") {
-    return new Response(null, { status: 200, headers: buildCorsHeaders(req) });
+    return new Response(null, { status: 204, headers: buildCorsHeaders(req) });
   }
   if (req.method !== "POST") {
     return json(req, { error: "Method not allowed" }, 405);

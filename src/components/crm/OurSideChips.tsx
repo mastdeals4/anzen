@@ -33,24 +33,24 @@ export function OurSideChips({ inquiry, compact = false, onMarkSent, documentTyp
   // If nothing required at all, show neutral state
   if (!anyRequired) {
     return (
-      <span className="inline-flex items-center gap-1 px-2 py-1 rounded-full text-xs bg-gray-100 text-gray-500">
-        <Minus className="w-3 h-3" />
+      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-medium bg-gray-100 text-gray-500 whitespace-nowrap">
+        <Minus className="w-2.5 h-2.5 shrink-0" />
         {!compact && 'Nothing required'}
       </span>
     );
   }
 
-  // Always show letter buttons with color indicators (removed "All done" badge)
+  // Always show letter buttons horizontally on a single line
   return (
-    <div className="flex flex-wrap gap-1.5 items-center">
+    <div className="flex flex-nowrap gap-1 items-center whitespace-nowrap">
       {requirements.filter(r => r.required).map(req => (
         <button
           key={req.type}
           onClick={() => onMarkSent?.(req.type)}
           disabled={!onMarkSent}
           className={`
-            inline-flex items-center justify-center
-            w-6 h-6 rounded text-xs font-bold
+            inline-flex items-center justify-center shrink-0
+            w-5 h-5 rounded text-[10px] font-bold
             transition-colors duration-150
             ${req.sent
               ? 'bg-green-100 text-green-700 hover:bg-green-200 cursor-pointer'
@@ -67,10 +67,10 @@ export function OurSideChips({ inquiry, compact = false, onMarkSent, documentTyp
         <button
           type="button"
           onClick={onPreviewDocuments}
-          className="inline-flex items-center justify-center w-6 h-6 rounded text-xs font-bold bg-blue-100 text-blue-700 hover:bg-blue-200 transition-colors"
+          className="inline-flex items-center justify-center shrink-0 w-5 h-5 rounded text-[10px] font-bold bg-blue-100 text-blue-700 hover:bg-blue-200 transition-colors"
           title={`Preview uploaded documents${documentTypes.length ? `: ${documentTypes.join(', ')}` : ''}`}
         >
-          <Paperclip className="w-3.5 h-3.5" />
+          <Paperclip className="w-3 h-3" />
         </button>
       )}
     </div>
