@@ -560,6 +560,39 @@ async function matchEmailToInquiry(
     }
   }
 
+  // STEP 4B: Original Customer / RFQ Subject Match (stripping Re:/Fwd: prefixes)
+  const normalizeSubj = (s: string | null | undefined): string => {
+    let out = (s || "").trim().toLowerCase().replace(/\s+/g, " ");
+    while (/^(re|fw|fwd)\s*:\s*/i.test(out)) {
+      out = out.replace(/^(re|fw|fwd)\s*:\s*/i, "").trim();
+    }
+    return out;
+  };
+  const cleanIncomingSubject = normalizeSubj(email.subject);
+  if (cleanIncomingSubject.length >= 4) {
+    const safeTerm = cleanIncomingSubject.replace(/[%_,()]/g, " ").trim().slice(0, 80);
+    if (safeTerm.length >= 4) {
+      const { data: subjRows } = await supabase
+        .from("crm_inquiries")
+        .select("id,inquiry_number,aceerp_no,product_name,company_name,supplier_name,specification,email_subject,mail_subject")
+        .or(`mail_subject.ilike.%${safeTerm}%,email_subject.ilike.%${safeTerm}%`)
+        .order("created_at", { ascending: false })
+        .limit(10);
+      if (subjRows && subjRows.length > 0) {
+        const exactSubjMatches = subjRows.filter(
+          (r: any) =>
+            normalizeSubj(r.mail_subject) === cleanIncomingSubject ||
+            normalizeSubj(r.email_subject) === cleanIncomingSubject
+        );
+        if (exactSubjMatches.length > 0) {
+          // Single match -> auto-link (0.92 >= 0.85 with no second candidate).
+          // Multiple inquiries with same subject -> equal 0.92 score triggers needsManualLink=true so Kunal chooses.
+          addCandidates(exactSubjMatches, 0.92, "Original inquiry subject match");
+        }
+      }
+    }
+  }
+
   // STEP 5: Product Name & Make Matching (Contextual Search)
   const targetProduct = email.extractedProduct || "";
   if (targetProduct && targetProduct.trim().length > 2) {
@@ -1015,6 +1048,12 @@ Deno.serve(async (req: Request) => {
 
     let totalFound = 0;
     let totalScanned = 0;
+    let estimatedTotalMatching = 0;
+    let successfullyExtractedCount = 0;
+    let alreadyProcessedCount = 0;
+    let skippedWithReasonCount = 0;
+    let failedExtractionCount = 0;
+    const skippedReasons: Record<string, number> = {};
     let pricingCount = 0;
     let pricingRecordsCreatedCount = 0;
     let pricingRecordsEnrichedCount = 0;
@@ -1443,13 +1482,13 @@ Deno.serve(async (req: Request) => {
         const messageRefs: Array<{ id: string; threadId: string }> = [];
         let pageToken: string | undefined = body.pageToken ? String(body.pageToken).trim() : undefined;
         let pageCount = 0;
-        const maxPages = body.fullHistoricalScan ? 1 : 5;
-        const batchCap = body.maxMessages ? Math.min(Math.max(Number(body.maxMessages), 1), 100) : 50;
+        const maxPages = body.fullHistoricalScan ? 1 : 10;
+        const batchCap = body.maxMessages ? Math.min(Math.max(Number(body.maxMessages), 1), 100) : 100;
 
         do {
           pageCount += 1;
           const listUrl = new URL("https://gmail.googleapis.com/gmail/v1/users/me/messages");
-          listUrl.searchParams.set("maxResults", String(Math.min(batchCap, 50)));
+          listUrl.searchParams.set("maxResults", String(Math.min(batchCap, 100)));
           if (gmailQuery) {
             listUrl.searchParams.set("q", gmailQuery);
           }
@@ -1465,6 +1504,9 @@ Deno.serve(async (req: Request) => {
 
           const listData = await listResp.json();
           const msgs = (listData.messages || []) as Array<{ id: string; threadId: string }>;
+          if (pageCount === 1 && typeof listData.resultSizeEstimate === "number") {
+            estimatedTotalMatching += listData.resultSizeEstimate;
+          }
           messageRefs.push(...msgs);
 
           pageToken = listData.nextPageToken;
@@ -1503,8 +1545,14 @@ Deno.serve(async (req: Request) => {
             .eq("gmail_message_id", ref.id)
             .maybeSingle();
 
-          if (existingReview && !forceReprocess) {
+          const isManuallyProtected =
+            existingReview?.action_status === "price_saved" ||
+            Boolean(existingReview?.raw_result?.manualExtraction);
+
+          if (existingReview && (!forceReprocess || isManuallyProtected)) {
             // Previously processed — skip expensive OpenAI re-processing
+            alreadyProcessedCount += 1;
+            skippedDuplicatesCount += 1;
             const category = existingReview.ai_type as AgentCategory;
             if (category === "PRICE RECEIVED" || category === "ALTERNATIVE MAKE") pricingCount += 1;
             else if (category === "DOCUMENT RECEIVED") documentsCount += 1;
@@ -1584,6 +1632,9 @@ Deno.serve(async (req: Request) => {
           const fastFilter = fastFirstPassFilter(subject, from, bodyText);
           if (fastFilter && fastFilter.isNoAction) {
             noActionCount += 1;
+            skippedWithReasonCount += 1;
+            const reasonKey = fastFilter.reason || "Non-supplier / unrelated";
+            skippedReasons[reasonKey] = (skippedReasons[reasonKey] || 0) + 1;
             const noActionResult: ProcessedEmailResult = {
               messageId: ref.id,
               threadId: ref.threadId,
@@ -1666,6 +1717,7 @@ Deno.serve(async (req: Request) => {
 
           // 7. AI Extraction & Classification via OpenAI
           let aiExtracted;
+          let aiFailed = false;
           if (openaiApiKey) {
             try {
               aiExtracted = await runAiExtraction({
@@ -1678,6 +1730,8 @@ Deno.serve(async (req: Request) => {
                 attachments: relevantAttachments,
               }, openaiApiKey);
             } catch (aiErr: any) {
+              aiFailed = true;
+              failedExtractionCount += 1;
               const aiMsg = aiErr instanceof Error ? aiErr.message : String(aiErr);
               console.warn(`[sapj-gmail-agent] AI extraction failed for ${ref.id}:`, aiErr);
               aiErrors.push(`AI extraction (${ref.id}): ${aiMsg}`);
@@ -1948,6 +2002,35 @@ Deno.serve(async (req: Request) => {
             }
           }
 
+          // 9a. Normalize extracted pricingRows: reject price tokens ("INR 160/-") as product names & deduplicate offers
+          const isPriceToken = (val: string | null | undefined): boolean => {
+            const s = (val || "").trim();
+            if (!s) return true;
+            return /^(inr|rs\.?|usd|\$|eur)\s*[\d,]+(?:\.\d+)?\s*(?:\/-|\s*\/\s*(?:kg|g|gm|mt|t|ton|pc|pcs))?$/i.test(s) || /^[\d,]+(?:\.\d+)?\s*\/-$/i.test(s);
+          };
+          const primaryRealProduct =
+            (!isPriceToken(aiExtracted.product) ? aiExtracted.product : null) ||
+            (aiExtracted.pricingRows || []).find((r: any) => !isPriceToken(r.product_name))?.product_name ||
+            matchResult.candidates?.[0]?.product_name ||
+            "";
+          const seenOfferKeys = new Set<string>();
+          const normalizedPricingRows: any[] = [];
+          for (const pRow of aiExtracted.pricingRows || []) {
+            const cleanProd = (!isPriceToken(pRow.product_name) ? pRow.product_name : primaryRealProduct).trim();
+            const cleanMake = (pRow.offered_make || "").trim();
+            const cleanPrice = pRow.source_price != null ? Number(pRow.source_price) : null;
+            const dedupKey = `${cleanProd.toLowerCase()}|${cleanMake.toLowerCase()}|${cleanPrice ?? ""}`;
+            if (seenOfferKeys.has(dedupKey)) continue;
+            seenOfferKeys.add(dedupKey);
+            normalizedPricingRows.push({
+              ...pRow,
+              product_name: cleanProd,
+              offered_make: cleanMake || pRow.offered_make,
+              source_price: cleanPrice,
+            });
+          }
+          aiExtracted.pricingRows = normalizedPricingRows;
+
           // 9b. Match each pricing row to inquiry context independently without conflating products
           for (const pRow of aiExtracted.pricingRows) {
             let rowInqId: string | null = null;
@@ -2055,13 +2138,18 @@ Deno.serve(async (req: Request) => {
             },
           };
 
-          const { error: reviewErr } = await adminClient
-            .from("kunal_ai_email_reviews")
-            .upsert(reviewRowPayload, { onConflict: "gmail_message_id" });
+          // Never mark failed AI extractions as processed so subsequent scans retry them
+          if (!aiFailed) {
+            const { error: reviewErr } = await adminClient
+              .from("kunal_ai_email_reviews")
+              .upsert(reviewRowPayload, { onConflict: "gmail_message_id" });
 
-          if (reviewErr) {
-            console.warn(`[sapj-gmail-agent] persistence warning (kunal_ai_email_reviews ${ref.id}):`, reviewErr);
-            persistenceErrors.push(`kunal_ai_email_reviews (${ref.id}): ${reviewErr.message || JSON.stringify(reviewErr)}`);
+            if (reviewErr) {
+              console.warn(`[sapj-gmail-agent] persistence warning (kunal_ai_email_reviews ${ref.id}):`, reviewErr);
+              persistenceErrors.push(`kunal_ai_email_reviews (${ref.id}): ${reviewErr.message || JSON.stringify(reviewErr)}`);
+            } else {
+              successfullyExtractedCount += 1;
+            }
           }
 
           // 11. Historical Backfill & Pricing Option Enrichment
@@ -2227,8 +2315,8 @@ Deno.serve(async (req: Request) => {
         }
       }
 
-      // Update connection last_sync timestamp ONLY for normal syncs (never overwrite for historical backfill)
-      if (!body.fullHistoricalScan) {
+      // Update connection last_sync timestamp ONLY when current sync caught up with no remaining batches or failed AI extractions
+      if (!body.fullHistoricalScan && !hasMoreBatches && failedExtractionCount === 0) {
         const { error: syncErr } = await adminClient
           .from("gmail_connections")
           .update({ last_sync: new Date().toISOString() })
@@ -2259,6 +2347,12 @@ Deno.serve(async (req: Request) => {
     .join(", ");
   const isSuccess = connectionErrors.length === 0;
 
+  const unprocessedInBatch = Math.max(0, totalFound - totalScanned);
+  const estimatedRemaining = Math.max(unprocessedInBatch, estimatedTotalMatching - totalScanned);
+  const stillPendingCount = hasMoreBatches
+    ? Math.max(estimatedRemaining, unprocessedInBatch, 1)
+    : unprocessedInBatch + failedExtractionCount;
+
   return json({
     success: isSuccess,
     mailbox: mailboxStr || "unknown",
@@ -2266,7 +2360,14 @@ Deno.serve(async (req: Request) => {
     next_page_token: returnedNextPageToken,
     messages_found: totalFound,
     messages_processed: totalScanned,
-    remaining: hasMoreBatches ? Math.max(0, totalFound - totalScanned) : 0,
+    remaining: stillPendingCount,
+    emails_found: totalFound,
+    successfully_extracted: successfullyExtractedCount,
+    already_processed: alreadyProcessedCount,
+    skipped_with_reason: skippedWithReasonCount,
+    skipped_reasons: skippedReasons,
+    failed_extraction: failedExtractionCount,
+    still_pending: stillPendingCount,
     pricing_detected: pricingCount,
     pricing_records_created: pricingRecordsCreatedCount,
     pricing_records_enriched: pricingRecordsEnrichedCount,

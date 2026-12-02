@@ -459,3 +459,519 @@ test('extractInquiryFromEmail extracts PT Novell multi-product HTML table, item 
   assert.equal(quotedRes.products[2].deliveryDate, '2027-03-09');
   assert.equal(quotedRes.quotationDeadline, '2026-12-04');
 });
+
+test('original customer subject priority, generated fallback, manual override, and separate Gmail thread isolation', async () => {
+  const { readFileSync } = await import('node:fs');
+  const fmtSrc = fs.readFileSync(path.resolve('src/utils/emailFormatting.ts'), 'utf8')
+    .replace(/import\s*\{[^}]*\}\s*from\s*['"]\.\.\/types\/company['"];/, 'const FALLBACK_COMPANY: any = {};');
+  const fmtTranspiled = ts.transpileModule(fmtSrc, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const {
+    buildIndiaRfqSubject,
+    resolveOriginalInquirySubject,
+    selectInquiryEmailSubject,
+  } = await import(`data:text/javascript;base64,${Buffer.from(fmtTranspiled).toString('base64')}`);
+  const { buildReplyHeaders } = await loadTsModule('src/utils/gmailReplyAll.ts');
+
+  // 1. Original customer subject available -> takes precedence over generated subject
+  assert.equal(
+    buildIndiaRfqSubject([
+      {
+        inquiry_number: 'INQ-26-0201',
+        company_name: 'PT Novell Pharmaceutical',
+        product_name: 'Monobasic Sodium PO4',
+        quantity: '190 KG',
+        mail_subject: 'PT NOVELL - INQUIRY DECEMBER 1',
+      },
+    ]),
+    'PT NOVELL - INQUIRY DECEMBER 1'
+  );
+
+  // Multi-product inquiry with original subject -> preserves original subject without forcing Re:
+  assert.equal(
+    buildIndiaRfqSubject([
+      {
+        inquiry_number: 'INQ-26-0201',
+        company_name: 'PT Novell Pharmaceutical',
+        product_name: 'Monobasic Sodium PO4',
+        quantity: '190 KG',
+        email_subject: 'PT NOVELL - INQUIRY DECEMBER 1',
+      },
+      {
+        inquiry_number: 'INQ-26-0202',
+        company_name: 'PT Novell Pharmaceutical',
+        product_name: 'IPRATROPIUM BROMIDE',
+        quantity: '300 G',
+        email_subject: 'PT NOVELL - INQUIRY DECEMBER 1',
+      },
+    ]),
+    'PT NOVELL - INQUIRY DECEMBER 1'
+  );
+
+  // 2. Original customer subject missing -> generated fallback subject
+  assert.equal(
+    buildIndiaRfqSubject([
+      {
+        inquiry_number: 'INQ-26-0203',
+        company_name: 'PT Erela',
+        product_name: 'Oxomemazine',
+        quantity: '50 KG',
+        mail_subject: '   ',
+        email_subject: null,
+      },
+    ]),
+    'Pricing Request – PT Erela – Oxomemazine – INQ-26-0203'
+  );
+
+  // Multi-product inquiry without original subject -> multi-product generated fallback
+  assert.equal(
+    buildIndiaRfqSubject([
+      {
+        inquiry_number: 'INQ-26-0203',
+        company_name: 'PT Erela',
+        product_name: 'Oxomemazine',
+        quantity: '50 KG',
+      },
+      {
+        inquiry_number: 'INQ-26-0204',
+        company_name: 'PT Erela',
+        product_name: 'Paracetamol',
+        quantity: '100 KG',
+      },
+    ]),
+    'Pricing Request – PT Erela – 2 Products – INQ-26-0203, INQ-26-0204'
+  );
+
+  // 3. Manual subject override > original > generated fallback (never empty)
+  assert.equal(
+    selectInquiryEmailSubject({
+      manualSubject: 'Custom Urgent RFQ - PT Erela',
+      originalSubject: 'Original Customer Subject',
+      generatedFallback: 'Pricing Request – PT Erela – Oxomemazine – INQ-26-0203',
+    }),
+    'Custom Urgent RFQ - PT Erela'
+  );
+  assert.equal(
+    selectInquiryEmailSubject({
+      manualSubject: '  ',
+      originalSubject: '',
+      generatedFallback: '',
+    }),
+    'Pricing Request'
+  );
+  assert.equal(
+    resolveOriginalInquirySubject([
+      { mail_subject: '', email_subject: null },
+      { mail_subject: 'Original Thread Subject', email_subject: 'Fallback' },
+    ]),
+    'Original Thread Subject'
+  );
+
+  // 4. Proper Gmail reply headers (In-Reply-To + References)
+  assert.deepEqual(
+    buildReplyHeaders('<msg-2@mail.gmail.com>', '<msg-1@mail.gmail.com>'),
+    {
+      inReplyTo: '<msg-2@mail.gmail.com>',
+      references: '<msg-1@mail.gmail.com> <msg-2@mail.gmail.com>',
+    }
+  );
+
+  // 5. Structural checks: customer thread resolution excludes India supplier links, composer tags india_rfq without duplicates, and sapj-gmail-agent matches original subjects
+  const resolveSrc = readFileSync('src/utils/resolveInquiryReplyContext.ts', 'utf8');
+  assert.ok(
+    resolveSrc.includes("['customer_inquiry', 'customer_quote', 'generic']"),
+    'resolveInquiryReplyContext must isolate customer links from india_rfq / source_reply links'
+  );
+
+  const composerSrc = readFileSync('src/components/crm/GmailLikeComposer.tsx', 'utf8');
+  assert.ok(
+    composerSrc.includes("link_type: 'india_rfq'"),
+    'GmailLikeComposer must tag India RFQ links as india_rfq'
+  );
+  assert.ok(
+    composerSrc.includes(".eq('gmail_message_id', activeDelivery.messageId)"),
+    'GmailLikeComposer must deduplicate email_inquiry_links by inquiry_id + gmail_message_id'
+  );
+
+  const agentSrc = readFileSync('supabase/functions/sapj-gmail-agent/index.ts', 'utf8');
+  assert.ok(
+    agentSrc.includes('Original inquiry subject match'),
+    'sapj-gmail-agent must match incoming supplier replies against original inquiry subjects (stripping Re:/Fwd:)'
+  );
+});
+
+test('supplierQuotationExtractor groups Magnesium Stearate multi-make offers under one product and calculates each via calculateFCL', async () => {
+  const pricingSrc = fs.readFileSync(path.resolve('src/services/pricingService.ts'), 'utf8')
+    .replace(/import\s*\{[^}]*\}\s*from\s*['"]\.\.\/lib\/supabase['"];/, 'const supabase: any = {};');
+  const pricingTranspiled = ts.transpileModule(pricingSrc, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const pricingUrl = `data:text/javascript;base64,${Buffer.from(pricingTranspiled).toString('base64')}`;
+
+  const extSrc = fs.readFileSync(path.resolve('src/utils/supplierQuotationExtractor.ts'), 'utf8')
+    .replace(/from\s*['"]\.\.\/services\/pricingService['"];/, `from '${pricingUrl}';`)
+    .replace(/import\s+type\s*\{[^}]*\}\s*from\s*['"]\.\.\/services\/sourceReplyParser['"];/, '');
+  const extTranspiled = ts.transpileModule(extSrc, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const {
+    isPriceLikeText,
+    buildSupplierQuotationDrafts,
+    calculateSupplierOfferPricing,
+  } = await import(`data:text/javascript;base64,${Buffer.from(extTranspiled).toString('base64')}`);
+  const { DEFAULT_CONFIG } = await import(pricingUrl);
+
+  assert.equal(isPriceLikeText('INR 160/-'), true);
+  assert.equal(isPriceLikeText('INR 175/-'), true);
+  assert.equal(isPriceLikeText('Magnesium Stearate'), false);
+
+  // Even if AI returned one row with product_name "Magnesium Stearate" and another mistakenly named "INR 160/-",
+  // buildSupplierQuotationDrafts must group them into 1 product with 2 offers.
+  const draft = buildSupplierQuotationDrafts({
+    parsedRows: [
+      {
+        product_name: 'Magnesium Stearate',
+        inquiry_number: null,
+        aceerp_no: null,
+        offered_make: 'S Kant',
+        source_price: 175,
+        source_currency: 'INR',
+        quantity: '26T',
+        specification: 'USP',
+        availability: 'available',
+        document_status: 'pending',
+        lead_time: null,
+        remark: null,
+        confidence: 0.9,
+        raw_excerpt: 'S Kant - INR 175/-',
+      },
+      {
+        product_name: 'INR 160/-',
+        inquiry_number: null,
+        aceerp_no: null,
+        offered_make: 'Prachin Pharmachem',
+        source_price: 160,
+        source_currency: 'INR',
+        quantity: '26T',
+        specification: 'USP',
+        availability: 'available',
+        document_status: 'pending',
+        lead_time: null,
+        remark: null,
+        confidence: 0.9,
+        raw_excerpt: 'Prachin Pharmachem - INR 160/-',
+      },
+    ],
+    emailSubject: 'Re: Magnesium Stearate USP - 26T',
+    emailBody: 'Product: Magnesium Stearate\nSpec: USP\nQuantity: 26T\nS Kant - INR 175/-\nPrachin Pharmachem - INR 160/-',
+    fromEmail: 'supplier@india.example',
+    fromName: 'India Supplier',
+  });
+
+  assert.equal(draft.products.length, 1);
+  assert.equal(draft.products[0].productName, 'Magnesium Stearate');
+  assert.equal(draft.products[0].specification, 'USP');
+  assert.equal(draft.products[0].quantity, '26T');
+  assert.equal(draft.products[0].offers.length, 2);
+  assert.equal(draft.products[0].offers[0].offeredMake, 'S Kant');
+  assert.equal(draft.products[0].offers[0].sourcePrice, 175);
+  assert.equal(draft.products[0].offers[1].offeredMake, 'Prachin Pharmachem');
+  assert.equal(draft.products[0].offers[1].sourcePrice, 160);
+
+  // Calculate both offers independently via canonical calculateFCL
+  const calc1 = calculateSupplierOfferPricing(draft.products[0].offers[0], '26T', DEFAULT_CONFIG);
+  const calc2 = calculateSupplierOfferPricing(draft.products[0].offers[1], '26T', DEFAULT_CONFIG);
+  assert.ok(calc1.landedCostUsd !== null && calc1.suggestedQuoteUsd !== null);
+  assert.ok(calc2.landedCostUsd !== null && calc2.suggestedQuoteUsd !== null);
+  assert.ok(calc1.landedCostUsd > calc2.landedCostUsd);
+  assert.ok(calc1.suggestedQuoteUsd > calc2.suggestedQuoteUsd);
+});
+
+test('end-to-end multi-inquiry same-customer quotation table preserves each make price and excludes internal remarks', async () => {
+  const fmtSrc = fs.readFileSync(path.resolve('src/utils/emailFormatting.ts'), 'utf8')
+    .replace(/import\s*\{[^}]*\}\s*from\s*['"]\.\.\/types\/company['"];/, 'const FALLBACK_COMPANY: any = {};');
+  const fmtTranspiled = ts.transpileModule(fmtSrc, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const { buildCustomerQuotationTableHtml } = await import(
+    `data:text/javascript;base64,${Buffer.from(fmtTranspiled).toString('base64')}`
+  );
+
+  const inquiries = [
+    {
+      id: 'inq-mag',
+      inquiry_number: 'INQ-26-0144',
+      product_name: 'Magnesium Stearate',
+      specification: 'USP',
+      quantity: '26T',
+      offered_price: 2.35,
+      offered_price_currency: 'USD',
+      price_ready: true,
+      remarks: 'INTERNAL SUPPLIER NOTE: S Kant INR 175, landed $2.10, margin 12%',
+    },
+    {
+      id: 'inq-dib',
+      inquiry_number: 'INQ-26-0145',
+      product_name: 'Dibasic Sodium PO4',
+      specification: 'USP',
+      quantity: '75 KG',
+      offered_price: 4.5,
+      offered_price_currency: 'USD',
+      price_ready: true,
+      remarks: 'INTERNAL COST: DO NOT SHARE',
+    },
+    {
+      id: 'inq-unapproved',
+      inquiry_number: 'INQ-26-0146',
+      product_name: 'Unapproved Draft Item',
+      specification: 'BP',
+      quantity: '10 KG',
+      offered_price: null,
+      price_ready: false,
+      remarks: 'Draft supplier price INR 500',
+    },
+  ];
+
+  const optionsByInquiryId = {
+    'inq-mag': [
+      {
+        id: 'opt-a',
+        inquiry_id: 'inq-mag',
+        offered_make: 'S Kant',
+        selling_price: 2.35,
+        selling_currency: 'USD',
+        include_in_customer_quote: true,
+      },
+      {
+        id: 'opt-b',
+        inquiry_id: 'inq-mag',
+        offered_make: 'Prachin Pharmachem',
+        selling_price: 2.15,
+        selling_currency: 'USD',
+        include_in_customer_quote: true,
+      },
+      {
+        id: 'opt-c-excluded',
+        inquiry_id: 'inq-mag',
+        offered_make: 'Excluded Make',
+        selling_price: 2.99,
+        selling_currency: 'USD',
+        include_in_customer_quote: false,
+      },
+    ],
+    'inq-dib': [
+      {
+        id: 'opt-d',
+        inquiry_id: 'inq-dib',
+        offered_make: 'Manufacturer C',
+        selling_price: 4.5,
+        selling_currency: 'USD',
+        include_in_customer_quote: true,
+      },
+    ],
+  };
+
+  const html = buildCustomerQuotationTableHtml(inquiries, optionsByInquiryId);
+
+  // Exact required headers
+  assert.ok(html.includes('Inquiry No.'));
+  assert.ok(html.includes('Product Name'));
+  assert.ok(html.includes('Specification'));
+  assert.ok(html.includes('Quantity'));
+  assert.ok(html.includes('Make'));
+  assert.ok(html.includes('Price'));
+
+  // Multi-inquiry & multi-make rows with independent prices
+  assert.ok(html.includes('INQ-26-0144'));
+  assert.ok(html.includes('Magnesium Stearate'));
+  assert.ok(html.includes('26T'));
+  assert.ok(html.includes('S Kant'));
+  assert.ok(html.includes('USD 2.35/kg'));
+  assert.ok(html.includes('Prachin Pharmachem'));
+  assert.ok(html.includes('USD 2.15/kg'));
+  assert.ok(html.includes('INQ-26-0145'));
+  assert.ok(html.includes('Dibasic Sodium PO4'));
+  assert.ok(html.includes('Manufacturer C'));
+  assert.ok(html.includes('USD 4.5/kg'));
+
+  // Excluded option & unapproved draft must NOT appear
+  assert.equal(html.includes('Excluded Make'), false);
+  assert.equal(html.includes('Unapproved Draft Item'), false);
+
+  // Internal remarks, landed costs, margins must NEVER appear
+  assert.equal(html.includes('INTERNAL SUPPLIER NOTE'), false);
+  assert.equal(html.includes('DO NOT SHARE'), false);
+  assert.equal(html.includes('margin 12%'), false);
+});
+
+test('smart Gmail thread matching scores manually created inquiry (INQ-26-0144 Magnesium Stearate PT Sree Indonesia) even when subject differs', async () => {
+  const replyAllSrc = fs.readFileSync(path.resolve('src/utils/gmailReplyAll.ts'), 'utf8');
+  const replyAllTranspiled = ts.transpileModule(replyAllSrc, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const replyAllUrl = `data:text/javascript;base64,${Buffer.from(replyAllTranspiled).toString('base64')}`;
+
+  const resolveSrc = fs.readFileSync(path.resolve('src/utils/resolveInquiryReplyContext.ts'), 'utf8')
+    .replace(/import\s*\{[^}]*\}\s*from\s*['"]\.\.\/lib\/supabase['"];/, 'const supabase: any = {};')
+    .replace(/from\s*['"]\.\/gmailReplyAll['"];/, `from '${replyAllUrl}';`);
+  const resolveTranspiled = ts.transpileModule(resolveSrc, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const { scoreCustomerConversationCandidate } = await import(
+    `data:text/javascript;base64,${Buffer.from(resolveTranspiled).toString('base64')}`
+  );
+
+  const criteria = {
+    contactEmail: 'procurement@sreeindonesia.co.id',
+    productName: 'Magnesium Stearate',
+    companyName: 'PT Sree Indonesia',
+    subjectHint: 'Magnesium Stearate USP 26T',
+    inquiryNumber: 'INQ-26-0144',
+  };
+
+  // Customer email with slightly different subject
+  const customerMatch = scoreCustomerConversationCandidate(
+    {
+      subject: 'Quotation Request - Mag Stearate 26 MT',
+      snippet: 'Hi Sales, please quote Magnesium Stearate USP 26T for PT Sree Indonesia.',
+      from: 'Buyer <procurement@sreeindonesia.co.id>',
+      to: 'sales@avira.co.id',
+      date: new Date().toISOString(),
+    },
+    criteria
+  );
+  assert.ok(customerMatch.score >= 80, `Expected strong match score >= 80, got ${customerMatch.score}`);
+
+  // Unrelated email scores low
+  const unrelated = scoreCustomerConversationCandidate(
+    {
+      subject: 'Invoice for office supplies',
+      snippet: 'Please find attached monthly stationery invoice.',
+      from: 'billing@othervendor.com',
+      to: 'accounts@avira.co.id',
+      date: new Date().toISOString(),
+    },
+    criteria
+  );
+  assert.ok(unrelated.score < 30, `Expected unrelated score < 30, got ${unrelated.score}`);
+
+  // Structural checks for smart 7-day search, internal staff exclusion, and link learning
+  assert.ok(resolveSrc.includes('newer_than:7d'));
+  assert.ok(resolveSrc.includes('pickCustomerMessageFromThread'));
+  const composerSrc = fs.readFileSync(path.resolve('src/components/crm/GmailLikeComposer.tsx'), 'utf8');
+  assert.ok(composerSrc.includes('Use This Conversation'));
+  assert.ok(composerSrc.includes("link_type: 'customer_inquiry'"));
+});
+
+test('single Supplier field per option and Original Requested Make (Aarti vs S Kant / Prachin Pharmachem) preservation', async () => {
+  const {
+    resolveCanonicalOfferedSupplier,
+    classifyOfferVsRequestedMake,
+    extractRequestedMakeFromInquiry,
+    preserveRequestedMakeInRemarks,
+  } = await loadTsModule('src/utils/supplierMakeHelpers.ts');
+
+  const fmtSrc = fs.readFileSync(path.resolve('src/utils/emailFormatting.ts'), 'utf8')
+    .replace(/import\s*\{[^}]*\}\s*from\s*['"]\.\.\/types\/company['"];/, 'const FALLBACK_COMPANY: any = {};');
+  const fmtTranspiled = ts.transpileModule(fmtSrc, {
+    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
+  }).outputText;
+  const { buildCustomerQuotationTableHtml } = await import(
+    `data:text/javascript;base64,${Buffer.from(fmtTranspiled).toString('base64')}`
+  );
+
+  // 1. Inquiry originally created with Requested Make: Aarti
+  const initialInq = {
+    id: 'inq-mag-aarti',
+    inquiry_number: 'INQ-26-0144',
+    product_name: 'Magnesium Stearate',
+    specification: 'USP',
+    quantity: '26T',
+    supplier_name: 'Aarti',
+    remarks: null,
+    offered_price: 2.35,
+    offered_price_currency: 'USD',
+    price_ready: true,
+  };
+
+  const offeredList = ['S Kant', 'Prachin Pharmachem'];
+  const reqMake = extractRequestedMakeFromInquiry(initialInq, offeredList);
+  assert.equal(reqMake, 'Aarti');
+
+  // 2. Structured requested_make column preserves Aarti even when active supplier_name changes and remarks remain untouched
+  const afterSaveInq = {
+    ...initialInq,
+    requested_make: 'Aarti',
+    supplier_name: 'S Kant',
+    remarks: 'Customer requested COA + MSDS',
+  };
+  assert.equal(extractRequestedMakeFromInquiry(afterSaveInq, offeredList), 'Aarti');
+  assert.equal(afterSaveInq.remarks, 'Customer requested COA + MSDS');
+
+  // Changing active offered supplier to Prachin Pharmachem still preserves requested_make = Aarti
+  const afterSwitchInq = {
+    ...afterSaveInq,
+    supplier_name: 'Prachin Pharmachem',
+  };
+  assert.equal(extractRequestedMakeFromInquiry(afterSwitchInq, offeredList), 'Aarti');
+
+  // Verify idempotent migration & compact "makes · View options" link in InquiryTableExcel
+  const migSrc = fs.readFileSync(
+    path.resolve('supabase/migrations/20261202223000_add_requested_make_to_crm_inquiries.sql'),
+    'utf8'
+  );
+  assert.ok(migSrc.includes('ADD COLUMN IF NOT EXISTS requested_make text'));
+  assert.ok(migSrc.includes('WHERE ci.requested_make IS NULL'));
+  assert.ok(migSrc.includes("requested\\s*make\\s*:"));
+  assert.equal(migSrc.includes('FROM public.pricing_ledger'), false);
+  assert.equal(migSrc.includes('THEN BTRIM(ci.supplier_name)'), false);
+
+  const tableSrc = fs.readFileSync(path.resolve('src/components/crm/InquiryTableExcel.tsx'), 'utf8');
+  assert.ok(tableSrc.includes('makes · View options'));
+  assert.ok(tableSrc.includes('<Layers className="w-3 h-3 shrink-0" />'));
+
+  // 3. Classify offered options against original requested make without mutating either
+  assert.equal(classifyOfferVsRequestedMake(reqMake, 'S Kant'), 'alternative');
+  assert.equal(classifyOfferVsRequestedMake(reqMake, 'Prachin Pharmachem'), 'alternative');
+  assert.equal(classifyOfferVsRequestedMake(reqMake, 'Aarti Drugs Ltd'), 'requested');
+
+  // 4. Legacy supplier fallback & conflict detection
+  assert.deepEqual(
+    resolveCanonicalOfferedSupplier({ offered_make: '', supplier: 'Prachin Pharmachem' }),
+    {
+      value: 'Prachin Pharmachem',
+      hasConflict: false,
+      legacyOfferedMake: '',
+      legacySupplier: 'Prachin Pharmachem',
+    }
+  );
+  const conflict = resolveCanonicalOfferedSupplier({ offered_make: 'S Kant', supplier: 'Prachin Pharmachem' });
+  assert.equal(conflict.hasConflict, true);
+  assert.equal(conflict.value, 'S Kant');
+
+  // 5. Customer quotation shows S Kant and Prachin Pharmachem — NEVER Aarti
+  const quoteHtml = buildCustomerQuotationTableHtml([afterSaveInq], {
+    'inq-mag-aarti': [
+      {
+        id: 'opt-1',
+        inquiry_id: 'inq-mag-aarti',
+        offered_make: 'S Kant',
+        selling_price: 2.35,
+        selling_currency: 'USD',
+        include_in_customer_quote: true,
+      },
+      {
+        id: 'opt-2',
+        inquiry_id: 'inq-mag-aarti',
+        offered_make: 'Prachin Pharmachem',
+        selling_price: 2.15,
+        selling_currency: 'USD',
+        include_in_customer_quote: true,
+      },
+    ],
+  });
+  assert.ok(quoteHtml.includes('S Kant'));
+  assert.ok(quoteHtml.includes('Prachin Pharmachem'));
+  assert.equal(quoteHtml.includes('Aarti'), false);
+});

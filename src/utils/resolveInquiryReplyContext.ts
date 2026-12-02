@@ -5,7 +5,7 @@ import {
   buildReplySubject,
   computeGmailReplyAllRecipients,
   extractEmailAddresses,
-  selectVerifiedGmailCandidate,
+  normalizeSubjectForMatch,
 } from './gmailReplyAll';
 
 export type ReplyContextLookupReason =
@@ -14,6 +14,22 @@ export type ReplyContextLookupReason =
   | 'not_found'
   | 'ambiguous'
   | 'lookup_error';
+
+export interface SmartReplyCandidate {
+  threadId: string;
+  messageId: string;
+  subject: string;
+  replySubject: string;
+  from: string;
+  date: string;
+  snippet: string;
+  to: string[];
+  cc: string[];
+  inReplyTo?: string;
+  references?: string;
+  score: number;
+  matchReasons: string[];
+}
 
 export interface ResolvedInquiryReplyContext {
   found: boolean;
@@ -26,6 +42,163 @@ export interface ResolvedInquiryReplyContext {
   references?: string;
   sourceEmailId?: string;
   gmailMessageId?: string;
+  matchedViaSearch?: boolean;
+  candidates?: SmartReplyCandidate[];
+}
+
+const COMPANY_STOP_WORDS = new Set([
+  'pt', 'cv', 'tbk', 'ltd', 'inc', 'co', 'corp', 'llc', 'gmbh', 'sa', 'pvt',
+  'pharma', 'pharmaceutical', 'pharmaceuticals', 'indonesia', 'india', 'the', 'and',
+]);
+
+function tokenizeSignificant(text: string | null | undefined): string[] {
+  return (text || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 3 && !COMPANY_STOP_WORDS.has(w));
+}
+
+export function scoreCustomerConversationCandidate(
+  candidate: {
+    subject?: string | null;
+    snippet?: string | null;
+    from?: string | null;
+    replyTo?: string | null;
+    to?: string | null;
+    cc?: string | null;
+    date?: string | null;
+  },
+  criteria: {
+    contactEmail?: string | null;
+    productName?: string | null;
+    companyName?: string | null;
+    subjectHint?: string | null;
+    inquiryNumber?: string | null;
+    selfEmails?: readonly string[];
+  }
+): { score: number; reasons: string[] } {
+  let score = 0;
+  const reasons: string[] = [];
+
+  const selfSet = new Set(
+    (criteria.selfEmails && criteria.selfEmails.length > 0
+      ? criteria.selfEmails
+      : DEFAULT_COMPANY_SELF_EMAILS
+    ).map((e) => e.trim().toLowerCase())
+  );
+
+  const haystack = `${candidate.subject || ''} ${candidate.snippet || ''}`.toLowerCase();
+  const participantEmails = [
+    ...extractEmailAddresses(candidate.from),
+    ...extractEmailAddresses(candidate.replyTo),
+    ...extractEmailAddresses(candidate.to),
+    ...extractEmailAddresses(candidate.cc),
+  ].map((e) => e.toLowerCase());
+
+  // 1. Contact email / domain match
+  const targetEmail = extractEmailAddresses(criteria.contactEmail)[0]?.toLowerCase() || '';
+  if (targetEmail) {
+    if (participantEmails.includes(targetEmail)) {
+      score += 45;
+      reasons.push(`Contact email (${targetEmail})`);
+    } else {
+      const targetDomain = targetEmail.split('@')[1] || '';
+      if (
+        targetDomain &&
+        !targetDomain.endsWith('gmail.com') &&
+        !targetDomain.endsWith('yahoo.com') &&
+        participantEmails.some((e) => e.endsWith(`@${targetDomain}`) && !selfSet.has(e))
+      ) {
+        score += 25;
+        reasons.push(`Customer domain (@${targetDomain})`);
+      }
+    }
+  }
+
+  // 2. Product name similarity
+  const prodNorm = (criteria.productName || '').trim().toLowerCase();
+  if (prodNorm.length >= 3) {
+    if (haystack.includes(prodNorm)) {
+      score += 35;
+      reasons.push(`Product match (${criteria.productName})`);
+    } else {
+      const prodTokens = tokenizeSignificant(prodNorm);
+      if (prodTokens.length > 0) {
+        const hits = prodTokens.filter((t) => haystack.includes(t));
+        if (hits.length > 0) {
+          const pts = Math.round((hits.length / prodTokens.length) * 30);
+          score += pts;
+          reasons.push(`Product keywords (${hits.join(', ')})`);
+        }
+      }
+    }
+  }
+
+  // 3. Company / customer identity
+  const compTokens = tokenizeSignificant(criteria.companyName);
+  if (compTokens.length > 0) {
+    const compHaystack = `${haystack} ${(candidate.from || '').toLowerCase()}`;
+    const hits = compTokens.filter((t) => compHaystack.includes(t));
+    if (hits.length > 0) {
+      const pts = Math.min(25, Math.round((hits.length / compTokens.length) * 25));
+      score += pts;
+      reasons.push(`Customer (${hits.join(', ')})`);
+    }
+  }
+
+  // 4. Inquiry number match
+  const inqNum = (criteria.inquiryNumber || '').trim().toLowerCase();
+  if (inqNum && haystack.includes(inqNum)) {
+    score += 30;
+    reasons.push(`Inquiry # (${criteria.inquiryNumber})`);
+  }
+
+  // 5. Subject similarity
+  const hintNorm = normalizeSubjectForMatch(criteria.subjectHint);
+  const candSubjNorm = normalizeSubjectForMatch(candidate.subject);
+  if (hintNorm && candSubjNorm) {
+    if (candSubjNorm === hintNorm || candSubjNorm.includes(hintNorm) || hintNorm.includes(candSubjNorm)) {
+      score += 20;
+      reasons.push('Subject match');
+    } else {
+      const hintTokens = tokenizeSignificant(hintNorm);
+      const hits = hintTokens.filter((t) => candSubjNorm.includes(t));
+      if (hits.length > 0) {
+        score += Math.min(15, hits.length * 5);
+        reasons.push('Subject keywords');
+      }
+    }
+  }
+
+  // 6. Recent email boost (last 7 days)
+  if (candidate.date) {
+    const ageDays = (Date.now() - new Date(candidate.date).getTime()) / 86400000;
+    if (Number.isFinite(ageDays) && ageDays >= -1 && ageDays <= 7) {
+      score += 5;
+    }
+  }
+
+  return { score, reasons };
+}
+
+/**
+ * Picks the best customer-facing message from a Gmail thread, skipping internal
+ * staff messages (Aanvi, Devansh, Kunal, etc.) when an external customer message exists.
+ */
+function pickCustomerMessageFromThread(threadMessages: any[], selfList: string[]): any {
+  const selfSet = new Set(selfList.map((e) => e.toLowerCase()));
+  const externalMessages = threadMessages.filter((m) => {
+    const fromEmails = [
+      ...extractEmailAddresses(m.from),
+      ...extractEmailAddresses(m.replyTo),
+    ].map((e) => e.toLowerCase());
+    return fromEmails.some((e) => !selfSet.has(e));
+  });
+  if (externalMessages.length > 0) {
+    return externalMessages[externalMessages.length - 1];
+  }
+  return threadMessages[threadMessages.length - 1];
 }
 
 /**
@@ -40,6 +213,9 @@ export async function resolveInquiryReplyContext(params: {
   fallbackSubject: string;
   subjectHint?: string | null;
   contactEmail?: string | null;
+  productName?: string | null;
+  companyName?: string | null;
+  inquiryNumber?: string | null;
   inquiryDate?: string | null;
   selfEmails?: readonly string[];
 }): Promise<ResolvedInquiryReplyContext> {
@@ -49,7 +225,9 @@ export async function resolveInquiryReplyContext(params: {
     fallbackSubject,
     subjectHint,
     contactEmail,
-    inquiryDate,
+    productName,
+    companyName,
+    inquiryNumber,
     selfEmails,
   } = params;
   const selfList =
@@ -82,10 +260,13 @@ export async function resolveInquiryReplyContext(params: {
   let gmailThreadId: string | null = inboxRow?.thread_id || null;
 
   if (!gmailMessageId && !gmailThreadId) {
+    // Only match customer-side links when resolving customer reply context so
+    // India supplier threads (india_rfq / source_reply) are never mixed into customer replies.
     const { data: linkRow } = await supabase
       .from('email_inquiry_links')
-      .select('gmail_message_id, gmail_thread_id')
+      .select('gmail_message_id, gmail_thread_id, link_type')
       .eq('inquiry_id', inquiryId)
+      .in('link_type', ['customer_inquiry', 'customer_quote', 'generic'])
       .order('created_at', { ascending: false })
       .limit(1)
       .maybeSingle();
@@ -95,23 +276,15 @@ export async function resolveInquiryReplyContext(params: {
     }
   }
 
-  if (!gmailMessageId && !gmailThreadId) {
-    const { data: reviewRow } = await supabase
-      .from('kunal_ai_email_reviews')
-      .select('gmail_message_id, gmail_thread_id')
-      .eq('matched_inquiry_id', inquiryId)
-      .order('created_at', { ascending: false })
-      .limit(1)
-      .maybeSingle();
-    if (reviewRow) {
-      gmailMessageId = reviewRow.gmail_message_id || null;
-      gmailThreadId = reviewRow.gmail_thread_id || null;
-    }
-  }
-
   const searchFromEmail = extractEmailAddresses(contactEmail)[0]?.toLowerCase() || '';
   const searchSubject = (subjectHint || '').trim();
-  const canSearchFallback = !gmailMessageId && !gmailThreadId && Boolean(searchFromEmail && searchSubject);
+  const hasSmartSignals = Boolean(
+    searchFromEmail ||
+    (productName && productName.trim().length >= 3) ||
+    (companyName && companyName.trim().length >= 3) ||
+    searchSubject
+  );
+  const canSearchFallback = !gmailMessageId && !gmailThreadId && hasSmartSignals;
 
   if (!inboxRow && !gmailMessageId && !gmailThreadId && !canSearchFallback) {
     return {
@@ -126,8 +299,9 @@ export async function resolveInquiryReplyContext(params: {
   // Fetch live Gmail headers (Reply-To, To, CC, Message-ID, References)
   let liveMsg: any = null;
   let lookupReason: ReplyContextLookupReason = 'not_found';
+  let ambiguousCandidates: SmartReplyCandidate[] = [];
 
-  if (gmailMessageId || gmailThreadId || canSearchFallback) {
+  if (gmailMessageId || gmailThreadId) {
     try {
       const { data: msgData, error: invokeError } = await supabase.functions.invoke('gmail-inbox-message', {
         body: {
@@ -135,77 +309,173 @@ export async function resolveInquiryReplyContext(params: {
           emailAddress: 'sales@avira.co.id',
           messageId: gmailMessageId || undefined,
           threadId: gmailThreadId || undefined,
-          searchSubject: canSearchFallback ? searchSubject : undefined,
-          searchFromEmail: canSearchFallback ? searchFromEmail : undefined,
           includeThread: true,
         },
       });
 
       if (invokeError) {
         lookupReason = 'lookup_error';
-      } else if (msgData?.code === 'AMBIGUOUS_MATCH') {
-        lookupReason = 'ambiguous';
       } else if (msgData?.success) {
         if (Array.isArray(msgData.thread_messages) && msgData.thread_messages.length > 0) {
-          const targetId = gmailMessageId || msgData.message?.messageId;
-          liveMsg =
-            msgData.thread_messages.find((m: any) => m.messageId === targetId) ||
-            msgData.thread_messages[msgData.thread_messages.length - 1];
+          liveMsg = pickCustomerMessageFromThread(msgData.thread_messages, selfList);
         } else if (msgData.message) {
           liveMsg = msgData.message;
         }
       }
+    } catch (err) {
+      console.warn('[resolveInquiryReplyContext] Live Gmail header fetch skipped:', err);
+      lookupReason = 'lookup_error';
+    }
+  } else if (canSearchFallback) {
+    try {
+      // Multi-signal search across last 7 days (including archived emails) in sales@avira.co.id
+      const queries: string[] = [];
+      if (searchFromEmail) {
+        queries.push(`newer_than:7d (from:(${searchFromEmail}) OR to:(${searchFromEmail}))`);
+      }
+      const prodTokens = tokenizeSignificant(productName).slice(0, 3);
+      if (prodTokens.length > 0) {
+        queries.push(`newer_than:7d (${prodTokens.join(' ')})`);
+      }
+      const compTokens = tokenizeSignificant(companyName).slice(0, 2);
+      if (compTokens.length > 0) {
+        queries.push(`newer_than:7d (${compTokens.join(' ')})`);
+      }
 
-      // Unified fallback via gmail-inbox-list (same search backend as Inbox) if direct search did not resolve
-      if (!liveMsg && lookupReason !== 'ambiguous' && canSearchFallback) {
-        const cleanSubj = searchSubject.replace(/"/g, '').trim();
+      const rawMap = new Map<string, any>();
+      for (const q of queries.slice(0, 3)) {
         const { data: listData } = await supabase.functions.invoke('gmail-inbox-list', {
           body: {
             account: 'crm',
             emailAddress: 'sales@avira.co.id',
-            query: `from:(${searchFromEmail}) "${cleanSubj}"`,
-            maxResults: 10,
+            query: q,
+            maxResults: 15,
           },
         });
         if (listData?.success && Array.isArray(listData.messages)) {
-          const verified = selectVerifiedGmailCandidate(
-            listData.messages.map((m: any) => ({
-              messageId: m.messageId,
-              threadId: m.threadId || m.messageId,
-              from: m.from,
-              replyTo: m.replyTo,
-              subject: m.subject,
-              internalDateMs: m.internalDateMs ?? (m.date ? new Date(m.date).getTime() : null),
-            })),
-            searchFromEmail,
-            searchSubject
-          );
-          if (verified.status === 'ambiguous') {
-            lookupReason = 'ambiguous';
-          } else if (verified.status === 'found') {
-            const { data: fullData } = await supabase.functions.invoke('gmail-inbox-message', {
-              body: {
-                account: 'crm',
-                emailAddress: 'sales@avira.co.id',
-                messageId: verified.candidate.messageId,
-                threadId: verified.candidate.threadId,
-                includeThread: true,
-              },
-            });
-            if (fullData?.success) {
-              if (Array.isArray(fullData.thread_messages) && fullData.thread_messages.length > 0) {
-                liveMsg =
-                  fullData.thread_messages.find((m: any) => m.messageId === verified.candidate.messageId) ||
-                  fullData.thread_messages[fullData.thread_messages.length - 1];
-              } else if (fullData.message) {
-                liveMsg = fullData.message;
-              }
-            }
+          for (const m of listData.messages) {
+            const key = m.threadId || m.messageId;
+            if (!key || rawMap.has(key)) continue;
+            rawMap.set(key, m);
           }
         }
       }
+
+      const scored = Array.from(rawMap.values())
+        .map((m) => {
+          const s = scoreCustomerConversationCandidate(
+            {
+              subject: m.subject,
+              snippet: m.snippet,
+              from: m.from,
+              replyTo: m.replyTo,
+              to: m.to,
+              cc: m.cc,
+              date: m.date,
+            },
+            {
+              contactEmail,
+              productName,
+              companyName,
+              subjectHint,
+              inquiryNumber,
+              selfEmails: selfList,
+            }
+          );
+          return { msg: m, ...s };
+        })
+        .filter((x) => x.score >= 30)
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 5);
+
+      const resolvedThreads: SmartReplyCandidate[] = [];
+      for (const item of scored) {
+        const { data: fullData } = await supabase.functions.invoke('gmail-inbox-message', {
+          body: {
+            account: 'crm',
+            emailAddress: 'sales@avira.co.id',
+            messageId: item.msg.messageId,
+            threadId: item.msg.threadId,
+            includeThread: true,
+          },
+        });
+        if (!fullData?.success) continue;
+        const threadMsgs: any[] =
+          Array.isArray(fullData.thread_messages) && fullData.thread_messages.length > 0
+            ? fullData.thread_messages
+            : fullData.message
+              ? [fullData.message]
+              : [];
+        if (threadMsgs.length === 0) continue;
+
+        const targetMsg = pickCustomerMessageFromThread(threadMsgs, selfList);
+        const recips = computeGmailReplyAllRecipients({
+          from: targetMsg.from || '',
+          replyTo: targetMsg.replyTo || '',
+          to: targetMsg.to || '',
+          cc: targetMsg.cc || '',
+          selfEmails: selfList,
+        });
+        // Skip internal-only threads that have zero external recipients
+        if (recips.to.length === 0 && recips.cc.length === 0) continue;
+
+        const hdrs = buildReplyHeaders(
+          targetMsg.rfcMessageId || undefined,
+          targetMsg.references || undefined
+        );
+        resolvedThreads.push({
+          threadId: targetMsg.threadId || item.msg.threadId || item.msg.messageId,
+          messageId: targetMsg.messageId || item.msg.messageId,
+          subject: targetMsg.subject || item.msg.subject || '(No Subject)',
+          replySubject: buildReplySubject(targetMsg.subject || item.msg.subject, fallbackSubject),
+          from: targetMsg.from || item.msg.from || '',
+          date: targetMsg.date || item.msg.date || '',
+          snippet: targetMsg.snippet || item.msg.snippet || '',
+          to: recips.to,
+          cc: recips.cc,
+          inReplyTo: hdrs.inReplyTo,
+          references: hdrs.references,
+          score: item.score,
+          matchReasons: item.reasons,
+        });
+      }
+
+      if (resolvedThreads.length === 1) {
+        const only = resolvedThreads[0];
+        return {
+          found: true,
+          reason: 'found',
+          to: only.to,
+          cc: only.cc,
+          subject: only.replySubject,
+          threadId: only.threadId,
+          inReplyTo: only.inReplyTo,
+          references: only.references,
+          gmailMessageId: only.messageId,
+          matchedViaSearch: true,
+        };
+      } else if (resolvedThreads.length > 1) {
+        const top = resolvedThreads[0];
+        const second = resolvedThreads[1];
+        if (top.score >= 60 && top.score - second.score >= 25) {
+          return {
+            found: true,
+            reason: 'found',
+            to: top.to,
+            cc: top.cc,
+            subject: top.replySubject,
+            threadId: top.threadId,
+            inReplyTo: top.inReplyTo,
+            references: top.references,
+            gmailMessageId: top.messageId,
+            matchedViaSearch: true,
+          };
+        }
+        lookupReason = 'ambiguous';
+        ambiguousCandidates = resolvedThreads;
+      }
     } catch (err) {
-      console.warn('[resolveInquiryReplyContext] Live Gmail header fetch skipped:', err);
+      console.warn('[resolveInquiryReplyContext] Smart Gmail search skipped:', err);
       lookupReason = 'lookup_error';
     }
   }
@@ -217,6 +487,7 @@ export async function resolveInquiryReplyContext(params: {
       to: [],
       cc: [],
       subject: fallbackSubject,
+      candidates: ambiguousCandidates.length > 0 ? ambiguousCandidates : undefined,
     };
   }
 

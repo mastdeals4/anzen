@@ -22,6 +22,12 @@ import {
   type KunalReplyMultiOption,
 } from '../components/crm/KunalInternalReplyModal';
 import { KunalEmailEvidenceDrawer } from '../components/pricing/KunalEmailEvidenceDrawer';
+import { KunalPricingInbox } from '../components/pricing/KunalPricingInbox';
+import { ManufacturerOptionsManagerModal } from '../components/pricing/ManufacturerOptionsManagerModal';
+import {
+  classifyOfferVsRequestedMake,
+  extractRequestedMakeFromInquiry,
+} from '../utils/supplierMakeHelpers';
 import { ImportInfo } from '../components/ImportInfo';
 import { getSignedUrlCached } from '../utils/signedUrlCache';
 import { uploadOptimizedFile } from '../services/storage/uploadOptimizationService';
@@ -46,6 +52,11 @@ import {
   FileText,
   X,
   FolderArchive,
+  Inbox,
+  RotateCcw,
+  ArrowUp,
+  ArrowDown,
+  Calculator,
 } from 'lucide-react';
 import { FloatingField, FLOAT_INPUT } from '../components/finance/FloatingField';
 import { SapRow } from '../components/finance/SapLayout';
@@ -356,6 +367,7 @@ export function PricingWorksheet() {
   const [allInquiriesList, setAllInquiriesList] = useState<CrmInquiryItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [expandedFclRowId, setExpandedFclRowId] = useState<string | null>(null);
   const [savingId, setSavingId] = useState<string | null>(null);
   const [ignoringId, setIgnoringId] = useState<string | null>(null);
   const [makeOptions, setMakeOptions] = useState<string[]>([]);
@@ -431,6 +443,30 @@ export function PricingWorksheet() {
   const [page, setPage] = useState<number>(1);
   const [pageSize, setPageSize] = useState<number>(50);
 
+  // Top-level Workspace Tabs ('queue' | 'inbox') — preserves queue state when switching
+  const [activeWorkspaceTab, setActiveWorkspaceTab] = useState<'queue' | 'inbox'>('queue');
+
+  // Scan Breakdown Summary
+  const [lastScanSummary, setLastScanSummary] = useState<{
+    label: string;
+    emailsFound: number;
+    successfullyExtracted: number;
+    alreadyProcessed: number;
+    skippedWithReason: number;
+    skippedReasons: Record<string, number>;
+    failedExtraction: number;
+    stillPending: number;
+  } | null>(null);
+
+  // Bulk Selection & Soft-Dismissal with Undo
+  const [selectedRowIds, setSelectedRowIds] = useState<Set<string>>(new Set());
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const [bulkDeleting, setBulkDeleting] = useState(false);
+  const [lastDismissedUndo, setLastDismissedUndo] = useState<
+    Array<{ id: string; previousActionStatus: string; previousRawResult: any }>
+  >([]);
+  const [undoingDismiss, setUndoingDismiss] = useState(false);
+
   // Send to Team Modal target
   const [replyTarget, setReplyTarget] = useState<{
     inquiry: KunalReplyInquiry;
@@ -441,6 +477,7 @@ export function PricingWorksheet() {
 
   // Internal Email Evidence Drawer target
   const [evidenceDrawerRow, setEvidenceDrawerRow] = useState<UnifiedPricingRow | null>(null);
+  const [optionsManagerRow, setOptionsManagerRow] = useState<UnifiedPricingRow | null>(null);
 
   // Document Upload State in Expanded Row
   const [uploadingDocRowId, setUploadingDocRowId] = useState<string | null>(null);
@@ -880,7 +917,7 @@ export function PricingWorksheet() {
         .from('crm_inquiries')
         .select(`
           id, inquiry_number, aceerp_no, company_name, product_name, specification,
-          quantity, supplier_name, source_status, document_status, kunal_price_status,
+          quantity, supplier_name, requested_make, source_status, document_status, kunal_price_status,
           quote_status, purchase_price, offered_price, purchase_price_currency,
           offered_price_currency, remarks, kunal_pricing_requested_at, created_at
         `)
@@ -1056,8 +1093,11 @@ export function PricingWorksheet() {
         // DO NOT use old CRM purchase_price as calculated landed cost or source price!
         const sourcePrice: number | null = selectedOpt?.source_price != null ? Number(selectedOpt.source_price) : null;
         const sourceCurrency: 'INR' | 'USD' = (selectedOpt?.source_currency as any) === 'USD' ? 'USD' : 'INR';
-        const requestedMake = inq.supplier_name || '';
-        const offeredMake = selectedOpt?.offered_make || inq.supplier_name || '';
+        const requestedMake = extractRequestedMakeFromInquiry(
+          inq,
+          inqOpts.map(o => o.offered_make || o.supplier || '')
+        );
+        const offeredMake = selectedOpt?.offered_make || selectedOpt?.supplier || inq.supplier_name || '';
         const supplierName = selectedOpt?.supplier || '';
 
         // REQUIREMENT #2: Load existing saved customer quote correctly.
@@ -1231,7 +1271,7 @@ export function PricingWorksheet() {
       // Second pass: Merge ALL AI Reviews (Requirement #1, #2, #3, #5)
       for (const rev of aiReviews || []) {
         const raw = rev.raw_result || {};
-        if (raw.fastFiltered) continue;
+        if (raw.fastFiltered || raw.dismissed) continue;
 
         // Collect all extracted product blocks from raw_result or rev
         const allRawRows: any[] = Array.isArray(raw.extractionRows) && raw.extractionRows.length > 0
@@ -1396,6 +1436,51 @@ export function PricingWorksheet() {
 
             if (extractedMake && !targetRow.offeredMake) {
               targetRow.offeredMake = extractedMake;
+            }
+            if ((extractedPrice !== null || extractedMake) && allRawRows.length > 1) {
+              const existingOpts = targetRow.allPricingOptions || [];
+              const alreadyHasOffer = existingOpts.some(
+                (o) =>
+                  (o.offered_make || '').toLowerCase() === extractedMake.toLowerCase() &&
+                  o.source_price === extractedPrice
+              );
+              if (!alreadyHasOffer) {
+                const offerCalc = calculateCanonicalPricing(
+                  extractedPrice,
+                  extractedCurrency,
+                  targetRow.quantity,
+                  loadedConfig,
+                  {
+                    containerType: targetRow.containerType,
+                    packingType: targetRow.packingType,
+                    effectiveInrRate: block.calculator_overrides?.effectiveInrRate ?? targetRow.effectiveInrRate,
+                    indiaMarginPct: block.calculator_overrides?.indiaMarginPct ?? targetRow.indiaMarginPct,
+                    freightUsdPerKg: block.calculator_overrides?.freightUsdPerKg ?? targetRow.freightUsdPerKg,
+                    dutyPct: block.calculator_overrides?.dutyPct ?? targetRow.dutyPct,
+                    insurancePct: block.calculator_overrides?.insurancePct ?? targetRow.insurancePct,
+                    clearanceUsd: block.calculator_overrides?.clearanceUsd ?? targetRow.clearanceUsd,
+                    indonesiaMarginPct: block.calculator_overrides?.indonesiaMarginPct ?? targetRow.indonesiaMarginPct,
+                    quotePriceOverride: block.quote_price ?? null,
+                  },
+                );
+                targetRow.allPricingOptions = [
+                  ...existingOpts,
+                  {
+                    id: `ai-offer-${rev.id}-${idx}`,
+                    inquiry_id: targetRow.inquiryId || undefined,
+                    source_type: 'india',
+                    offered_make: extractedMake,
+                    supplier: block.supplier_name || rev.from_email || '',
+                    source_price: extractedPrice,
+                    source_currency: extractedCurrency,
+                    selling_price: offerCalc.quotePrice,
+                    selling_currency: 'USD',
+                    landed_cost_usd: offerCalc.landedCostUsd,
+                    suggested_quote_usd: offerCalc.suggestedQuoteUsd,
+                    is_selected: existingOpts.length === 0,
+                  },
+                ];
+              }
             }
             if (raw.alternativeMake?.detected) {
               targetRow.alternativeMakeDetected = true;
@@ -1569,6 +1654,16 @@ export function PricingWorksheet() {
         const pricing = summary.pricing_detected ?? summary.pricing;
         const docs = summary.documents_detected ?? summary.documents;
         const needsRev = summary.needs_review ?? 0;
+        setLastScanSummary({
+          label: 'Check Now',
+          emailsFound: summary.emails_found ?? summary.messages_found ?? 0,
+          successfullyExtracted: summary.successfully_extracted ?? processed,
+          alreadyProcessed: summary.already_processed ?? 0,
+          skippedWithReason: summary.skipped_with_reason ?? 0,
+          skippedReasons: summary.skipped_reasons ?? {},
+          failedExtraction: summary.failed_extraction ?? 0,
+          stillPending: summary.still_pending ?? summary.remaining ?? 0,
+        });
         showToast({
           type: 'success',
           title: 'Background Agent Scan Complete',
@@ -1590,6 +1685,12 @@ export function PricingWorksheet() {
     let batchCount = 0;
     let totalFound = 0;
     let totalProcessed = 0;
+    let totalExtracted = 0;
+    let totalAlreadyProcessed = 0;
+    let totalSkipped = 0;
+    let totalFailed = 0;
+    let lastStillPending = 0;
+    const mergedSkippedReasons: Record<string, number> = {};
     let totalPricing = 0;
     let totalDocs = 0;
     let pageToken: string | undefined = undefined;
@@ -1607,7 +1708,7 @@ export function PricingWorksheet() {
 
         const summary: AgentScanSummary = await runSapjGmailAgent({
           scanLast7Days: true,
-          maxMessages: 50,
+          maxMessages: 100,
           pageToken,
         });
 
@@ -1620,8 +1721,18 @@ export function PricingWorksheet() {
           break;
         }
 
-        totalFound += summary.messages_found || 0;
+        totalFound += summary.emails_found ?? summary.messages_found ?? 0;
         totalProcessed += summary.messages_processed ?? summary.scanned ?? 0;
+        totalExtracted += summary.successfully_extracted ?? summary.messages_processed ?? 0;
+        totalAlreadyProcessed += summary.already_processed ?? 0;
+        totalSkipped += summary.skipped_with_reason ?? 0;
+        totalFailed += summary.failed_extraction ?? 0;
+        lastStillPending = summary.still_pending ?? summary.remaining ?? 0;
+        if (summary.skipped_reasons) {
+          for (const [reason, count] of Object.entries(summary.skipped_reasons)) {
+            mergedSkippedReasons[reason] = (mergedSkippedReasons[reason] || 0) + count;
+          }
+        }
         totalPricing += summary.pricing_detected ?? summary.pricing ?? 0;
         totalDocs += summary.documents_detected ?? summary.documents ?? 0;
 
@@ -1641,6 +1752,17 @@ export function PricingWorksheet() {
           pageToken = undefined;
         }
       }
+
+      setLastScanSummary({
+        label: `Last 7 Days (${batchCount} batch${batchCount === 1 ? '' : 'es'})`,
+        emailsFound: totalFound,
+        successfullyExtracted: totalExtracted,
+        alreadyProcessed: totalAlreadyProcessed,
+        skippedWithReason: totalSkipped,
+        skippedReasons: mergedSkippedReasons,
+        failedExtraction: totalFailed,
+        stillPending: lastStillPending,
+      });
 
       setLastCheckedTime(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
       setNextCheckWibTime(computeNextWib());
@@ -2444,11 +2566,23 @@ export function PricingWorksheet() {
     if (!row) return;
     const options = [...(row.allPricingOptions || [])];
     const targetOpt = options[optionIndex];
-    if (targetOpt?.id) {
+    if (targetOpt?.id && !targetOpt.id.startsWith('ai-offer-')) {
       await supabase.from('crm_inquiry_pricing_options').delete().eq('id', targetOpt.id);
     }
     options.splice(optionIndex, 1);
     updateRow(rowId, { allPricingOptions: options });
+  };
+
+  const handleMoveOption = (rowId: string, optionIndex: number, direction: 'up' | 'down') => {
+    setRows(prev => prev.map(r => {
+      if (r.id !== rowId) return r;
+      const options = [...(r.allPricingOptions || [])];
+      const targetIndex = direction === 'up' ? optionIndex - 1 : optionIndex + 1;
+      if (targetIndex < 0 || targetIndex >= options.length) return r;
+      const [moved] = options.splice(optionIndex, 1);
+      options.splice(targetIndex, 0, moved);
+      return { ...r, allPricingOptions: options };
+    }));
   };
 
   // DELETE / IGNORE FROM NEED ACTION (Requirement #4)
@@ -2500,6 +2634,163 @@ export function PricingWorksheet() {
     }
   };
 
+  // BULK SELECTION & SOFT-DELETE (DISMISS) WITH UNDO
+  const toggleSelectRow = (rowId: string) => {
+    setSelectedRowIds(prev => {
+      const next = new Set(prev);
+      if (next.has(rowId)) next.delete(rowId);
+      else next.add(rowId);
+      return next;
+    });
+  };
+
+  const allPageSelected =
+    paginatedRows.length > 0 && paginatedRows.every(r => selectedRowIds.has(r.id));
+
+  const toggleSelectPage = () => {
+    setSelectedRowIds(prev => {
+      const next = new Set(prev);
+      if (allPageSelected) {
+        paginatedRows.forEach(r => next.delete(r.id));
+      } else {
+        paginatedRows.forEach(r => next.add(r.id));
+      }
+      return next;
+    });
+  };
+
+  const selectAllFiltered = () => {
+    setSelectedRowIds(new Set(displayedRows.map(r => r.id)));
+  };
+
+  const clearSelection = () => {
+    setSelectedRowIds(new Set());
+  };
+
+  const selectedRowsList = useMemo(
+    () => rows.filter(r => selectedRowIds.has(r.id)),
+    [rows, selectedRowIds]
+  );
+  const selectedDismissableRows = useMemo(
+    () => selectedRowsList.filter(r => Boolean(r.aiReviewId)),
+    [selectedRowsList]
+  );
+  const selectedNonAiCount = selectedRowsList.length - selectedDismissableRows.length;
+
+  const handleConfirmBulkDelete = async () => {
+    if (selectedDismissableRows.length === 0) {
+      setDeleteConfirmOpen(false);
+      showToast({
+        type: 'info',
+        title: 'No AI Queue Items Selected',
+        message: 'Only AI-extracted email review rows can be dismissed from the Pricing Queue. CRM inquiries are never deleted.',
+      });
+      return;
+    }
+
+    setBulkDeleting(true);
+    try {
+      const reviewIds = Array.from(
+        new Set(selectedDismissableRows.map(r => r.aiReviewId!).filter(Boolean))
+      );
+      const { data: existingReviews, error: fetchErr } = await supabase
+        .from('kunal_ai_email_reviews')
+        .select('id, action_status, raw_result')
+        .in('id', reviewIds);
+      if (fetchErr) throw fetchErr;
+
+      const now = new Date().toISOString();
+      const undoSnapshots: Array<{ id: string; previousActionStatus: string; previousRawResult: any }> = [];
+
+      for (const rev of (existingReviews || []) as Array<{
+        id: string;
+        action_status: string | null;
+        raw_result: any;
+      }>) {
+        undoSnapshots.push({
+          id: rev.id,
+          previousActionStatus: rev.action_status || 'pending_review',
+          previousRawResult: rev.raw_result || {},
+        });
+        const nextRaw = {
+          ...(rev.raw_result || {}),
+          dismissed: true,
+          dismissed_at: now,
+        };
+        const { error: upErr } = await supabase
+          .from('kunal_ai_email_reviews')
+          .update({
+            action_status: 'no_action',
+            raw_result: nextRaw,
+            updated_at: now,
+          })
+          .eq('id', rev.id);
+        if (upErr) throw upErr;
+      }
+
+      setLastDismissedUndo(undoSnapshots);
+      setSelectedRowIds(new Set());
+      setDeleteConfirmOpen(false);
+      await loadData();
+
+      showToast({
+        type: 'success',
+        title: 'Dismissed from Pricing Queue',
+        message: `Dismissed ${undoSnapshots.length} AI queue item(s)${
+          selectedNonAiCount > 0
+            ? ` (${selectedNonAiCount} CRM inquiry row(s) preserved untouched)`
+            : ''
+        }. Use Undo to restore.`,
+      });
+    } catch (err: any) {
+      showToast({
+        type: 'error',
+        title: 'Bulk Delete Failed',
+        message: err?.message || 'Failed to dismiss selected rows.',
+      });
+    } finally {
+      setBulkDeleting(false);
+    }
+  };
+
+  const handleUndoDismiss = async () => {
+    if (lastDismissedUndo.length === 0) return;
+    setUndoingDismiss(true);
+    try {
+      const now = new Date().toISOString();
+      for (const snap of lastDismissedUndo) {
+        const restoredRaw = { ...(snap.previousRawResult || {}) };
+        delete restoredRaw.dismissed;
+        delete restoredRaw.dismissed_at;
+        const { error } = await supabase
+          .from('kunal_ai_email_reviews')
+          .update({
+            action_status: snap.previousActionStatus,
+            raw_result: restoredRaw,
+            updated_at: now,
+          })
+          .eq('id', snap.id);
+        if (error) throw error;
+      }
+      const restoredCount = lastDismissedUndo.length;
+      setLastDismissedUndo([]);
+      await loadData();
+      showToast({
+        type: 'success',
+        title: 'Restored',
+        message: `Restored ${restoredCount} dismissed item(s) back to the Pricing Queue.`,
+      });
+    } catch (err: any) {
+      showToast({
+        type: 'error',
+        title: 'Undo Failed',
+        message: err?.message || 'Could not restore dismissed items.',
+      });
+    } finally {
+      setUndoingDismiss(false);
+    }
+  };
+
   // SAVE action (Explicit confirmation that transitions status)
   const handleSaveRow = async (row: UnifiedPricingRow) => {
     setSavingId(row.id);
@@ -2545,9 +2836,10 @@ export function PricingWorksheet() {
         const isCurrent = opt.id
           ? opt.id === row.pricingOptionId
           : (opt.offered_make === row.offeredMake || (!row.pricingOptionId && i === 0));
+        const realOptId = opt.id && !opt.id.startsWith('ai-offer-') ? opt.id : null;
 
         return {
-          id: opt.id || null,
+          id: realOptId,
           inquiry_id: targetInquiryId,
           source_type: opt.source_type || row.sourceType || 'india',
           offered_make: opt.offered_make || row.requestedMake,
@@ -2610,8 +2902,9 @@ export function PricingWorksheet() {
             updated_at: now,
           };
 
-          if (opt.id) {
-            await supabase.from('crm_inquiry_pricing_options').update(optPayload).eq('id', opt.id);
+          const realOptId = opt.id && !opt.id.startsWith('ai-offer-') ? opt.id : null;
+          if (realOptId) {
+            await supabase.from('crm_inquiry_pricing_options').update(optPayload).eq('id', realOptId);
           } else {
             await supabase.from('crm_inquiry_pricing_options').insert({
               ...optPayload,
@@ -2671,6 +2964,7 @@ export function PricingWorksheet() {
           price_ready: isQuoteEntered,
           quote_status: 'not_sent',
           supplier_name: row.offeredMake || row.requestedMake,
+          requested_make: row.requestedMake || null,
           remarks: row.remarks || null,
           source_status: row.sourcePrice ? 'received' : 'waiting_reply',
           document_status: hasCoaDoc ? 'received' : (row.documents.length > 0 ? 'received' : 'pending'),
@@ -2814,6 +3108,42 @@ export function PricingWorksheet() {
       </datalist>
 
       <div className="p-4 md:p-6 space-y-3">
+        {/* TOP-LEVEL WORKSPACE TABS (Pricing Queue vs Inbox) */}
+        <div className="flex items-center justify-between border-b border-gray-200 pb-2">
+          <div className="inline-flex items-center gap-1 bg-gray-100 p-1 rounded-lg border border-gray-200">
+            <button
+              type="button"
+              onClick={() => setActiveWorkspaceTab('queue')}
+              className={`px-3.5 py-1.5 rounded-md text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer ${
+                activeWorkspaceTab === 'queue'
+                  ? 'bg-white text-blue-700 shadow-2xs border border-gray-200'
+                  : 'text-gray-600 hover:text-gray-900'
+              }`}
+            >
+              <Sparkles className="w-3.5 h-3.5" />
+              Pricing Queue
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveWorkspaceTab('inbox')}
+              className={`px-3.5 py-1.5 rounded-md text-xs font-semibold flex items-center gap-1.5 transition-colors cursor-pointer ${
+                activeWorkspaceTab === 'inbox'
+                  ? 'bg-white text-blue-700 shadow-2xs border border-gray-200'
+                  : 'text-gray-600 hover:text-gray-900'
+              }`}
+            >
+              <Inbox className="w-3.5 h-3.5" />
+              Inbox
+              <span className="text-[10px] font-normal text-gray-500">(kunal@avira.co.id)</span>
+            </button>
+          </div>
+        </div>
+
+        {activeWorkspaceTab === 'inbox' && (
+          <KunalPricingInbox onQueueUpdated={() => { void loadData(); }} />
+        )}
+
+        <div className={activeWorkspaceTab === 'queue' ? 'space-y-3' : 'hidden'}>
         {/* ============================================================ */}
         {/* 1. TOP BAR & BACKGROUND AGENT CONTROLS */}
         {/* ============================================================ */}
@@ -3108,6 +3438,108 @@ export function PricingWorksheet() {
           </div>
         </div>
 
+        {/* Scan Breakdown Summary Banner */}
+        {lastScanSummary && (
+          <div className="bg-white border border-gray-200 rounded-lg px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-3 shadow-2xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="font-semibold text-gray-800">{lastScanSummary.label}:</span>
+              <span className="px-2 py-0.5 rounded bg-gray-100 text-gray-800">
+                Emails found: <strong>{lastScanSummary.emailsFound}</strong>
+              </span>
+              <span className="px-2 py-0.5 rounded bg-emerald-50 text-emerald-800 border border-emerald-200">
+                Successfully extracted: <strong>{lastScanSummary.successfullyExtracted}</strong>
+              </span>
+              <span className="px-2 py-0.5 rounded bg-blue-50 text-blue-800 border border-blue-200">
+                Already processed: <strong>{lastScanSummary.alreadyProcessed}</strong>
+              </span>
+              <span
+                className="px-2 py-0.5 rounded bg-amber-50 text-amber-800 border border-amber-200"
+                title={Object.entries(lastScanSummary.skippedReasons)
+                  .map(([k, v]) => `${k}: ${v}`)
+                  .join(', ') || 'No skipped emails'}
+              >
+                Skipped: <strong>{lastScanSummary.skippedWithReason}</strong>
+                {Object.keys(lastScanSummary.skippedReasons).length > 0 && (
+                  <span className="ml-1 text-[10px] text-amber-700">
+                    ({Object.entries(lastScanSummary.skippedReasons)
+                      .map(([k, v]) => `${k}: ${v}`)
+                      .join(', ')})
+                  </span>
+                )}
+              </span>
+              {lastScanSummary.failedExtraction > 0 && (
+                <span className="px-2 py-0.5 rounded bg-red-50 text-red-800 border border-red-200">
+                  Failed extraction: <strong>{lastScanSummary.failedExtraction}</strong>
+                </span>
+              )}
+              <span className="px-2 py-0.5 rounded bg-purple-50 text-purple-800 border border-purple-200">
+                Still pending: <strong>{lastScanSummary.stillPending}</strong>
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setLastScanSummary(null)}
+              className="text-gray-400 hover:text-gray-600"
+              title="Dismiss summary"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        )}
+
+        {/* Bulk Selection & Undo Bar */}
+        {(selectedRowIds.size > 0 || lastDismissedUndo.length > 0) && (
+          <div className="bg-blue-50 border border-blue-200 rounded-lg px-3.5 py-2 text-xs flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {selectedRowIds.size > 0 && (
+                <>
+                  <span className="font-semibold text-blue-900">
+                    {selectedRowIds.size} selected
+                  </span>
+                  {displayedRows.length > paginatedRows.length &&
+                    selectedRowIds.size < displayedRows.length && (
+                      <button
+                        type="button"
+                        onClick={selectAllFiltered}
+                        className="text-blue-700 hover:underline font-medium cursor-pointer"
+                      >
+                        Select all {displayedRows.length} filtered results
+                      </button>
+                    )}
+                  <button
+                    type="button"
+                    onClick={clearSelection}
+                    className="text-gray-600 hover:underline cursor-pointer"
+                  >
+                    Clear selection
+                  </button>
+                </>
+              )}
+              {lastDismissedUndo.length > 0 && (
+                <button
+                  type="button"
+                  disabled={undoingDismiss}
+                  onClick={() => void handleUndoDismiss()}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-white border border-blue-300 text-blue-800 font-medium hover:bg-blue-100 disabled:opacity-50 cursor-pointer"
+                >
+                  <RotateCcw className="w-3 h-3" />
+                  Undo Dismiss ({lastDismissedUndo.length})
+                </button>
+              )}
+            </div>
+            {selectedRowIds.size > 0 && (
+              <button
+                type="button"
+                onClick={() => setDeleteConfirmOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1 rounded bg-red-600 text-white font-medium hover:bg-red-700 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Delete Selected ({selectedRowIds.size})
+              </button>
+            )}
+          </div>
+        )}
+
         {/* ============================================================ */}
         {/* 3. OPERATIONAL PRICING SPREADSHEET TABLE */}
         {/* ============================================================ */}
@@ -3116,6 +3548,15 @@ export function PricingWorksheet() {
             <table className="w-full text-left text-xs border-collapse">
               <thead className="bg-gray-50 border-b border-gray-200 text-gray-600 font-semibold text-[10px] uppercase tracking-wider select-none">
                 <tr>
+                  <th className="py-2 px-2 w-8 text-center border-r border-gray-200">
+                    <input
+                      type="checkbox"
+                      aria-label="Select all rows on current page"
+                      checked={allPageSelected}
+                      onChange={toggleSelectPage}
+                      className="rounded border-gray-300 cursor-pointer"
+                    />
+                  </th>
                   <th className="py-2 px-2 w-32 border-r border-gray-200">INQUIRY / ACE</th>
                   <th className="py-2 px-2 w-36 border-r border-gray-200">CUSTOMER</th>
                   <th className="py-2 px-2 w-48 border-r border-gray-200">PRODUCT</th>
@@ -3143,14 +3584,14 @@ export function PricingWorksheet() {
               <tbody className="divide-y divide-gray-100 font-normal text-gray-800">
                 {loading ? (
                   <tr>
-                    <td colSpan={13} className="py-12 text-center text-gray-400">
+                    <td colSpan={14} className="py-12 text-center text-gray-400">
                       <RefreshCw className="w-5 h-5 animate-spin mx-auto mb-2 text-blue-600" />
                       Loading pricing worksheet...
                     </td>
                   </tr>
                 ) : displayedRows.length === 0 ? (
                   <tr>
-                    <td colSpan={13} className="py-12 text-center">
+                    <td colSpan={14} className="py-12 text-center">
                       <CheckCircle2 className="w-8 h-8 text-green-500 mx-auto mb-2 opacity-80" />
                       <p className="text-sm font-semibold text-gray-700">No rows in this view.</p>
                       <p className="text-xs text-gray-500 mt-1">
@@ -3178,6 +3619,15 @@ export function PricingWorksheet() {
                               : 'hover:bg-gray-50'
                           }`}
                         >
+                          <td className="py-1 px-2 text-center border-r border-gray-200">
+                            <input
+                              type="checkbox"
+                              aria-label={`Select ${row.inquiryNumber || row.productName}`}
+                              checked={selectedRowIds.has(row.id)}
+                              onChange={() => toggleSelectRow(row.id)}
+                              className="rounded border-gray-300 cursor-pointer"
+                            />
+                          </td>
                           {/* ACE / Inquiry Cell */}
                           <td className="py-1 px-2 border-r border-gray-200">
                             <div className="flex items-center gap-1 font-mono font-medium">
@@ -3471,23 +3921,42 @@ export function PricingWorksheet() {
                         {/* ============================================================ */}
                         {isExpanded && (
                           <tr className="bg-gray-50 border-b-2 border-blue-200">
-                            <td colSpan={13} className="p-3">
+                            <td colSpan={14} className="p-3">
                               <div className="bg-white border border-gray-200 rounded-lg p-3 shadow-2xs space-y-3">
                                 {/* Grid Layout: Supplier Source Rate | Real Import Calculation | Quote & Actions */}
-                                <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
+                                <div className={`grid grid-cols-1 gap-3 ${expandedFclRowId === row.id ? 'lg:grid-cols-3' : 'lg:grid-cols-2'}`}>
                                   {/* Column A: SOURCE PRICE / RATE WORKSHEET */}
                                   <div className="border border-gray-200 rounded-md p-2.5 bg-gray-50/50 space-y-2">
-                                    <div className="text-[11px] font-bold text-gray-800 uppercase tracking-wide flex items-center justify-between">
-                                      <span>Supplier Rate Worksheet</span>
-                                      {row.evidence && (
+                                    <div className="text-[11px] font-bold text-gray-800 uppercase tracking-wide flex flex-wrap items-center justify-between gap-2">
+                                      <span>Product &amp; Manufacturer Options</span>
+                                      <div className="flex items-center gap-2">
                                         <button
-                                          onClick={() => setEvidenceDrawerRow(row)}
-                                          className="text-[10px] text-blue-600 hover:underline flex items-center gap-1 cursor-pointer"
+                                          type="button"
+                                          onClick={() => setExpandedFclRowId(expandedFclRowId === row.id ? null : row.id)}
+                                          className="text-[10px] text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 px-2 py-0.5 rounded flex items-center gap-1 cursor-pointer font-semibold"
                                         >
-                                          <Eye className="w-3 h-3" />
-                                          View Email & Evidence
+                                          <Calculator className="w-3 h-3" />
+                                          {expandedFclRowId === row.id ? 'Hide FCL Assumptions' : 'FCL Calculator & Import Data'}
                                         </button>
-                                      )}
+                                        {row.inquiryId && (
+                                          <button
+                                            type="button"
+                                            onClick={() => setOptionsManagerRow(row)}
+                                            className="text-[10px] text-indigo-700 bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 px-2 py-0.5 rounded flex items-center gap-1 cursor-pointer font-semibold"
+                                          >
+                                            Manage Options ({(row.allPricingOptions || []).length})
+                                          </button>
+                                        )}
+                                        {row.evidence && (
+                                          <button
+                                            onClick={() => setEvidenceDrawerRow(row)}
+                                            className="text-[10px] text-blue-600 hover:underline flex items-center gap-1 cursor-pointer"
+                                          >
+                                            <Eye className="w-3 h-3" />
+                                            View Email &amp; Evidence
+                                          </button>
+                                        )}
+                                      </div>
                                     </div>
 
                                     {/* Alternate Sourcing Options (Multiple Sources / Competing Makes under SAME CRM Inquiry) */}
@@ -3589,6 +4058,24 @@ export function PricingWorksheet() {
                                                       ✓ Customer Accepted
                                                     </span>
                                                   )}
+                                                  {(() => {
+                                                    const kind = classifyOfferVsRequestedMake(row.requestedMake, opt.offered_make || opt.supplier);
+                                                    if (kind === 'requested') {
+                                                      return (
+                                                        <span className="text-[10px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.2 rounded">
+                                                          Requested Make
+                                                        </span>
+                                                      );
+                                                    }
+                                                    if (kind === 'alternative') {
+                                                      return (
+                                                        <span className="text-[10px] font-semibold text-purple-700 bg-purple-50 border border-purple-200 px-1.5 py-0.2 rounded">
+                                                          Alternative Make
+                                                        </span>
+                                                      );
+                                                    }
+                                                    return null;
+                                                  })()}
                                                 </div>
 
                                                 <div className="flex items-center gap-2">
@@ -3611,28 +4098,48 @@ export function PricingWorksheet() {
                                                     </button>
                                                   )}
                                                   {(row.allPricingOptions || []).length > 1 && (
-                                                    <button
-                                                      type="button"
-                                                      onClick={() => handleDeleteOption(row.id, optIdx)}
-                                                      className="text-gray-400 hover:text-red-600 p-0.5 cursor-pointer"
-                                                      title="Remove Option"
-                                                    >
-                                                      <Trash2 className="w-3 h-3" />
-                                                    </button>
+                                                    <div className="flex items-center gap-0.5">
+                                                      <button
+                                                        type="button"
+                                                        disabled={optIdx === 0}
+                                                        onClick={() => handleMoveOption(row.id, optIdx, 'up')}
+                                                        className="text-gray-400 hover:text-gray-700 disabled:opacity-30 p-0.5 cursor-pointer"
+                                                        title="Move Option Up"
+                                                      >
+                                                        <ArrowUp className="w-3 h-3" />
+                                                      </button>
+                                                      <button
+                                                        type="button"
+                                                        disabled={optIdx === (row.allPricingOptions || []).length - 1}
+                                                        onClick={() => handleMoveOption(row.id, optIdx, 'down')}
+                                                        className="text-gray-400 hover:text-gray-700 disabled:opacity-30 p-0.5 cursor-pointer"
+                                                        title="Move Option Down"
+                                                      >
+                                                        <ArrowDown className="w-3 h-3" />
+                                                      </button>
+                                                      <button
+                                                        type="button"
+                                                        onClick={() => handleDeleteOption(row.id, optIdx)}
+                                                        className="text-gray-400 hover:text-red-600 p-0.5 cursor-pointer"
+                                                        title="Remove Option"
+                                                      >
+                                                        <Trash2 className="w-3 h-3" />
+                                                      </button>
+                                                    </div>
                                                   )}
                                                 </div>
                                               </div>
 
                                               <div className="grid grid-cols-2 md:grid-cols-5 gap-2 items-center">
-                                                {/* Make / Brand */}
+                                                {/* Single Canonical Supplier Field */}
                                                 <div>
-                                                  <span className="text-[10px] text-gray-500 block mb-0.5">Offered Make</span>
+                                                  <span className="text-[10px] text-gray-500 block mb-0.5">Supplier</span>
                                                   <input
                                                     type="text"
                                                     list="make-options-list"
-                                                    value={opt.offered_make}
-                                                    onChange={(e) => handleUpdateOption(row.id, optIdx, { offered_make: e.target.value })}
-                                                    placeholder="e.g. JRC, IPCA"
+                                                    value={opt.offered_make || opt.supplier || ''}
+                                                    onChange={(e) => handleUpdateOption(row.id, optIdx, { offered_make: e.target.value, supplier: e.target.value })}
+                                                    placeholder="e.g. S Kant"
                                                     className="w-full px-2 py-1 text-xs border border-gray-300 rounded font-medium focus:ring-1 focus:ring-blue-500"
                                                   />
                                                 </div>
@@ -3723,6 +4230,8 @@ export function PricingWorksheet() {
                                       </div>
                                     )}
 
+                                    {/* Single-option fallback fields (hidden when Manufacturer Options cards above are active to avoid duplicate entry) */}
+                                    {(!row.allPricingOptions || row.allPricingOptions.length === 0) && (
                                     <SapRow>
                                       <FloatingField label="Supplier Rate" span={3} filled={sourcePriceDraft !== ''}>
                                         <input
@@ -3773,6 +4282,7 @@ export function PricingWorksheet() {
                                         </select>
                                       </FloatingField>
                                     </SapRow>
+                                    )}
 
                                     {/* Document Checklist & Upload Section */}
                                     <div className="pt-2 border-t border-gray-200 space-y-2">
@@ -4003,7 +4513,8 @@ export function PricingWorksheet() {
                                     </div>
                                   </div>
 
-                                  {/* Column B: IMPORT CALCULATION (Real PriceCalculator Logic) */}
+                                  {/* Column B: IMPORT CALCULATION (Collapsible FCL Calculator & Import Data) */}
+                                  {expandedFclRowId === row.id && (
                                   <div className="border border-blue-200 rounded-md p-2.5 bg-blue-50/20 space-y-2">
                                     <div className="text-[11px] font-bold text-blue-950 uppercase tracking-wide flex items-center justify-between">
                                       <div className="flex items-center gap-1.5">
@@ -4120,6 +4631,7 @@ export function PricingWorksheet() {
                                       </span>
                                     </div>
                                   </div>
+                                  )}
 
                                   {/* Column C: QUOTE & ACTIONS */}
                                   <div className="border border-green-200 rounded-md p-2.5 bg-green-50/20 space-y-2">
@@ -4293,7 +4805,52 @@ export function PricingWorksheet() {
             </div>
           </div>
         </div>
+        </div>
       </div>
+
+      {/* BULK DELETE CONFIRMATION MODAL */}
+      {deleteConfirmOpen && (
+        <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
+          <div className="bg-white rounded-lg shadow-xl border border-gray-200 w-full max-w-md p-5 space-y-3">
+            <div className="flex items-start gap-2.5">
+              <AlertCircle className="w-5 h-5 text-red-600 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <h3 className="text-sm font-semibold text-gray-900">
+                  Dismiss {selectedRowIds.size} Selected Item(s)?
+                </h3>
+                <p className="text-xs text-gray-600">
+                  {selectedDismissableRows.length} AI pricing queue item(s) will be safely dismissed from the queue and will not be re-extracted automatically.
+                  {selectedNonAiCount > 0 && (
+                    <span className="block mt-1 text-amber-700 font-medium">
+                      Note: {selectedNonAiCount} CRM inquiry row(s) without an AI review will remain untouched.
+                    </span>
+                  )}
+                </p>
+                <p className="text-[11px] text-gray-500">
+                  Gmail emails, CRM inquiries, suppliers, and accounting records are never deleted. You can Undo right after dismissing.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setDeleteConfirmOpen(false)}
+                className="px-3 py-1.5 text-xs font-medium text-gray-700 bg-white border border-gray-300 rounded hover:bg-gray-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={bulkDeleting}
+                onClick={() => void handleConfirmBulkDelete()}
+                className="px-3.5 py-1.5 text-xs font-medium text-white bg-red-600 rounded hover:bg-red-700 disabled:opacity-50"
+              >
+                {bulkDeleting ? 'Dismissing...' : `Dismiss (${selectedDismissableRows.length})`}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ============================================================ */}
       {/* 5. SEND TO TEAM INTERNAL REPLY MODAL */}
@@ -4315,6 +4872,7 @@ export function PricingWorksheet() {
       {/* ============================================================ */}
       {/* 6. INTERNAL EMAIL EVIDENCE PREVIEW DRAWER */}
       {/* ============================================================ */}
+      {/* Internal Email Evidence Drawer */}
       <KunalEmailEvidenceDrawer
         isOpen={Boolean(evidenceDrawerRow)}
         onClose={() => setEvidenceDrawerRow(null)}
@@ -4324,6 +4882,21 @@ export function PricingWorksheet() {
         onAccept={handleAcceptExtraction}
         onSaveCorrection={handleSaveCorrection}
       />
+
+      {optionsManagerRow?.inquiryId && (
+        <ManufacturerOptionsManagerModal
+          isOpen={Boolean(optionsManagerRow)}
+          onClose={() => setOptionsManagerRow(null)}
+          inquiryId={optionsManagerRow.inquiryId}
+          inquiryNumber={optionsManagerRow.inquiryNumber}
+          productName={optionsManagerRow.productName}
+          specification={optionsManagerRow.specification}
+          quantity={optionsManagerRow.quantity}
+          onSaved={() => {
+            void loadData();
+          }}
+        />
+      )}
 
       {/* 7. ONE-TIME HISTORICAL SCAN COMPLETION REPORT MODAL (Requirement #6) */}
       {historicalReport && (

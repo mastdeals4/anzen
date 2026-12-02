@@ -580,6 +580,7 @@ export function CRM() {
                 specification: item.specification || null,
                 quantity: item.quantity,
                 supplier_name: item.supplier_name || item.supplierName || restFormData.supplier_name || null,
+                requested_make: item.requested_make || item.supplier_name || item.supplierName || restFormData.supplier_name || null,
                 supplier_country: item.supplier_country || item.supplierCountry || restFormData.supplier_country || null,
                 delivery_date: item.delivery_date || item.deliveryDate || restFormData.delivery_date || null,
                 delivery_terms: item.delivery_terms || item.deliveryTerms || restFormData.delivery_terms || null,
@@ -615,6 +616,7 @@ export function CRM() {
           } else {
             const insertData: any = sanitizeFormData({
               ...restFormData,
+              requested_make: restFormData.requested_make || restFormData.supplier_name || null,
               source_email_id: sourceEmailId,
               specification: formData.specification || null,
               inquiry_date: new Date().toISOString().split('T')[0],

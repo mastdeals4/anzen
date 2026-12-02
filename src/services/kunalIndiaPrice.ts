@@ -97,6 +97,13 @@ export interface AgentScanSummary {
   has_more?: boolean;
   next_page_token?: string | null;
   remaining?: number;
+  emails_found?: number;
+  successfully_extracted?: number;
+  already_processed?: number;
+  skipped_with_reason?: number;
+  skipped_reasons?: Record<string, number>;
+  failed_extraction?: number;
+  still_pending?: number;
   pricing_records_created?: number;
   pricing_records_enriched?: number;
   documents_stored?: number;

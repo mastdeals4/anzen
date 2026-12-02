@@ -130,7 +130,7 @@ export const DEFAULT_INQUIRY_QUERY_PARAMS: InquiryQueryParams = {
 export const CRM_INQUIRY_SELECT_FIELDS = `
   id, inquiry_number, inquiry_date, product_name, specification, quantity,
   company_name, customer_id, contact_person, contact_email, contact_phone,
-  supplier_name, supplier_country, status, pipeline_status, priority,
+  supplier_name, requested_make, supplier_country, status, pipeline_status, priority,
   purchase_price, purchase_price_currency, offered_price, offered_price_currency,
   delivery_date, delivery_terms, remarks, internal_notes, assigned_to, created_at,
   updated_at, next_follow_up, last_contact_date, price_ready, source_status,

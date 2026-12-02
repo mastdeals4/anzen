@@ -1,0 +1,2041 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle,
+  Calculator,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Download,
+  ExternalLink,
+  Eye,
+  FileSpreadsheet,
+  Inbox,
+  Link2,
+  Loader2,
+  Mail,
+  Paperclip,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Search,
+  Send,
+  Sparkles,
+  Trash2,
+  X,
+} from 'lucide-react';
+import { supabase } from '../../lib/supabase';
+import {
+  buildGmailSearchQuery,
+  formatJakartaDateTime,
+  mergePaginatedConversations,
+  parseEmailParticipant,
+} from '../../utils/gmailInboxFormatting';
+import { parseSourceReplyEmail } from '../../services/sourceReplyParser';
+import {
+  DEFAULT_CONFIG,
+  getEffectiveINRRate,
+  loadPricingConfig,
+  type FCLPackingType,
+  type PricingConfig,
+} from '../../services/pricingService';
+import {
+  buildSupplierQuotationDrafts,
+  calculateSupplierOfferPricing,
+  type ExtractedSupplierOffer,
+  type ExtractedSupplierProduct,
+  type OfferCalculatorOverrides,
+} from '../../utils/supplierQuotationExtractor';
+import { fetchAttachmentBlob } from '../../services/kunalIndiaPrice';
+
+const KUNAL_PRICING_EMAIL = 'kunal@avira.co.id';
+const KUNAL_GMAIL_ACCOUNT = 'pricing';
+
+interface GmailAttachmentMeta {
+  attachmentId: string;
+  filename: string;
+  mimeType: string;
+  size: number;
+}
+
+interface InboxListItem {
+  id: string;
+  gmailMessageId: string;
+  threadId: string;
+  from: string;
+  to: string;
+  cc: string;
+  replyTo: string;
+  subject: string;
+  snippet: string;
+  timestamp: string;
+  isUnread: boolean;
+  hasAttachments: boolean;
+  attachments: GmailAttachmentMeta[];
+  linkedInquiryNumbers: string[];
+  hasAiReview: boolean;
+  aiReviewStatus?: string;
+}
+
+interface ThreadMessage {
+  messageId: string;
+  threadId: string;
+  from: string;
+  to: string;
+  cc: string;
+  bcc: string;
+  replyTo: string;
+  subject: string;
+  date: string;
+  bodyText: string;
+  bodyHtml: string;
+  snippet: string;
+  direction?: 'inbound' | 'outbound';
+  attachments: GmailAttachmentMeta[];
+}
+
+interface InquirySearchRow {
+  id: string;
+  inquiry_number: string;
+  ace_erp_no: string | null;
+  product_name: string | null;
+  specification: string | null;
+  quantity: string | null;
+  company_name: string | null;
+  status: string | null;
+  inquiry_date: string | null;
+}
+
+interface KunalPricingInboxProps {
+  onQueueUpdated?: () => void;
+}
+
+function sanitizeEmailHtml(html: string): string {
+  if (!html) return '';
+  return html
+    .replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, '')
+    .replace(/<style[\s\S]*?>[\s\S]*?<\/style>/gi, '')
+    .replace(/\son\w+\s*=\s*("[^"]*"|'[^']*'|[^\s>]+)/gi, '');
+}
+
+export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpdated }) => {
+  const [folder, setFolder] = useState<'inbox' | 'sent' | 'all'>('inbox');
+  const [searchInput, setSearchInput] = useState('');
+  const [activeSearch, setActiveSearch] = useState('');
+  const [messages, setMessages] = useState<InboxListItem[]>([]);
+  const [nextPageToken, setNextPageToken] = useState<string | null>(null);
+  const [loadingList, setLoadingList] = useState(false);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [listError, setListError] = useState<string | null>(null);
+
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [threadMessages, setThreadMessages] = useState<ThreadMessage[]>([]);
+  const [expandedMessageIds, setExpandedMessageIds] = useState<Set<string>>(new Set());
+  const [loadingThread, setLoadingThread] = useState(false);
+  const [threadError, setThreadError] = useState<string | null>(null);
+
+  const [actionBanner, setActionBanner] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(null);
+  const [downloadingAttachmentKey, setDownloadingAttachmentKey] = useState<string | null>(null);
+
+  // Action A: Extract to Pricing Modal (Canonical Supplier Quotation + Calculator)
+  const [extracting, setExtracting] = useState(false);
+  const [extractModalOpen, setExtractModalOpen] = useState(false);
+  const [extractSaving, setExtractSaving] = useState(false);
+  const [extractDuplicateWarning, setExtractDuplicateWarning] = useState<string | null>(null);
+  const [extractSummary, setExtractSummary] = useState('');
+  const [extractAiType, setExtractAiType] = useState('India Supplier Price');
+  const [extractProducts, setExtractProducts] = useState<ExtractedSupplierProduct[]>([]);
+  const [extractMatchedInquiryId, setExtractMatchedInquiryId] = useState<string>('');
+  const [extractCandidateInquiries, setExtractCandidateInquiries] = useState<InquirySearchRow[]>([]);
+  const [pricingConfig, setPricingConfig] = useState<PricingConfig>(DEFAULT_CONFIG);
+  const [calcOverrides, setCalcOverrides] = useState<Record<string, OfferCalculatorOverrides>>({});
+  const [expandedCalcOfferId, setExpandedCalcOfferId] = useState<string | null>(null);
+
+  // Action B: Link Existing Inquiry Modal
+  const [linkModalOpen, setLinkModalOpen] = useState(false);
+  const [inquirySearch, setInquirySearch] = useState('');
+  const [inquiryResults, setInquiryResults] = useState<InquirySearchRow[]>([]);
+  const [loadingInquiries, setLoadingInquiries] = useState(false);
+  const [selectedInquiryIds, setSelectedInquiryIds] = useState<Set<string>>(new Set());
+  const [alreadyLinkedIds, setAlreadyLinkedIds] = useState<Set<string>>(new Set());
+  const [linkSaving, setLinkSaving] = useState(false);
+
+  const listRequestIdRef = useRef(0);
+  const threadRequestIdRef = useRef(0);
+
+  const selectedMessage = useMemo(
+    () => messages.find((m) => m.gmailMessageId === selectedId) || null,
+    [messages, selectedId]
+  );
+
+  const enrichListWithDbLinks = useCallback(async (items: InboxListItem[]): Promise<InboxListItem[]> => {
+    const msgIds = items.map((i) => i.gmailMessageId).filter(Boolean);
+    if (msgIds.length === 0) return items;
+
+    const [{ data: reviews }, { data: links }] = await Promise.all([
+      supabase
+        .from('kunal_ai_email_reviews')
+        .select('gmail_message_id, action_status, matched_inquiry_id, raw_result')
+        .in('gmail_message_id', msgIds),
+      supabase
+        .from('email_inquiry_links')
+        .select('gmail_message_id, inquiry_id, crm_inquiries:inquiry_id(inquiry_number)')
+        .in('gmail_message_id', msgIds),
+    ]);
+
+    const reviewMap = new Map<string, { status: string; dismissed: boolean }>();
+    for (const r of (reviews || []) as any[]) {
+      reviewMap.set(r.gmail_message_id, {
+        status: r.action_status || 'pending_review',
+        dismissed: Boolean(r.raw_result?.dismissed),
+      });
+    }
+
+    const linkMap = new Map<string, string[]>();
+    for (const l of (links || []) as any[]) {
+      const inqNo = l.crm_inquiries?.inquiry_number;
+      if (!l.gmail_message_id || !inqNo) continue;
+      const arr = linkMap.get(l.gmail_message_id) || [];
+      if (!arr.includes(inqNo)) arr.push(inqNo);
+      linkMap.set(l.gmail_message_id, arr);
+    }
+
+    return items.map((item) => {
+      const rev = reviewMap.get(item.gmailMessageId);
+      const linkedNums = linkMap.get(item.gmailMessageId) || [];
+      return {
+        ...item,
+        hasAiReview: Boolean(rev && !rev.dismissed),
+        aiReviewStatus: rev?.status,
+        linkedInquiryNumbers: linkedNums,
+      };
+    });
+  }, []);
+
+  const fetchMessages = useCallback(
+    async (opts: { pageToken?: string | null; append?: boolean } = {}) => {
+      const reqId = ++listRequestIdRef.current;
+      const isAppend = Boolean(opts.append && opts.pageToken);
+      if (isAppend) setLoadingMore(true);
+      else setLoadingList(true);
+      setListError(null);
+
+      try {
+        const isSearchMode = Boolean(activeSearch.trim());
+        const query =
+          folder === 'all'
+            ? activeSearch.trim()
+            : buildGmailSearchQuery(activeSearch, folder, isSearchMode);
+
+        const { data, error } = await supabase.functions.invoke('gmail-inbox-list', {
+          body: {
+            account: KUNAL_GMAIL_ACCOUNT,
+            emailAddress: KUNAL_PRICING_EMAIL,
+            query,
+            maxResults: 30,
+            pageToken: opts.pageToken || undefined,
+          },
+        });
+
+        if (reqId !== listRequestIdRef.current) return;
+        if (error) throw error;
+        if (!data?.success) {
+          throw new Error(data?.error || `Failed to load ${KUNAL_PRICING_EMAIL} mailbox.`);
+        }
+
+        const rawItems: InboxListItem[] = (data.messages || []).map((m: any) => ({
+          id: m.messageId,
+          gmailMessageId: m.messageId,
+          threadId: m.threadId || m.messageId,
+          from: m.from || '',
+          to: m.to || '',
+          cc: m.cc || '',
+          replyTo: m.replyTo || '',
+          subject: m.subject || '(No subject)',
+          snippet: m.snippet || '',
+          timestamp: m.date || new Date().toISOString(),
+          isUnread: Boolean(m.isUnread),
+          hasAttachments: Boolean(m.hasAttachments || (m.attachments && m.attachments.length > 0)),
+          attachments: Array.isArray(m.attachments) ? m.attachments : [],
+          linkedInquiryNumbers: [],
+          hasAiReview: false,
+        }));
+
+        const enriched = await enrichListWithDbLinks(rawItems);
+        if (reqId !== listRequestIdRef.current) return;
+
+        setMessages((prev) => (isAppend ? mergePaginatedConversations(prev, enriched) : enriched));
+        setNextPageToken(data.nextPageToken || null);
+        if (!isAppend && enriched.length > 0) {
+          setSelectedId((prev) =>
+            prev && enriched.some((m) => m.gmailMessageId === prev) ? prev : enriched[0].gmailMessageId
+          );
+        } else if (!isAppend && enriched.length === 0) {
+          setSelectedId(null);
+          setThreadMessages([]);
+        }
+      } catch (err: any) {
+        if (reqId !== listRequestIdRef.current) return;
+        setListError(err?.message || 'Unable to load Kunal Pricing Gmail inbox.');
+      } finally {
+        if (reqId === listRequestIdRef.current) {
+          setLoadingList(false);
+          setLoadingMore(false);
+        }
+      }
+    },
+    [activeSearch, enrichListWithDbLinks, folder]
+  );
+
+  useEffect(() => {
+    void fetchMessages();
+  }, [fetchMessages]);
+
+  const loadThread = useCallback(async (msg: InboxListItem) => {
+    const reqId = ++threadRequestIdRef.current;
+    setThreadMessages([]);
+    setExpandedMessageIds(new Set());
+    setLoadingThread(true);
+    setThreadError(null);
+
+    try {
+      const { data, error } = await supabase.functions.invoke('gmail-inbox-message', {
+        body: {
+          account: KUNAL_GMAIL_ACCOUNT,
+          emailAddress: KUNAL_PRICING_EMAIL,
+          threadId: msg.threadId,
+          messageId: msg.gmailMessageId,
+          includeThread: true,
+        },
+      });
+
+      if (reqId !== threadRequestIdRef.current) return;
+      if (error) {
+        let errMsg = error.message;
+        if ('context' in error && error.context) {
+          try {
+            const errBody = await (error.context as Response).clone().json();
+            errMsg = errBody?.error || errBody?.code || errMsg;
+          } catch {
+            /* ignore */
+          }
+        }
+        throw new Error(errMsg);
+      }
+      if (!data?.success) {
+        throw new Error(data?.error || data?.code || 'Failed to load email thread.');
+      }
+
+      const rawThread: any[] =
+        Array.isArray(data.thread_messages) && data.thread_messages.length > 0
+          ? data.thread_messages
+          : Array.isArray(data.thread) && data.thread.length > 0
+            ? data.thread
+            : data.message
+              ? [data.message]
+              : [];
+
+      const normalized: ThreadMessage[] = rawThread
+        .map((m: any) => {
+          const fromParsed = parseEmailParticipant(m.from || '');
+          const isOutbound =
+            m.direction === 'outbound' ||
+            fromParsed.email.toLowerCase() === KUNAL_PRICING_EMAIL;
+          return {
+            messageId: m.messageId || m.id || msg.gmailMessageId,
+            threadId: m.threadId || msg.threadId,
+            from: m.from || '',
+            to: m.to || '',
+            cc: m.cc || '',
+            bcc: m.bcc || '',
+            replyTo: m.replyTo || '',
+            subject: m.subject || msg.subject,
+            date: m.date || msg.timestamp,
+            bodyText: m.bodyText || m.body || m.snippet || '',
+            bodyHtml: m.bodyHtml || '',
+            snippet: m.snippet || '',
+            direction: isOutbound ? 'outbound' : 'inbound',
+            attachments: Array.isArray(m.attachments) ? m.attachments : [],
+          } as ThreadMessage;
+        })
+        .sort((a, b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+
+      setThreadMessages(normalized);
+      // Expand the clicked message and the latest message in the thread by default
+      const defaultExpanded = new Set<string>();
+      if (normalized.length > 0) {
+        const clicked = normalized.find((m) => m.messageId === msg.gmailMessageId);
+        if (clicked) defaultExpanded.add(clicked.messageId);
+        defaultExpanded.add(normalized[normalized.length - 1].messageId);
+      }
+      setExpandedMessageIds(defaultExpanded);
+    } catch (err: any) {
+      if (reqId !== threadRequestIdRef.current) return;
+      setThreadError(err?.message || 'Failed to load thread content.');
+    } finally {
+      if (reqId === threadRequestIdRef.current) {
+        setLoadingThread(false);
+      }
+    }
+  }, []);
+
+  const toggleThreadMessage = (messageId: string) => {
+    setExpandedMessageIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(messageId)) next.delete(messageId);
+      else next.add(messageId);
+      return next;
+    });
+  };
+
+  useEffect(() => {
+    if (selectedMessage) {
+      void loadThread(selectedMessage);
+    }
+  }, [selectedMessage, loadThread]);
+
+  const handleAttachmentAction = async (
+    messageId: string,
+    att: GmailAttachmentMeta,
+    disposition: 'inline' | 'attachment'
+  ) => {
+    const key = `${messageId}:${att.attachmentId}:${disposition}`;
+    setDownloadingAttachmentKey(key);
+    try {
+      const res = await fetchAttachmentBlob({
+        messageId,
+        attachmentId: att.attachmentId,
+        filename: att.filename,
+        mimeType: att.mimeType,
+        disposition,
+      });
+      if (!res.ok || !res.url) {
+        throw new Error(res.error || 'Failed to fetch attachment.');
+      }
+      if (disposition === 'inline') {
+        window.open(res.url, '_blank', 'noopener,noreferrer');
+      } else {
+        const a = document.createElement('a');
+        a.href = res.url;
+        a.download = att.filename || 'attachment';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      }
+      setTimeout(() => URL.revokeObjectURL(res.url!), 60_000);
+    } catch (err: any) {
+      setActionBanner({ type: 'error', text: err?.message || 'Attachment action failed.' });
+    } finally {
+      setDownloadingAttachmentKey(null);
+    }
+  };
+
+  // =========================================================================
+  // Action A: Extract to Pricing (Canonical Supplier Quotation + Calculator)
+  // =========================================================================
+  const handleStartExtractToPricing = async () => {
+    if (!selectedMessage) return;
+    setExtracting(true);
+    setActionBanner(null);
+    setExtractDuplicateWarning(null);
+    setExpandedCalcOfferId(null);
+
+    try {
+      // 1. Load canonical pricing settings + check for existing non-dismissed review
+      const [loadedCfg, { data: existingReviews }, { data: recentInquiries }] = await Promise.all([
+        loadPricingConfig().catch(() => DEFAULT_CONFIG),
+        supabase
+          .from('kunal_ai_email_reviews')
+          .select('id, gmail_message_id, action_status, product_name, matched_inquiry_id, raw_result')
+          .or(`gmail_message_id.eq.${selectedMessage.gmailMessageId},gmail_thread_id.eq.${selectedMessage.threadId}`),
+        supabase
+          .from('crm_inquiries')
+          .select('id, inquiry_number, aceerp_no, product_name, specification, quantity, company_name, status, inquiry_date, email_subject, mail_subject')
+          .order('inquiry_date', { ascending: false })
+          .limit(60),
+      ]);
+
+      setPricingConfig(loadedCfg);
+
+      const activeDup = (existingReviews || []).find((r: any) => !r.raw_result?.dismissed);
+      if (activeDup) {
+        setExtractDuplicateWarning(
+          `This email/thread already has a pricing review entry (${activeDup.action_status}${
+            activeDup.product_name ? ` — ${activeDup.product_name}` : ''
+          }). Saving below will update that draft review instead of creating a duplicate.`
+        );
+      }
+
+      // 2. Pick primary message + combine relevant thread text
+      const msgs = threadMessages.length > 0 ? threadMessages : [{
+        messageId: selectedMessage.gmailMessageId,
+        threadId: selectedMessage.threadId,
+        from: selectedMessage.from,
+        to: selectedMessage.to,
+        cc: selectedMessage.cc,
+        bcc: '',
+        replyTo: selectedMessage.replyTo,
+        subject: selectedMessage.subject,
+        date: selectedMessage.timestamp,
+        bodyText: selectedMessage.snippet,
+        bodyHtml: '',
+        snippet: selectedMessage.snippet,
+        attachments: selectedMessage.attachments,
+      }];
+
+      const targetMsg =
+        msgs.find((m) => m.messageId === selectedMessage.gmailMessageId) || msgs[msgs.length - 1];
+      const combinedText = msgs
+        .map((m) => m.bodyText || m.snippet || '')
+        .filter(Boolean)
+        .join('\n\n---\n\n');
+      const parsedFrom = parseEmailParticipant(targetMsg.from);
+
+      // 3. Call canonical supplier reply parser (`parse-source-reply-email`)
+      const parsedResult = await parseSourceReplyEmail({
+        emailSubject: targetMsg.subject || selectedMessage.subject,
+        emailBody: combinedText,
+        fromEmail: parsedFrom.email,
+        fromName: parsedFrom.name,
+        receivedAt: targetMsg.date,
+        gmailMessageId: selectedMessage.gmailMessageId,
+        gmailThreadId: selectedMessage.threadId,
+        sourceTypeHint: 'india',
+      });
+
+      // 4. Normalize & group into 1 product with multiple make/price offers
+      const draft = buildSupplierQuotationDrafts({
+        parsedRows: parsedResult.success ? parsedResult.rows : [],
+        emailSubject: targetMsg.subject || selectedMessage.subject,
+        emailBody: combinedText,
+        fromEmail: parsedFrom.email,
+        fromName: parsedFrom.name,
+      });
+
+      // 5. Match against existing CRM inquiries by original subject (Re:/Fwd: stripped) or inquiry number
+      const normalizeSubj = (s: string | null | undefined) => {
+        let out = (s || '').trim().toLowerCase().replace(/\s+/g, ' ');
+        while (/^(re|fw|fwd)\s*:\s*/i.test(out)) {
+          out = out.replace(/^(re|fw|fwd)\s*:\s*/i, '').trim();
+        }
+        return out;
+      };
+      const cleanEmailSubj = normalizeSubj(selectedMessage.subject);
+      const allInqRows = ((recentInquiries || []) as any[]).map((r) => ({
+        id: r.id,
+        inquiry_number: r.inquiry_number,
+        ace_erp_no: r.aceerp_no || null,
+        product_name: r.product_name || null,
+        specification: r.specification || null,
+        quantity: r.quantity || null,
+        company_name: r.company_name || null,
+        status: r.status || null,
+        inquiry_date: r.inquiry_date || null,
+        email_subject: r.email_subject || null,
+        mail_subject: r.mail_subject || null,
+      }));
+
+      const subjectMatches = cleanEmailSubj.length >= 4
+        ? allInqRows.filter(
+            (r) =>
+              normalizeSubj(r.mail_subject) === cleanEmailSubj ||
+              normalizeSubj(r.email_subject) === cleanEmailSubj
+          )
+        : [];
+      const inqNumMatch = draft.products[0]?.inquiryNumber
+        ? allInqRows.filter((r) => r.inquiry_number === draft.products[0].inquiryNumber)
+        : [];
+
+      const preMatchedId =
+        activeDup?.matched_inquiry_id ||
+        (inqNumMatch.length === 1 ? inqNumMatch[0].id : '') ||
+        (subjectMatches.length === 1 ? subjectMatches[0].id : '');
+
+      const candidateList =
+        subjectMatches.length > 0
+          ? subjectMatches
+          : allInqRows;
+      setExtractCandidateInquiries(candidateList);
+      setExtractMatchedInquiryId(preMatchedId);
+
+      // Initialize default calculator overrides for each offer using canonical pricing config
+      const defaultInrRate = getEffectiveINRRate(loadedCfg);
+      const initOverrides: Record<string, OfferCalculatorOverrides> = {};
+      for (const prod of draft.products) {
+        for (const off of prod.offers) {
+          initOverrides[off.id] = {
+            containerType: '20ft',
+            packingType: 'mixed',
+            effectiveInrRate: defaultInrRate,
+            indiaMarginPct: 4.0,
+            indonesiaMarginPct: 4.0,
+            freightUsdPerKg: 0.08,
+            dutyPct: 4.0,
+            insurancePct: 0.1,
+            clearanceUsd: loadedCfg.fcl['20ft']?.clearance || 1100,
+            quotePriceOverride: null,
+          };
+        }
+      }
+
+      setCalcOverrides(initOverrides);
+      setExtractProducts(draft.products);
+      setExtractSummary(
+        `Supplier quotation from ${draft.supplierName || parsedFrom.email} (${draft.products.reduce(
+          (acc, p) => acc + p.offers.length,
+          0
+        )} offer(s))`
+      );
+      setExtractAiType('India Supplier Price');
+      setExtractModalOpen(true);
+    } catch (err: any) {
+      setActionBanner({ type: 'error', text: err?.message || 'Failed to extract supplier pricing details.' });
+    } finally {
+      setExtracting(false);
+    }
+  };
+
+  const handleConfirmExtractToPricing = async () => {
+    if (!selectedMessage) return;
+    const validProducts = extractProducts.filter((p) => p.productName.trim().length > 0);
+    if (validProducts.length === 0) {
+      setActionBanner({ type: 'error', text: 'Please enter a Product Name before saving.' });
+      return;
+    }
+
+    setExtractSaving(true);
+    try {
+      const { data: userData } = await supabase.auth.getUser();
+      const actorId = userData?.user?.id || null;
+
+      // Flatten each product's offers into canonical `extractionRows` for PricingWorksheet.tsx
+      const extractionRows: any[] = [];
+      for (const prod of validProducts) {
+        for (const off of prod.offers) {
+          const ov = calcOverrides[off.id];
+          const calc = calculateSupplierOfferPricing(off, prod.quantity, pricingConfig, ov);
+          extractionRows.push({
+            product_name: prod.productName.trim(),
+            item_code: prod.itemCode.trim() || null,
+            inquiry_number: prod.inquiryNumber.trim() || null,
+            aceerp_no: prod.aceerpNo.trim() || null,
+            requested_make: prod.requestedMake.trim() || null,
+            offered_make: off.offeredMake.trim() || null,
+            alternate_make: off.alternateMake.trim() || null,
+            supplier_name: off.supplierName.trim() || null,
+            supplier_contact: off.supplierContact.trim() || null,
+            source_price: off.sourcePrice,
+            source_currency: off.sourceCurrency,
+            unit: off.priceUnit || prod.unit || 'KG',
+            quantity: prod.quantity.trim() || null,
+            specification: prod.specification.trim() || null,
+            delivery: prod.deliveryDate.trim() || null,
+            quotation_validity: prod.quotationValidity.trim() || null,
+            remark: off.remark.trim() || null,
+            matched_inquiry_id: extractMatchedInquiryId || null,
+            landed_cost_usd: calc.landedCostUsd,
+            suggested_quote_usd: calc.suggestedQuoteUsd,
+            quote_price: calc.quotePrice,
+            calculator_overrides: ov || null,
+          });
+        }
+      }
+
+      const primary = validProducts[0];
+      const primaryOffer = primary.offers[0];
+      const matchedInq = extractCandidateInquiries.find((i) => i.id === extractMatchedInquiryId);
+
+      // Save ONLY as a draft in kunal_ai_email_reviews (`action_status: 'pending_review'`).
+      // Never auto-publish to crm_inquiries.price_ready / offered_price.
+      const payload = {
+        gmail_message_id: selectedMessage.gmailMessageId,
+        gmail_thread_id: selectedMessage.threadId,
+        from_email: selectedMessage.from,
+        subject: selectedMessage.subject,
+        email_date: selectedMessage.timestamp ? new Date(selectedMessage.timestamp).toISOString() : null,
+        ai_type: extractAiType,
+        product_name: primary.productName.trim(),
+        offered_make: primaryOffer?.offeredMake?.trim() || null,
+        source_price: primaryOffer?.sourcePrice ?? null,
+        source_currency: primaryOffer?.sourceCurrency || 'INR',
+        matched_inquiry_id: extractMatchedInquiryId || null,
+        confidence: 1.0,
+        summary: extractSummary.trim() || null,
+        suggested_action: `Review ${extractionRows.length} supplier offer(s) in Kunal Pricing Queue`,
+        has_attachments: selectedMessage.hasAttachments,
+        action_status: extractMatchedInquiryId ? 'pending_review' : 'needs_manual_link',
+        scanned_by: actorId,
+        raw_result: {
+          manualExtraction: true,
+          mailbox: KUNAL_PRICING_EMAIL,
+          matchedInquiryNumber: matchedInq?.inquiry_number || primary.inquiryNumber || null,
+          aceerpNo: matchedInq?.ace_erp_no || primary.aceerpNo || null,
+          extractionRows,
+          sourceEmail: {
+            messageId: selectedMessage.gmailMessageId,
+            threadId: selectedMessage.threadId,
+            from: selectedMessage.from,
+            to: selectedMessage.to,
+            cc: selectedMessage.cc,
+            subject: selectedMessage.subject,
+            date: selectedMessage.timestamp,
+            attachments: selectedMessage.attachments,
+          },
+          dismissed: false,
+        },
+      };
+
+      const { error } = await supabase
+        .from('kunal_ai_email_reviews')
+        .upsert(payload, { onConflict: 'gmail_message_id' });
+
+      if (error) throw error;
+
+      // Best-effort deduplicated link in email_inquiry_links if inquiry selected
+      if (extractMatchedInquiryId) {
+        const { data: existingLink } = await supabase
+          .from('email_inquiry_links')
+          .select('id')
+          .eq('inquiry_id', extractMatchedInquiryId)
+          .eq('gmail_message_id', selectedMessage.gmailMessageId)
+          .maybeSingle();
+        if (!existingLink) {
+          await supabase.from('email_inquiry_links').insert({
+            gmail_message_id: selectedMessage.gmailMessageId,
+            gmail_thread_id: selectedMessage.threadId,
+            inquiry_id: extractMatchedInquiryId,
+            link_type: 'source_reply',
+            created_by: actorId,
+          }).then(() => {}, () => {});
+        }
+      }
+
+      setExtractModalOpen(false);
+      setActionBanner({
+        type: 'success',
+        text: `Saved draft with ${extractionRows.length} supplier offer(s) for ${primary.productName.trim()} to Kunal Pricing Queue.`,
+      });
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.gmailMessageId === selectedMessage.gmailMessageId
+            ? {
+                ...m,
+                hasAiReview: true,
+                aiReviewStatus: extractMatchedInquiryId ? 'pending_review' : 'needs_manual_link',
+                linkedInquiryNumbers: matchedInq
+                  ? Array.from(new Set([...m.linkedInquiryNumbers, matchedInq.inquiry_number]))
+                  : m.linkedInquiryNumbers,
+              }
+            : m
+        )
+      );
+      onQueueUpdated?.();
+    } catch (err: any) {
+      setActionBanner({ type: 'error', text: err?.message || 'Failed to save supplier quotation draft.' });
+    } finally {
+      setExtractSaving(false);
+    }
+  };
+
+  // =========================================================================
+  // Action B: Link Existing Inquiry
+  // =========================================================================
+  const searchInquiries = useCallback(async (term: string) => {
+    setLoadingInquiries(true);
+    try {
+      let query = supabase
+        .from('crm_inquiries')
+        .select('id, inquiry_number, ace_erp_no, product_name, specification, quantity, company_name, status, inquiry_date')
+        .order('inquiry_date', { ascending: false })
+        .limit(30);
+
+      const q = term.trim();
+      if (q) {
+        const safe = q.replace(/[%_,()]/g, ' ').trim();
+        query = query.or(
+          `inquiry_number.ilike.%${safe}%,ace_erp_no.ilike.%${safe}%,product_name.ilike.%${safe}%,company_name.ilike.%${safe}%`
+        );
+      }
+
+      const { data, error } = await query;
+      if (error) throw error;
+      setInquiryResults((data || []) as InquirySearchRow[]);
+    } catch (err: any) {
+      setActionBanner({ type: 'error', text: err?.message || 'Failed to search inquiries.' });
+    } finally {
+      setLoadingInquiries(false);
+    }
+  }, []);
+
+  const handleOpenLinkModal = async () => {
+    if (!selectedMessage) return;
+    setLinkModalOpen(true);
+    setSelectedInquiryIds(new Set());
+    setInquirySearch('');
+
+    // Check existing links for this gmail_message_id to prevent duplicates
+    const { data: existingLinks } = await supabase
+      .from('email_inquiry_links')
+      .select('inquiry_id')
+      .eq('gmail_message_id', selectedMessage.gmailMessageId);
+
+    const existingSet = new Set((existingLinks || []).map((l: any) => l.inquiry_id as string));
+    setAlreadyLinkedIds(existingSet);
+    await searchInquiries('');
+  };
+
+  const handleConfirmLinkInquiries = async () => {
+    if (!selectedMessage || selectedInquiryIds.size === 0) return;
+    setLinkSaving(true);
+    try {
+      const { data: userData } = await supabase.auth.getUser();
+      const actorId = userData?.user?.id || null;
+
+      const toInsertIds = Array.from(selectedInquiryIds).filter((id) => !alreadyLinkedIds.has(id));
+      if (toInsertIds.length === 0) {
+        setActionBanner({ type: 'info', text: 'Selected inquiries are already linked to this email.' });
+        setLinkModalOpen(false);
+        return;
+      }
+
+      const linkRows = toInsertIds.map((inquiryId) => ({
+        gmail_message_id: selectedMessage.gmailMessageId,
+        gmail_thread_id: selectedMessage.threadId,
+        inquiry_id: inquiryId,
+        link_type: 'source_reply',
+        created_by: actorId,
+      }));
+
+      const { error: linkErr } = await supabase.from('email_inquiry_links').insert(linkRows);
+      if (linkErr) throw linkErr;
+
+      // Also update kunal_ai_email_reviews.matched_inquiry_id if a review exists (or create linked review)
+      const primaryInquiry = inquiryResults.find((r) => r.id === toInsertIds[0]);
+      const { data: existingReview } = await supabase
+        .from('kunal_ai_email_reviews')
+        .select('id, raw_result')
+        .eq('gmail_message_id', selectedMessage.gmailMessageId)
+        .maybeSingle();
+
+      if (existingReview) {
+        const mergedRaw = {
+          ...(existingReview.raw_result || {}),
+          linkedInquiryIds: Array.from(new Set([...alreadyLinkedIds, ...toInsertIds])),
+          matchedInquiryNumber: primaryInquiry?.inquiry_number || existingReview.raw_result?.matchedInquiryNumber,
+        };
+        await supabase
+          .from('kunal_ai_email_reviews')
+          .update({
+            matched_inquiry_id: toInsertIds[0],
+            action_status: 'pending_review',
+            raw_result: mergedRaw,
+          })
+          .eq('id', existingReview.id);
+      }
+
+      const linkedNumbers = inquiryResults
+        .filter((r) => toInsertIds.includes(r.id))
+        .map((r) => r.inquiry_number);
+
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.gmailMessageId === selectedMessage.gmailMessageId
+            ? {
+                ...m,
+                linkedInquiryNumbers: Array.from(new Set([...m.linkedInquiryNumbers, ...linkedNumbers])),
+              }
+            : m
+        )
+      );
+
+      setLinkModalOpen(false);
+      setActionBanner({
+        type: 'success',
+        text: `Linked ${toInsertIds.length} inquiry(s) (${linkedNumbers.join(', ')}) to this email.`,
+      });
+      onQueueUpdated?.();
+    } catch (err: any) {
+      setActionBanner({ type: 'error', text: err?.message || 'Failed to link inquiries.' });
+    } finally {
+      setLinkSaving(false);
+    }
+  };
+
+  return (
+    <div className="bg-white rounded-lg border border-gray-200 shadow-2xs overflow-hidden flex flex-col h-[calc(100vh-200px)] min-h-[620px]">
+      {/* Top Toolbar */}
+      <div className="px-4 py-2.5 border-b border-gray-200 bg-gray-50 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-xs font-medium bg-indigo-50 text-indigo-700 border border-indigo-200">
+            <Mail className="w-3.5 h-3.5" />
+            {KUNAL_PRICING_EMAIL}
+          </span>
+          <div className="inline-flex rounded-md border border-gray-300 bg-white overflow-hidden">
+            {(['inbox', 'sent', 'all'] as const).map((f) => (
+              <button
+                key={f}
+                type="button"
+                onClick={() => setFolder(f)}
+                className={`px-2.5 py-1 text-xs font-medium flex items-center gap-1 transition-colors ${
+                  folder === f
+                    ? 'bg-blue-600 text-white'
+                    : 'text-gray-700 hover:bg-gray-100'
+                }`}
+              >
+                {f === 'inbox' && <Inbox className="w-3.5 h-3.5" />}
+                {f === 'sent' && <Send className="w-3.5 h-3.5" />}
+                {f === 'inbox' ? 'Inbox' : f === 'sent' ? 'Sent' : 'All Mail'}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            setActiveSearch(searchInput);
+          }}
+          className="flex items-center gap-1.5 flex-1 max-w-lg"
+        >
+          <div className="relative flex-1">
+            <Search className="w-3.5 h-3.5 text-gray-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+              placeholder="Search full Gmail mailbox (sender, subject, product, archived)..."
+              className="w-full pl-8 pr-7 py-1.5 text-xs border border-gray-300 rounded-md focus:outline-none focus:ring-1 focus:ring-blue-500 bg-white"
+            />
+            {searchInput && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSearchInput('');
+                  setActiveSearch('');
+                }}
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600"
+                title="Clear search"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+          <button
+            type="submit"
+            className="px-3 py-1.5 text-xs font-medium bg-blue-600 text-white rounded-md hover:bg-blue-700"
+          >
+            Search
+          </button>
+          <button
+            type="button"
+            onClick={() => void fetchMessages()}
+            disabled={loadingList}
+            className="p-1.5 border border-gray-300 bg-white rounded-md hover:bg-gray-100 text-gray-700 disabled:opacity-50"
+            title="Refresh mailbox"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loadingList ? 'animate-spin' : ''}`} />
+          </button>
+        </form>
+      </div>
+
+      {actionBanner && (
+        <div
+          className={`px-4 py-2 text-xs flex items-center justify-between border-b ${
+            actionBanner.type === 'success'
+              ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+              : actionBanner.type === 'error'
+                ? 'bg-red-50 text-red-800 border-red-200'
+                : 'bg-blue-50 text-blue-800 border-blue-200'
+          }`}
+        >
+          <span className="flex items-center gap-1.5 font-medium">
+            {actionBanner.type === 'success' ? (
+              <CheckCircle2 className="w-4 h-4" />
+            ) : (
+              <AlertCircle className="w-4 h-4" />
+            )}
+            {actionBanner.text}
+          </span>
+          <button type="button" onClick={() => setActionBanner(null)} className="hover:opacity-70">
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {/* Split Pane: 33% Left List / 67% Right Preview */}
+      <div className="flex-1 flex min-h-0">
+        {/* Left List (30–35% width) */}
+        <div className="w-[33%] min-w-[280px] max-w-[430px] shrink-0 border-r border-gray-200 flex flex-col min-h-0 bg-white">
+          {listError && (
+            <div className="p-3 m-2 text-xs text-red-700 bg-red-50 border border-red-200 rounded">
+              {listError}
+            </div>
+          )}
+
+          <div className="flex-1 overflow-y-auto divide-y divide-gray-100">
+            {loadingList && messages.length === 0 ? (
+              <div className="p-4 space-y-3">
+                {[1, 2, 3, 4, 5].map((i) => (
+                  <div key={i} className="animate-pulse space-y-1.5">
+                    <div className="h-3 bg-gray-200 rounded w-1/2" />
+                    <div className="h-3 bg-gray-100 rounded w-3/4" />
+                    <div className="h-2.5 bg-gray-100 rounded w-full" />
+                  </div>
+                ))}
+              </div>
+            ) : messages.length === 0 ? (
+              <div className="p-8 text-center text-xs text-gray-500">
+                No emails found in {KUNAL_PRICING_EMAIL}
+                {activeSearch ? ` matching "${activeSearch}"` : ''}.
+              </div>
+            ) : (
+              messages.map((m) => {
+                const isSelected = m.gmailMessageId === selectedId;
+                const sender = parseEmailParticipant(folder === 'sent' ? m.to || m.from : m.from);
+                return (
+                  <button
+                    key={m.gmailMessageId}
+                    type="button"
+                    onClick={() => setSelectedId(m.gmailMessageId)}
+                    className={`w-full text-left px-3 py-2.5 transition-colors hover:bg-gray-50 ${
+                      isSelected ? 'bg-blue-50/80 border-l-2 border-l-blue-600' : ''
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className={`text-xs truncate ${
+                          m.isUnread ? 'font-bold text-gray-900' : 'font-medium text-gray-800'
+                        }`}
+                      >
+                        {sender.name || sender.email || 'Unknown'}
+                      </span>
+                      <span className="text-[10px] text-gray-500 shrink-0">
+                        {formatJakartaDateTime(m.timestamp)}
+                      </span>
+                    </div>
+                    <div className="text-xs font-medium text-gray-800 truncate mt-0.5 flex items-center gap-1">
+                      {m.hasAttachments && <Paperclip className="w-3 h-3 text-gray-400 shrink-0" />}
+                      <span className="truncate">{m.subject}</span>
+                    </div>
+                    <div className="text-[11px] text-gray-500 line-clamp-2 mt-0.5">{m.snippet}</div>
+                    {(m.hasAiReview || m.linkedInquiryNumbers.length > 0) && (
+                      <div className="flex flex-wrap gap-1 mt-1.5">
+                        {m.hasAiReview && (
+                          <span className="px-1.5 py-0.5 text-[10px] rounded bg-purple-50 text-purple-700 border border-purple-200">
+                            Extracted ({m.aiReviewStatus || 'review'})
+                          </span>
+                        )}
+                        {m.linkedInquiryNumbers.map((num) => (
+                          <span
+                            key={num}
+                            className="px-1.5 py-0.5 text-[10px] rounded bg-emerald-50 text-emerald-700 border border-emerald-200"
+                          >
+                            {num}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </button>
+                );
+              })
+            )}
+          </div>
+
+          {nextPageToken && (
+            <div className="p-2 border-t border-gray-200 bg-gray-50">
+              <button
+                type="button"
+                disabled={loadingMore}
+                onClick={() => void fetchMessages({ pageToken: nextPageToken, append: true })}
+                className="w-full py-1.5 text-xs font-medium text-blue-700 bg-white border border-blue-200 rounded hover:bg-blue-50 disabled:opacity-50 flex items-center justify-center gap-1.5"
+              >
+                {loadingMore ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
+                Load Older Messages
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Right Thread View */}
+        <div className="flex-1 flex flex-col min-w-0 min-h-0 bg-gray-50/40">
+          {!selectedMessage ? (
+            <div className="flex-1 flex items-center justify-center text-xs text-gray-400">
+              Select an email to inspect the conversation and extract or link pricing.
+            </div>
+          ) : (
+            <>
+              {/* Thread Action Header */}
+              <div className="px-5 py-3 bg-white border-b border-gray-200 flex flex-wrap items-start justify-between gap-3">
+                <div className="min-w-0 flex-1">
+                  <h2 className="text-sm font-semibold text-gray-900 break-words">
+                    {selectedMessage.subject}
+                  </h2>
+                  <div className="text-[11px] text-gray-500 mt-0.5 flex flex-wrap gap-x-3 gap-y-0.5">
+                    <span>From: {selectedMessage.from}</span>
+                    {selectedMessage.to && <span>To: {selectedMessage.to}</span>}
+                    {selectedMessage.cc && <span>CC: {selectedMessage.cc}</span>}
+                    <span>{formatJakartaDateTime(selectedMessage.timestamp)}</span>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={extracting || loadingThread}
+                    onClick={() => void handleStartExtractToPricing()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-purple-600 text-white hover:bg-purple-700 disabled:opacity-50 shadow-2xs"
+                  >
+                    {extracting ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-3.5 h-3.5" />
+                    )}
+                    Extract to Pricing
+                  </button>
+                  <button
+                    type="button"
+                    disabled={loadingThread}
+                    onClick={() => void handleOpenLinkModal()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-white text-gray-800 border border-gray-300 hover:bg-gray-50 disabled:opacity-50 shadow-2xs"
+                  >
+                    <Link2 className="w-3.5 h-3.5 text-blue-600" />
+                    Link Existing Inquiry
+                  </button>
+                </div>
+              </div>
+
+              {/* Thread Messages */}
+              <div className="flex-1 overflow-y-auto p-4 space-y-3">
+                {loadingThread ? (
+                  <div className="space-y-3">
+                    {[1, 2].map((i) => (
+                      <div
+                        key={i}
+                        className="bg-white border border-gray-200 rounded-lg p-4 space-y-3 animate-pulse"
+                      >
+                        <div className="flex items-center justify-between">
+                          <div className="h-3.5 bg-gray-200 rounded w-1/3" />
+                          <div className="h-3 bg-gray-100 rounded w-28" />
+                        </div>
+                        <div className="h-2.5 bg-gray-100 rounded w-1/2" />
+                        <div className="space-y-2 pt-2 border-t border-gray-100">
+                          <div className="h-3 bg-gray-100 rounded w-full" />
+                          <div className="h-3 bg-gray-100 rounded w-5/6" />
+                          <div className="h-3 bg-gray-100 rounded w-2/3" />
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : threadError ? (
+                  <div className="p-4 text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-2">
+                      <AlertCircle className="w-4 h-4 shrink-0" />
+                      <span>{threadError}</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void loadThread(selectedMessage)}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-white border border-red-300 text-red-700 font-medium hover:bg-red-100 shrink-0"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      Retry
+                    </button>
+                  </div>
+                ) : threadMessages.length === 0 ? (
+                  <div className="p-6 text-center text-xs text-gray-500 bg-white border border-gray-200 rounded-lg">
+                    No message body returned for this email.
+                    <button
+                      type="button"
+                      onClick={() => void loadThread(selectedMessage)}
+                      className="ml-2 text-blue-600 hover:underline font-medium"
+                    >
+                      Retry
+                    </button>
+                  </div>
+                ) : (
+                  threadMessages.map((msg) => {
+                    const isExpanded = expandedMessageIds.has(msg.messageId);
+                    const sender = parseEmailParticipant(msg.from);
+                    const isOutbound = msg.direction === 'outbound';
+                    return (
+                      <div
+                        key={msg.messageId}
+                        className="bg-white border border-gray-200 rounded-lg shadow-2xs overflow-hidden"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => toggleThreadMessage(msg.messageId)}
+                          className="w-full text-left px-4 py-2.5 bg-gray-50 hover:bg-gray-100/80 border-b border-gray-100 text-xs transition-colors"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              {isExpanded ? (
+                                <ChevronDown className="w-3.5 h-3.5 text-gray-500 shrink-0" />
+                              ) : (
+                                <ChevronRight className="w-3.5 h-3.5 text-gray-500 shrink-0" />
+                              )}
+                              <span className="font-semibold text-gray-900 truncate">
+                                {sender.name || sender.email || 'Unknown'}
+                              </span>
+                              {sender.name && sender.email && (
+                                <span className="text-[11px] text-gray-500 truncate hidden sm:inline">
+                                  &lt;{sender.email}&gt;
+                                </span>
+                              )}
+                              <span
+                                className={`px-1.5 py-0.2 text-[10px] rounded font-medium shrink-0 ${
+                                  isOutbound
+                                    ? 'bg-blue-50 text-blue-700 border border-blue-200'
+                                    : 'bg-gray-100 text-gray-600 border border-gray-200'
+                                }`}
+                              >
+                                {isOutbound ? 'Sent' : 'Received'}
+                              </span>
+                            </div>
+                            <span className="text-[11px] text-gray-500 shrink-0">
+                              {formatJakartaDateTime(msg.date)}
+                            </span>
+                          </div>
+                          {isExpanded ? (
+                            <div className="text-[11px] text-gray-600 flex flex-wrap gap-x-3 mt-1 pl-5">
+                              {msg.to && <span>To: {msg.to}</span>}
+                              {msg.cc && <span>CC: {msg.cc}</span>}
+                              {msg.replyTo && <span>Reply-To: {msg.replyTo}</span>}
+                            </div>
+                          ) : (
+                            <div className="text-[11px] text-gray-500 truncate mt-0.5 pl-5">
+                              {msg.snippet || msg.bodyText || '(Click to expand message)'}
+                            </div>
+                          )}
+                        </button>
+
+                        {isExpanded && (
+                          <>
+                            <div className="p-4 text-xs text-gray-800 leading-relaxed overflow-x-auto">
+                              {msg.bodyHtml ? (
+                                <div
+                                  className="prose prose-xs max-w-none"
+                                  dangerouslySetInnerHTML={{ __html: sanitizeEmailHtml(msg.bodyHtml) }}
+                                />
+                              ) : (
+                                <pre className="whitespace-pre-wrap font-sans text-xs text-gray-800">
+                                  {msg.bodyText || msg.snippet}
+                                </pre>
+                              )}
+                            </div>
+
+                            {msg.attachments && msg.attachments.length > 0 && (
+                              <div className="px-4 py-2.5 bg-gray-50 border-t border-gray-100 flex flex-wrap gap-2">
+                                {msg.attachments.map((att) => (
+                                  <div
+                                    key={att.attachmentId}
+                                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-gray-200 bg-white text-[11px]"
+                                  >
+                                    <FileSpreadsheet className="w-3.5 h-3.5 text-blue-600" />
+                                    <span className="font-medium text-gray-800 max-w-[180px] truncate">
+                                      {att.filename}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      onClick={() => void handleAttachmentAction(msg.messageId, att, 'inline')}
+                                disabled={
+                                  downloadingAttachmentKey ===
+                                  `${msg.messageId}:${att.attachmentId}:inline`
+                                }
+                                className="text-blue-600 hover:text-blue-800 p-0.5"
+                                title="Preview attachment"
+                              >
+                                <Eye className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  void handleAttachmentAction(msg.messageId, att, 'attachment')
+                                }
+                                disabled={
+                                  downloadingAttachmentKey ===
+                                  `${msg.messageId}:${att.attachmentId}:attachment`
+                                }
+                                className="text-gray-600 hover:text-gray-900 p-0.5"
+                                title="Download attachment"
+                              >
+                                <Download className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                          </>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+
+      {/* Action A Modal: Extract Supplier Quotation & Canonical Calculator */}
+      {extractModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
+          <div className="bg-white rounded-lg shadow-xl border border-gray-200 w-full max-w-5xl max-h-[92vh] flex flex-col">
+            <div className="px-5 py-3 border-b border-gray-200 flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-semibold text-gray-900">
+                  Extract Supplier Quotation to Kunal Pricing Queue (Draft)
+                </h3>
+                <p className="text-[11px] text-gray-500">
+                  Review supplier prices, makes, and canonical FCL calculations. Saved as draft — Sales will only see pricing once marked Ready to Quote in Pricing Queue.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setExtractModalOpen(false)}
+                className="text-gray-400 hover:text-gray-600"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-4 flex-1">
+              {extractDuplicateWarning && (
+                <div className="p-2.5 text-xs bg-amber-50 text-amber-800 border border-amber-200 rounded flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>{extractDuplicateWarning}</span>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                <div className="md:col-span-2">
+                  <label className="block text-[11px] font-medium text-gray-600 mb-1">
+                    Linked CRM Inquiry / ACE Ref
+                  </label>
+                  <select
+                    value={extractMatchedInquiryId}
+                    onChange={(e) => setExtractMatchedInquiryId(e.target.value)}
+                    className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded bg-white"
+                  >
+                    <option value="">-- Select Inquiry (Needs Manual Link) --</option>
+                    {extractCandidateInquiries.map((inq) => (
+                      <option key={inq.id} value={inq.id}>
+                        {inq.inquiry_number}
+                        {inq.ace_erp_no ? ` [ACE ${inq.ace_erp_no}]` : ''} — {inq.product_name || 'Product'} ({inq.company_name || 'Customer'})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[11px] font-medium text-gray-600 mb-1">
+                    Classification Type
+                  </label>
+                  <select
+                    value={extractAiType}
+                    onChange={(e) => setExtractAiType(e.target.value)}
+                    className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded bg-white"
+                  >
+                    <option value="India Supplier Price">India Supplier Price</option>
+                    <option value="India Quotation">India Quotation</option>
+                    <option value="India Document">India Document</option>
+                    <option value="India Follow-up">India Follow-up</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-medium text-gray-600 mb-1">
+                  Summary / Notes
+                </label>
+                <input
+                  type="text"
+                  value={extractSummary}
+                  onChange={(e) => setExtractSummary(e.target.value)}
+                  className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded"
+                />
+              </div>
+
+              <div className="space-y-4">
+                {extractProducts.map((prod, pIdx) => (
+                  <div
+                    key={prod.id}
+                    className="border border-gray-200 rounded-lg bg-gray-50/60 p-3.5 space-y-3"
+                  >
+                    {/* Product Header */}
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-gray-900">
+                        Product #{pIdx + 1} — {prod.productName || 'Unspecified Product'}
+                      </span>
+                      {extractProducts.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExtractProducts((prev) => prev.filter((p) => p.id !== prod.id))
+                          }
+                          className="text-[11px] text-red-600 hover:underline inline-flex items-center gap-1"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                          Remove Product
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
+                      <div className="col-span-2">
+                        <label className="block text-[10px] font-medium text-gray-600 mb-0.5">
+                          Product Name *
+                        </label>
+                        <input
+                          type="text"
+                          value={prod.productName}
+                          onChange={(e) =>
+                            setExtractProducts((prev) =>
+                              prev.map((p) =>
+                                p.id === prod.id ? { ...p, productName: e.target.value } : p
+                              )
+                            )
+                          }
+                          className="w-full px-2 py-1 text-xs border border-gray-300 rounded bg-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-medium text-gray-600 mb-0.5">
+                          Specification / Grade
+                        </label>
+                        <input
+                          type="text"
+                          value={prod.specification}
+                          onChange={(e) =>
+                            setExtractProducts((prev) =>
+                              prev.map((p) =>
+                                p.id === prod.id ? { ...p, specification: e.target.value } : p
+                              )
+                            )
+                          }
+                          className="w-full px-2 py-1 text-xs border border-gray-300 rounded bg-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-medium text-gray-600 mb-0.5">
+                          Quantity &amp; Unit
+                        </label>
+                        <input
+                          type="text"
+                          value={prod.quantity}
+                          onChange={(e) =>
+                            setExtractProducts((prev) =>
+                              prev.map((p) =>
+                                p.id === prod.id ? { ...p, quantity: e.target.value } : p
+                              )
+                            )
+                          }
+                          placeholder="e.g. 26T or 500 KG"
+                          className="w-full px-2 py-1 text-xs border border-gray-300 rounded bg-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-medium text-gray-600 mb-0.5">
+                          Item Code
+                        </label>
+                        <input
+                          type="text"
+                          value={prod.itemCode}
+                          onChange={(e) =>
+                            setExtractProducts((prev) =>
+                              prev.map((p) =>
+                                p.id === prod.id ? { ...p, itemCode: e.target.value } : p
+                              )
+                            )
+                          }
+                          className="w-full px-2 py-1 text-xs border border-gray-300 rounded bg-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-medium text-gray-600 mb-0.5">
+                          Requested Make
+                        </label>
+                        <input
+                          type="text"
+                          value={prod.requestedMake}
+                          onChange={(e) =>
+                            setExtractProducts((prev) =>
+                              prev.map((p) =>
+                                p.id === prod.id ? { ...p, requestedMake: e.target.value } : p
+                              )
+                            )
+                          }
+                          className="w-full px-2 py-1 text-xs border border-gray-300 rounded bg-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-medium text-gray-600 mb-0.5">
+                          Delivery / Lead Time
+                        </label>
+                        <input
+                          type="text"
+                          value={prod.deliveryDate}
+                          onChange={(e) =>
+                            setExtractProducts((prev) =>
+                              prev.map((p) =>
+                                p.id === prod.id ? { ...p, deliveryDate: e.target.value } : p
+                              )
+                            )
+                          }
+                          className="w-full px-2 py-1 text-xs border border-gray-300 rounded bg-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-medium text-gray-600 mb-0.5">
+                          Quotation Validity
+                        </label>
+                        <input
+                          type="text"
+                          value={prod.quotationValidity}
+                          onChange={(e) =>
+                            setExtractProducts((prev) =>
+                              prev.map((p) =>
+                                p.id === prod.id ? { ...p, quotationValidity: e.target.value } : p
+                              )
+                            )
+                          }
+                          className="w-full px-2 py-1 text-xs border border-gray-300 rounded bg-white"
+                        />
+                      </div>
+                    </div>
+
+                    {/* Supplier Make & Price Offers under this Product */}
+                    <div className="space-y-2 pt-2 border-t border-gray-200">
+                      <div className="flex items-center justify-between">
+                        <span className="text-[11px] font-semibold text-gray-700">
+                          Supplier Make &amp; Price Offers ({prod.offers.length})
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const newOfferId = `offer-${Date.now()}`;
+                            const defaultInr = getEffectiveINRRate(pricingConfig);
+                            setCalcOverrides((prev) => ({
+                              ...prev,
+                              [newOfferId]: {
+                                containerType: '20ft',
+                                packingType: 'mixed',
+                                effectiveInrRate: defaultInr,
+                                indiaMarginPct: 4.0,
+                                indonesiaMarginPct: 4.0,
+                                freightUsdPerKg: 0.08,
+                                dutyPct: 4.0,
+                                insurancePct: 0.1,
+                                clearanceUsd: pricingConfig.fcl['20ft']?.clearance || 1100,
+                                quotePriceOverride: null,
+                              },
+                            }));
+                            setExtractProducts((prev) =>
+                              prev.map((p) =>
+                                p.id === prod.id
+                                  ? {
+                                      ...p,
+                                      offers: [
+                                        ...p.offers,
+                                        {
+                                          id: newOfferId,
+                                          offeredMake: '',
+                                          alternateMake: '',
+                                          supplierName: '',
+                                          supplierContact: '',
+                                          sourcePrice: null,
+                                          sourceCurrency: 'INR',
+                                          priceUnit: p.unit || 'KG',
+                                          remark: '',
+                                        },
+                                      ],
+                                    }
+                                  : p
+                              )
+                            );
+                          }}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-blue-700 bg-blue-50 border border-blue-200 rounded hover:bg-blue-100"
+                        >
+                          <Plus className="w-3 h-3" />
+                          Add Make / Price Offer
+                        </button>
+                      </div>
+
+                      {prod.offers.map((offer, oIdx) => {
+                        const ov = calcOverrides[offer.id] || {
+                          containerType: '20ft',
+                          packingType: 'mixed' as FCLPackingType,
+                          effectiveInrRate: getEffectiveINRRate(pricingConfig),
+                          indiaMarginPct: 4.0,
+                          indonesiaMarginPct: 4.0,
+                          freightUsdPerKg: 0.08,
+                          dutyPct: 4.0,
+                          insurancePct: 0.1,
+                          clearanceUsd: pricingConfig.fcl['20ft']?.clearance || 1100,
+                          quotePriceOverride: null,
+                        };
+                        const calc = calculateSupplierOfferPricing(
+                          offer,
+                          prod.quantity,
+                          pricingConfig,
+                          ov
+                        );
+                        const isCalcOpen = expandedCalcOfferId === offer.id;
+                        const updateOffer = (patch: Partial<ExtractedSupplierOffer>) => {
+                          setExtractProducts((prev) =>
+                            prev.map((p) =>
+                              p.id === prod.id
+                                ? {
+                                    ...p,
+                                    offers: p.offers.map((o) =>
+                                      o.id === offer.id ? { ...o, ...patch } : o
+                                    ),
+                                  }
+                                : p
+                            )
+                          );
+                        };
+                        const updateOv = (patch: Partial<OfferCalculatorOverrides>) => {
+                          setCalcOverrides((prev) => ({
+                            ...prev,
+                            [offer.id]: { ...ov, ...patch },
+                          }));
+                        };
+
+                        return (
+                          <div
+                            key={offer.id}
+                            className="bg-white border border-gray-200 rounded-md p-3 space-y-2.5"
+                          >
+                            <div className="flex items-center justify-between">
+                              <span className="text-[11px] font-semibold text-indigo-800">
+                                Offer #{oIdx + 1}
+                              </span>
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setExpandedCalcOfferId(isCalcOpen ? null : offer.id)
+                                  }
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-medium rounded border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100"
+                                >
+                                  <Calculator className="w-3 h-3" />
+                                  {isCalcOpen ? 'Hide Calculator' : 'Price Calculator'}
+                                </button>
+                                {prod.offers.length > 1 && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setExtractProducts((prev) =>
+                                        prev.map((p) =>
+                                          p.id === prod.id
+                                            ? {
+                                                ...p,
+                                                offers: p.offers.filter((o) => o.id !== offer.id),
+                                              }
+                                            : p
+                                        )
+                                      )
+                                    }
+                                    className="p-1 text-red-600 hover:bg-red-50 rounded"
+                                    title="Remove offer"
+                                  >
+                                    <Trash2 className="w-3.5 h-3.5" />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-2 md:grid-cols-5 gap-2">
+                              <div>
+                                <label className="block text-[10px] font-medium text-gray-600 mb-0.5">
+                                  Supplier *
+                                </label>
+                                <input
+                                  type="text"
+                                  value={offer.offeredMake}
+                                  onChange={(e) => updateOffer({ offeredMake: e.target.value, supplierName: e.target.value })}
+                                  placeholder="e.g. S Kant"
+                                  className="w-full px-2 py-1 text-xs border border-gray-300 rounded font-medium"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[10px] font-medium text-gray-600 mb-0.5">
+                                  Alternate Supplier
+                                </label>
+                                <input
+                                  type="text"
+                                  value={offer.alternateMake}
+                                  onChange={(e) => updateOffer({ alternateMake: e.target.value })}
+                                  placeholder="Optional"
+                                  className="w-full px-2 py-1 text-xs border border-gray-300 rounded"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[10px] font-medium text-gray-600 mb-0.5">
+                                  Supplier Price *
+                                </label>
+                                <input
+                                  type="number"
+                                  step="0.01"
+                                  value={offer.sourcePrice ?? ''}
+                                  onChange={(e) => {
+                                    const v = parseFloat(e.target.value);
+                                    updateOffer({
+                                      sourcePrice: Number.isFinite(v) ? v : null,
+                                    });
+                                  }}
+                                  className="w-full px-2 py-1 text-xs border border-gray-300 rounded font-mono"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[10px] font-medium text-gray-600 mb-0.5">
+                                  Currency / Unit
+                                </label>
+                                <div className="flex gap-1">
+                                  <select
+                                    value={offer.sourceCurrency}
+                                    onChange={(e) =>
+                                      updateOffer({
+                                        sourceCurrency: e.target.value === 'USD' ? 'USD' : 'INR',
+                                      })
+                                    }
+                                    className="w-16 px-1.5 py-1 text-xs border border-gray-300 rounded bg-white"
+                                  >
+                                    <option value="INR">INR</option>
+                                    <option value="USD">USD</option>
+                                  </select>
+                                  <input
+                                    type="text"
+                                    value={offer.priceUnit}
+                                    onChange={(e) => updateOffer({ priceUnit: e.target.value })}
+                                    className="w-14 px-1.5 py-1 text-xs border border-gray-300 rounded"
+                                  />
+                                </div>
+                              </div>
+                              <div>
+                                <label className="block text-[10px] font-medium text-gray-600 mb-0.5">
+                                  Final Quoted ($/kg)
+                                </label>
+                                <input
+                                  type="number"
+                                  step="0.01"
+                                  value={ov.quotePriceOverride ?? ''}
+                                  onChange={(e) => {
+                                    const v = parseFloat(e.target.value);
+                                    updateOv({
+                                      quotePriceOverride: Number.isFinite(v) ? v : null,
+                                    });
+                                  }}
+                                  placeholder="Optional draft"
+                                  className="w-full px-2 py-1 text-xs border border-gray-300 rounded font-mono"
+                                />
+                              </div>
+                            </div>
+
+                            {/* Canonical Calculator Readout */}
+                            <div className="grid grid-cols-2 md:grid-cols-5 gap-2 bg-slate-50 border border-slate-200 rounded px-2.5 py-1.5 text-[11px]">
+                              <div>
+                                <span className="text-gray-500 block text-[10px]">Purchase USD/kg</span>
+                                <span className="font-mono font-semibold text-gray-900">
+                                  {calc.purchasePriceUsdPerKg !== null
+                                    ? `$${calc.purchasePriceUsdPerKg.toFixed(2)}`
+                                    : 'Needs Review'}
+                                </span>
+                              </div>
+                              <div>
+                                <span className="text-gray-500 block text-[10px]">Landed Cost</span>
+                                <span className="font-mono font-semibold text-blue-800">
+                                  {calc.landedCostUsd !== null
+                                    ? `$${calc.landedCostUsd.toFixed(2)}/kg`
+                                    : 'Needs Review'}
+                                </span>
+                              </div>
+                              <div>
+                                <span className="text-gray-500 block text-[10px]">
+                                  My Margins (IN/ID)
+                                </span>
+                                <span className="font-mono font-medium text-gray-800">
+                                  {ov.indiaMarginPct ?? 4}% / {ov.indonesiaMarginPct ?? 4}%
+                                </span>
+                              </div>
+                              <div>
+                                <span className="text-gray-500 block text-[10px]">Suggested Quote</span>
+                                <span className="font-mono font-semibold text-emerald-700">
+                                  {calc.suggestedQuoteUsd !== null
+                                    ? `$${calc.suggestedQuoteUsd.toFixed(2)}/kg`
+                                    : 'Needs Review'}
+                                </span>
+                              </div>
+                              <div>
+                                <span className="text-gray-500 block text-[10px]">Final Quote Total</span>
+                                <span className="font-mono font-semibold text-gray-900">
+                                  {calc.totalQuoteAmount !== null
+                                    ? `$${calc.totalQuoteAmount.toLocaleString()}`
+                                    : 'Draft (Unquoted)'}
+                                </span>
+                              </div>
+                            </div>
+
+                            {/* Expandable Calculator Assumptions */}
+                            {isCalcOpen && (
+                              <div className="grid grid-cols-2 md:grid-cols-6 gap-2 p-2.5 bg-blue-50/50 border border-blue-200 rounded text-[11px]">
+                                <div>
+                                  <label className="block text-[10px] text-gray-600 mb-0.5">
+                                    INR/USD Rate
+                                  </label>
+                                  <input
+                                    type="number"
+                                    step="0.1"
+                                    value={ov.effectiveInrRate ?? getEffectiveINRRate(pricingConfig)}
+                                    onChange={(e) =>
+                                      updateOv({ effectiveInrRate: parseFloat(e.target.value) || 91 })
+                                    }
+                                    className="w-full px-1.5 py-1 text-xs border border-gray-300 rounded bg-white font-mono"
+                                  />
+                                </div>
+                                <div>
+                                  <label className="block text-[10px] text-gray-600 mb-0.5">
+                                    India Margin %
+                                  </label>
+                                  <input
+                                    type="number"
+                                    step="0.5"
+                                    value={ov.indiaMarginPct ?? 4}
+                                    onChange={(e) =>
+                                      updateOv({ indiaMarginPct: parseFloat(e.target.value) || 0 })
+                                    }
+                                    className="w-full px-1.5 py-1 text-xs border border-gray-300 rounded bg-white font-mono"
+                                  />
+                                </div>
+                                <div>
+                                  <label className="block text-[10px] text-gray-600 mb-0.5">
+                                    Indo Margin %
+                                  </label>
+                                  <input
+                                    type="number"
+                                    step="0.5"
+                                    value={ov.indonesiaMarginPct ?? 4}
+                                    onChange={(e) =>
+                                      updateOv({
+                                        indonesiaMarginPct: parseFloat(e.target.value) || 0,
+                                      })
+                                    }
+                                    className="w-full px-1.5 py-1 text-xs border border-gray-300 rounded bg-white font-mono"
+                                  />
+                                </div>
+                                <div>
+                                  <label className="block text-[10px] text-gray-600 mb-0.5">
+                                    Freight $/kg
+                                  </label>
+                                  <input
+                                    type="number"
+                                    step="0.01"
+                                    value={ov.freightUsdPerKg ?? 0.08}
+                                    onChange={(e) =>
+                                      updateOv({ freightUsdPerKg: parseFloat(e.target.value) || 0 })
+                                    }
+                                    className="w-full px-1.5 py-1 text-xs border border-gray-300 rounded bg-white font-mono"
+                                  />
+                                </div>
+                                <div>
+                                  <label className="block text-[10px] text-gray-600 mb-0.5">
+                                    Duty %
+                                  </label>
+                                  <input
+                                    type="number"
+                                    step="0.5"
+                                    value={ov.dutyPct ?? 4}
+                                    onChange={(e) =>
+                                      updateOv({ dutyPct: parseFloat(e.target.value) || 0 })
+                                    }
+                                    className="w-full px-1.5 py-1 text-xs border border-gray-300 rounded bg-white font-mono"
+                                  />
+                                </div>
+                                <div>
+                                  <label className="block text-[10px] text-gray-600 mb-0.5">
+                                    Container
+                                  </label>
+                                  <select
+                                    value={ov.containerType || '20ft'}
+                                    onChange={(e) =>
+                                      updateOv({
+                                        containerType: e.target.value === '40ft' ? '40ft' : '20ft',
+                                      })
+                                    }
+                                    className="w-full px-1.5 py-1 text-xs border border-gray-300 rounded bg-white"
+                                  >
+                                    <option value="20ft">20ft FCL</option>
+                                    <option value="40ft">40ft FCL</option>
+                                  </select>
+                                </div>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="px-5 py-3 border-t border-gray-200 bg-gray-50 flex items-center justify-between gap-2">
+              <span className="text-[11px] text-gray-500">
+                Saves as draft in Kunal Pricing Queue. Sales only sees pricing after you mark Ready to Quote.
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setExtractModalOpen(false)}
+                  className="px-3 py-1.5 text-xs font-medium text-gray-700 bg-white border border-gray-300 rounded hover:bg-gray-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={extractSaving}
+                  onClick={() => void handleConfirmExtractToPricing()}
+                  className="px-4 py-1.5 text-xs font-medium text-white bg-purple-600 rounded hover:bg-purple-700 disabled:opacity-50 inline-flex items-center gap-1.5"
+                >
+                  {extractSaving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Check className="w-3.5 h-3.5" />}
+                  Save Draft to Pricing Queue
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Action B Modal: Link Existing Inquiry */}
+      {linkModalOpen && (
+        <div className="fixed inset-0 z-50 bg-black/40 flex items-center justify-center p-4">
+          <div className="bg-white rounded-lg shadow-xl border border-gray-200 w-full max-w-3xl max-h-[88vh] flex flex-col">
+            <div className="px-5 py-3 border-b border-gray-200 flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-semibold text-gray-900">Link Existing Inquiry</h3>
+                <p className="text-[11px] text-gray-500">
+                  Search by Inquiry No., ACE ERP#, Product, or Customer. Select one or more inquiries.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLinkModalOpen(false)}
+                className="text-gray-400 hover:text-gray-600"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-4 border-b border-gray-200 bg-gray-50">
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void searchInquiries(inquirySearch);
+                }}
+                className="flex items-center gap-2"
+              >
+                <input
+                  type="text"
+                  value={inquirySearch}
+                  onChange={(e) => setInquirySearch(e.target.value)}
+                  placeholder="Search INQ-26-..., ACE ERP#, product name, or company..."
+                  className="flex-1 px-3 py-1.5 text-xs border border-gray-300 rounded bg-white"
+                />
+                <button
+                  type="submit"
+                  className="px-3 py-1.5 text-xs font-medium bg-blue-600 text-white rounded hover:bg-blue-700"
+                >
+                  Search
+                </button>
+              </form>
+            </div>
+
+            <div className="flex-1 overflow-y-auto divide-y divide-gray-100">
+              {loadingInquiries ? (
+                <div className="p-6 text-center text-xs text-gray-500">Searching inquiries...</div>
+              ) : inquiryResults.length === 0 ? (
+                <div className="p-6 text-center text-xs text-gray-500">No matching inquiries found.</div>
+              ) : (
+                inquiryResults.map((inq) => {
+                  const isAlreadyLinked = alreadyLinkedIds.has(inq.id);
+                  const isChecked = isAlreadyLinked || selectedInquiryIds.has(inq.id);
+                  return (
+                    <label
+                      key={inq.id}
+                      className={`flex items-start gap-3 px-4 py-2.5 cursor-pointer hover:bg-gray-50 ${
+                        isAlreadyLinked ? 'bg-emerald-50/40' : ''
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={isChecked}
+                        disabled={isAlreadyLinked}
+                        onChange={() => {
+                          setSelectedInquiryIds((prev) => {
+                            const next = new Set(prev);
+                            if (next.has(inq.id)) next.delete(inq.id);
+                            else next.add(inq.id);
+                            return next;
+                          });
+                        }}
+                        className="mt-1 rounded border-gray-300"
+                      />
+                      <div className="flex-1 min-w-0 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-gray-900">
+                            {inq.inquiry_number}
+                            {inq.ace_erp_no ? ` · ACE ${inq.ace_erp_no}` : ''}
+                          </span>
+                          <span className="text-[11px] text-gray-500">
+                            {inq.inquiry_date || ''} {inq.status ? `· ${inq.status}` : ''}
+                          </span>
+                        </div>
+                        <div className="text-gray-800 font-medium truncate">
+                          {inq.product_name || '(No product)'}
+                          {inq.quantity ? ` — ${inq.quantity}` : ''}
+                          {inq.specification ? ` (${inq.specification})` : ''}
+                        </div>
+                        <div className="text-[11px] text-gray-500 flex items-center justify-between">
+                          <span>{inq.company_name || 'Unknown customer'}</span>
+                          {isAlreadyLinked && (
+                            <span className="text-emerald-700 font-medium inline-flex items-center gap-0.5">
+                              <ExternalLink className="w-3 h-3" /> Already linked
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </label>
+                  );
+                })
+              )}
+            </div>
+
+            <div className="px-5 py-3 border-t border-gray-200 bg-gray-50 flex items-center justify-between">
+              <span className="text-xs text-gray-600">
+                {selectedInquiryIds.size} new inquiry(s) selected
+              </span>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setLinkModalOpen(false)}
+                  className="px-3 py-1.5 text-xs font-medium text-gray-700 bg-white border border-gray-300 rounded hover:bg-gray-50"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  disabled={linkSaving || selectedInquiryIds.size === 0}
+                  onClick={() => void handleConfirmLinkInquiries()}
+                  className="px-4 py-1.5 text-xs font-medium text-white bg-blue-600 rounded hover:bg-blue-700 disabled:opacity-50 inline-flex items-center gap-1.5"
+                >
+                  {linkSaving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Link2 className="w-3.5 h-3.5" />}
+                  Link Selected
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};

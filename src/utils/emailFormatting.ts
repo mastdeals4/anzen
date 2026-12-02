@@ -20,6 +20,8 @@ export interface IndiaRfqRow {
   agency_letter_required?: boolean | null;
   others_required?: boolean | null;
   remarks?: string | null;
+  email_subject?: string | null;
+  mail_subject?: string | null;
 }
 
 function calcAgeing(createdAt?: string | null): string {
@@ -133,8 +135,169 @@ function buildSupplierPricingSubject(rows: IndiaRfqRow[]): string {
   return `${parts.join(' – ')}${refSuffix}`;
 }
 
+/**
+ * Extracts the first non-empty original customer email subject from inquiry rows
+ * (`mail_subject` takes precedence over `email_subject`, preserving exact original text).
+ */
+export function resolveOriginalInquirySubject(
+  rows: Array<{ mail_subject?: string | null; email_subject?: string | null }>
+): string | null {
+  for (const row of rows || []) {
+    const candidate = (row?.mail_subject || row?.email_subject || '').trim();
+    if (candidate) return candidate;
+  }
+  return null;
+}
+
+/**
+ * Selects the email subject according to standard priority:
+ * 1. Manual override (when non-empty)
+ * 2. Original customer email subject (when non-empty)
+ * 3. Generated fallback subject (never empty)
+ */
+export function selectInquiryEmailSubject(params: {
+  manualSubject?: string | null;
+  originalSubject?: string | null;
+  generatedFallback: string;
+}): string {
+  const manual = (params.manualSubject || '').trim();
+  if (manual) return manual;
+
+  const original = (params.originalSubject || '').trim();
+  if (original) return original;
+
+  const fallback = (params.generatedFallback || '').trim();
+  return fallback || 'Pricing Request';
+}
+
+export interface CustomerQuoteInquiryInput {
+  id: string;
+  inquiry_number?: string | null;
+  product_name?: string | null;
+  specification?: string | null;
+  quantity?: string | null;
+  offered_price?: number | null;
+  offered_price_currency?: string | null;
+  price_ready?: boolean | null;
+  remarks?: string | null;
+}
+
+export interface CustomerQuoteOptionInput {
+  id?: string;
+  inquiry_id: string;
+  offered_make?: string | null;
+  supplier?: string | null;
+  selling_price: number | null;
+  selling_currency?: string | null;
+  include_in_customer_quote?: boolean | null;
+}
+
+function extractUnitLabel(quantity?: string | null): string {
+  const normalized = (quantity || '').toLowerCase();
+  const match = normalized.match(/(?:^|\d|\s)(gm|gram|grams|kg|kilogram|kilograms|mt|t|ton|tons|pcs|pieces)\b/);
+  const unit = match?.[1] || '';
+  if (['gm', 'gram', 'grams'].includes(unit)) return 'gm';
+  if (['kg', 'kilogram', 'kilograms'].includes(unit)) return 'kg';
+  if (['mt', 't', 'ton', 'tons'].includes(unit)) return 'kg';
+  if (['pcs', 'pieces'].includes(unit)) return 'pcs';
+  return '';
+}
+
+function formatCustomerPriceCell(
+  price: number | null | undefined,
+  currency: string | null | undefined,
+  quantity?: string | null
+): string {
+  if (price === null || price === undefined || Number(price) <= 0) return 'To be confirmed';
+  const curr = (currency || 'USD').trim() || 'USD';
+  const amount = Number(price).toLocaleString(undefined, { maximumFractionDigits: 4 });
+  const unit = extractUnitLabel(quantity);
+  return `${curr} ${amount}${unit ? `/${unit}` : ''}`;
+}
+
+/**
+ * Generates the customer-facing grouped HTML quotation table:
+ * Inquiry No. | Product Name | Specification | Quantity | Make | Price
+ *
+ * Strictly excludes internal notes, supplier remarks, landed costs, and margins.
+ * Groups visually by inquiry & product while rendering each approved manufacturer
+ * option on its own row with its own approved customer price.
+ */
+export function buildCustomerQuotationTableHtml(
+  items: CustomerQuoteInquiryInput[],
+  optionsByInquiryId: Record<string, CustomerQuoteOptionInput[]> = {}
+): string {
+  const headerStyle =
+    'padding:10px 12px;border:1px solid #b7c9df;background:#073763;color:#ffffff;text-align:left;font-weight:700;font-size:13px;';
+  const cellBase =
+    'padding:9px 12px;border:1px solid #d1d5db;color:#1f2937;font-size:13px;vertical-align:top;';
+
+  const tableRows: string[] = [];
+  let rowIndex = 0;
+
+  for (const inq of items) {
+    const inqOptions = (optionsByInquiryId[inq.id] || []).filter(
+      (o) => o.include_in_customer_quote !== false && o.selling_price !== null && Number(o.selling_price) > 0
+    );
+
+    if (inqOptions.length > 0) {
+      for (let optIdx = 0; optIdx < inqOptions.length; optIdx++) {
+        const opt = inqOptions[optIdx];
+        const background = rowIndex % 2 === 0 ? '#ffffff' : '#f8fafc';
+        rowIndex += 1;
+        const makeLabel = (opt.offered_make || opt.supplier || '').trim() || '-';
+        const priceLabel = formatCustomerPriceCell(
+          opt.selling_price,
+          opt.selling_currency || inq.offered_price_currency,
+          inq.quantity
+        );
+        tableRows.push(`<tr style="background:${background};">
+          <td style="${cellBase}white-space:nowrap;font-weight:600;">${escapeHtml(inq.inquiry_number || '-')}</td>
+          <td style="${cellBase}font-weight:600;">${escapeHtml(inq.product_name || '-')}</td>
+          <td style="${cellBase}">${escapeHtml(inq.specification?.trim() || '-')}</td>
+          <td style="${cellBase}white-space:nowrap;">${escapeHtml(inq.quantity?.trim() || '-')}</td>
+          <td style="${cellBase}">${escapeHtml(makeLabel)}</td>
+          <td style="${cellBase}font-weight:600;white-space:nowrap;">${escapeHtml(priceLabel)}</td>
+        </tr>`);
+      }
+    } else if (inq.price_ready || (inq.offered_price != null && Number(inq.offered_price) > 0)) {
+      const background = rowIndex % 2 === 0 ? '#ffffff' : '#f8fafc';
+      rowIndex += 1;
+      const makeLabel = extractMakeFromRemarks(inq.remarks) || '-';
+      const priceLabel = formatCustomerPriceCell(
+        inq.offered_price,
+        inq.offered_price_currency,
+        inq.quantity
+      );
+      tableRows.push(`<tr style="background:${background};">
+        <td style="${cellBase}white-space:nowrap;font-weight:600;">${escapeHtml(inq.inquiry_number || '-')}</td>
+        <td style="${cellBase}font-weight:600;">${escapeHtml(inq.product_name || '-')}</td>
+        <td style="${cellBase}">${escapeHtml(inq.specification?.trim() || '-')}</td>
+        <td style="${cellBase}white-space:nowrap;">${escapeHtml(inq.quantity?.trim() || '-')}</td>
+        <td style="${cellBase}">${escapeHtml(makeLabel)}</td>
+        <td style="${cellBase}font-weight:600;white-space:nowrap;">${escapeHtml(priceLabel)}</td>
+      </tr>`);
+    }
+  }
+
+  return `<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;width:100%;max-width:780px;font-family:Arial,Helvetica,sans-serif;font-size:13px;mso-table-lspace:0pt;mso-table-rspace:0pt;">
+    <thead><tr>
+      <th style="${headerStyle}">Inquiry No.</th>
+      <th style="${headerStyle}">Product Name</th>
+      <th style="${headerStyle}">Specification</th>
+      <th style="${headerStyle}">Quantity</th>
+      <th style="${headerStyle}">Make</th>
+      <th style="${headerStyle}">Price</th>
+    </tr></thead>
+    <tbody>${tableRows.join('')}</tbody>
+  </table>`;
+}
+
 export function buildIndiaRfqSubject(rows: IndiaRfqRow[]): string {
-  return buildSupplierPricingSubject(rows);
+  return selectInquiryEmailSubject({
+    originalSubject: resolveOriginalInquirySubject(rows),
+    generatedFallback: buildSupplierPricingSubject(rows),
+  });
 }
 
 export function buildIndiaRfqEmail(rows: IndiaRfqRow[], company?: CompanySnapshot | null): string {

@@ -7,10 +7,24 @@ import DOMPurify from 'dompurify';
 import { openGmailReconnectPopup } from './gmailReconnect';
 import { applyEmailTemplateVariables, getDisplayContactName, getSalutation } from '../../utils/crmEmailPersonalization';
 import { buildNormalizedBaseKey, buildUniqueDocumentNames } from '../../utils/documentNaming';
-import { escapeHtml, buildCompanySignature, buildIndiaRfqEmail, buildIndiaRfqSubject, buildChinaRfqEmail, buildChinaRfqSubject } from '../../utils/emailFormatting';
+import {
+  escapeHtml,
+  buildCompanySignature,
+  buildCustomerQuotationTableHtml,
+  buildIndiaRfqEmail,
+  buildIndiaRfqSubject,
+  buildChinaRfqEmail,
+  buildChinaRfqSubject,
+  type CustomerQuoteOptionInput,
+} from '../../utils/emailFormatting';
 import { type CompanySnapshot, FALLBACK_COMPANY } from '../../types/company';
 import { uploadOptimizedFile } from '../../services/storage/uploadOptimizationService';
-import { resolveInquiryReplyContext, type ReplyContextLookupReason } from '../../utils/resolveInquiryReplyContext';
+import {
+  resolveInquiryReplyContext,
+  type ReplyContextLookupReason,
+  type SmartReplyCandidate,
+} from '../../utils/resolveInquiryReplyContext';
+import { formatJakartaDateTime } from '../../utils/gmailInboxFormatting';
 import { DEFAULT_COMPANY_SELF_EMAILS, mergeCustomerDefaultCc } from '../../utils/gmailReplyAll';
 import { loadCustomerDefaultCc } from '../../services/sourcingRecipients';
 
@@ -201,34 +215,13 @@ function buildSupportingDocsHtml(docs: CrmDoc[]): string {
   return `<p style="margin:16px 0 6px 0;">Supporting documents attached:</p><div style="margin:0 0 14px 0;">${lines}</div>`;
 }
 
-// Build a Gmail/Outlook compatible HTML table for selected inquiry rows.
-function buildPriceTable(items: Inquiry[]): string {
-  const headerStyle = 'padding:10px 12px;border:1px solid #b7c9df;background:#073763;color:#ffffff;text-align:left;font-weight:700;font-size:13px;';
-  const cellBase = 'padding:9px 12px;border:1px solid #d1d5db;color:#1f2937;font-size:13px;vertical-align:top;';
-  const rows = items.map((inq, index) => {
-    const background = index % 2 === 0 ? '#ffffff' : '#f8fafc';
-    const spec = inq.specification?.trim() || '-';
-    const make = extractMakeFromRemarks(inq.remarks) || '-';
-    const remarks = inq.remarks?.trim() || '-';
-    return `<tr style="background:${background};">
-      <td style="${cellBase}font-weight:600;">${escapeHtml(inq.product_name || '-')}</td>
-      <td style="${cellBase}">${escapeHtml(spec)}</td>
-      <td style="${cellBase}">${escapeHtml(make)}</td>
-      <td style="${cellBase}font-weight:600;white-space:nowrap;">${escapeHtml(formatOfferPrice(inq))}</td>
-      <td style="${cellBase}">${escapeHtml(remarks)}</td>
-    </tr>`;
-  }).join('');
-
-  return `<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;width:100%;max-width:760px;font-family:Arial,Helvetica,sans-serif;font-size:13px;mso-table-lspace:0pt;mso-table-rspace:0pt;">
-    <thead><tr>
-      <th style="${headerStyle}">Product</th>
-      <th style="${headerStyle}">Specification</th>
-      <th style="${headerStyle}">Make / Supplier</th>
-      <th style="${headerStyle}">Offer Price</th>
-      <th style="${headerStyle}">Remarks</th>
-    </tr></thead>
-    <tbody>${rows}</tbody>
-  </table>`;
+// Build a Gmail/Outlook compatible HTML table for selected inquiry rows,
+// using approved customer-facing pricing options and strictly excluding internal remarks.
+function buildPriceTable(
+  items: Inquiry[],
+  optionsByInquiryId: Record<string, CustomerQuoteOptionInput[]> = {}
+): string {
+  return buildCustomerQuotationTableHtml(items, optionsByInquiryId);
 }
 
 export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 'general', defaultTo, defaultCc, defaultBcc, replyTo }: GmailLikeComposerProps) {
@@ -264,12 +257,15 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
     references?: string;
   }>({});
   const [replyLookupReason, setReplyLookupReason] = useState<ReplyContextLookupReason | null>(null);
+  const [ambiguousCandidates, setAmbiguousCandidates] = useState<SmartReplyCandidate[]>([]);
+  const [cachedDefaultCc, setCachedDefaultCc] = useState<string[]>([]);
 
   // CRM docs panel
   const [crmDocs, setCrmDocs] = useState<CrmDoc[]>([]);
   const [crmDocsLoading, setCrmDocsLoading] = useState(false);
   const [selectedCrmDocs, setSelectedCrmDocs] = useState<Set<string>>(new Set());
   const [showDocPanel, setShowDocPanel] = useState(false);
+  const [quoteOptionsSummary, setQuoteOptionsSummary] = useState<{ saved: number; included: number } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const htmlPreviewRef = useRef<HTMLDivElement>(null);
@@ -362,11 +358,43 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
 
     setReplyThreadMeta({});
     setReplyLookupReason(null);
+    setAmbiguousCandidates([]);
+
+    const loadApprovedQuoteOptions = async (): Promise<Record<string, CustomerQuoteOptionInput[]>> => {
+      if (mode !== 'price') {
+        setQuoteOptionsSummary(null);
+        return {};
+      }
+      const ids = allInquiries.map(i => i.id).filter(Boolean);
+      if (ids.length === 0) {
+        setQuoteOptionsSummary(null);
+        return {};
+      }
+      const { data } = await supabase
+        .from('crm_inquiry_pricing_options')
+        .select('id, inquiry_id, offered_make, supplier, selling_price, selling_currency, include_in_customer_quote')
+        .in('inquiry_id', ids);
+      const map: Record<string, CustomerQuoteOptionInput[]> = {};
+      let savedCount = 0;
+      let includedCount = 0;
+      for (const row of (data || []) as any[]) {
+        if (!row.inquiry_id) continue;
+        savedCount += 1;
+        if (row.include_in_customer_quote !== false && row.selling_price != null && Number(row.selling_price) > 0) {
+          includedCount += 1;
+        }
+        if (!map[row.inquiry_id]) map[row.inquiry_id] = [];
+        map[row.inquiry_id].push(row);
+      }
+      setQuoteOptionsSummary(savedCount > 0 ? { saved: savedCount, included: includedCount } : null);
+      return map;
+    };
 
     const initialiseComposer = async () => {
-      const [userName, docs, resolvedReply, customerDefaultCc] = await Promise.all([
+      const [userName, docs, quoteOptsMap, resolvedReply, customerDefaultCc] = await Promise.all([
         loadUserInfo(),
         loadCrmDocs(),
+        loadApprovedQuoteOptions().catch(() => ({} as Record<string, CustomerQuoteOptionInput[]>)),
         !replyTo && (mode === 'price' || mode === 'coa')
           ? resolveInquiryReplyContext({
               inquiryId: inquiry.id,
@@ -374,6 +402,9 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
               fallbackSubject: buildSubject(inquiry, mode, replyTo),
               subjectHint: inquiry.mail_subject || inquiry.email_subject,
               contactEmail: inquiry.contact_email,
+              productName: inquiry.product_name,
+              companyName: inquiry.company_name,
+              inquiryNumber: inquiry.inquiry_number,
               inquiryDate: inquiry.inquiry_date || inquiry.created_at,
               selfEmails: DEFAULT_COMPANY_SELF_EMAILS,
             }).catch(() => null)
@@ -383,6 +414,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
           : Promise.resolve([] as string[]),
       ]);
 
+      setCachedDefaultCc(customerDefaultCc);
       if (resolvedReply?.found) {
         const finalTo = !defaultTo && resolvedReply.to.length > 0
           ? resolvedReply.to
@@ -406,8 +438,28 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
           references: resolvedReply.references,
         });
         setReplyLookupReason('found');
+        setAmbiguousCandidates([]);
+
+        // Persist smart-matched link so future Send Price calls use it directly without searching
+        if (resolvedReply.matchedViaSearch && resolvedReply.gmailMessageId && resolvedReply.threadId) {
+          const { data: existingLink } = await supabase
+            .from('email_inquiry_links')
+            .select('id')
+            .eq('inquiry_id', inquiry.id)
+            .eq('gmail_message_id', resolvedReply.gmailMessageId)
+            .maybeSingle();
+          if (!existingLink) {
+            await supabase.from('email_inquiry_links').insert({
+              inquiry_id: inquiry.id,
+              gmail_message_id: resolvedReply.gmailMessageId,
+              gmail_thread_id: resolvedReply.threadId,
+              link_type: 'customer_inquiry',
+            }).then(() => {}, () => {});
+          }
+        }
       } else if (!replyTo && (mode === 'price' || mode === 'coa')) {
         setReplyLookupReason(resolvedReply?.reason || 'not_found');
+        setAmbiguousCandidates(resolvedReply?.candidates || []);
         if (customerDefaultCc.length > 0 && !defaultCc) {
           const manualTo = parseEmailRecipients(defaultTo ?? inquiry.contact_email ?? '');
           const mergedManualCc = mergeCustomerDefaultCc(manualTo, [], customerDefaultCc, [...DEFAULT_COMPANY_SELF_EMAILS]);
@@ -423,7 +475,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
         logEmailHtmlEvidence('Generated reply body before inserting into editor', quotedBody, { mode, inquiryIds: allInquiries.map(i => i.id) });
         setBody(quotedBody);
       } else {
-        generateBody(mode, userName, docs);
+        generateBody(mode, userName, docs, quoteOptsMap);
       }
     };
 
@@ -546,7 +598,12 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
     }
   };
 
-  const generateBody = (emailMode: 'price' | 'coa' | 'general' | 'india' | 'china', userName = currentUserName, docs: CrmDoc[] = crmDocs) => {
+  const generateBody = (
+    emailMode: 'price' | 'coa' | 'general' | 'india' | 'china',
+    userName = currentUserName,
+    docs: CrmDoc[] = crmDocs,
+    quoteOptsMap: Record<string, CustomerQuoteOptionInput[]> = {}
+  ) => {
     const salutation = `<p>${escapeHtml(getSalutation(inquiry.contact_person))}</p>`;
     const signature = buildCompanySignature(userName, companyCo);
 
@@ -568,7 +625,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
       let html = salutation;
       html += `<p>Thank you for your inquiry.</p>`;
       html += `<p>Please find our quotation below:</p>`;
-      html += buildPriceTable(allInquiries);
+      html += buildPriceTable(allInquiries, quoteOptsMap);
       html += buildSupportingDocsHtml(docs);
       html += `<p>Please let us know if you require additional information.</p>`;
       html += signature;
@@ -837,12 +894,31 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
       ];
 
       if (activeDelivery?.messageId || activeDelivery?.threadId) {
-        await supabase.from('email_inquiry_links').insert({
-          gmail_message_id: activeDelivery.messageId,
-          gmail_thread_id: activeDelivery.threadId,
-          inquiry_id: inquiry.id,
-          link_type: mode === 'price' ? 'customer_quote' : 'generic',
-        }).then(() => {}, () => {});
+        if (mode === 'india') {
+          for (const inq of allInquiries) {
+            const { data: existingLink } = await supabase
+              .from('email_inquiry_links')
+              .select('id')
+              .eq('inquiry_id', inq.id)
+              .eq('gmail_message_id', activeDelivery.messageId)
+              .maybeSingle();
+            if (!existingLink) {
+              await supabase.from('email_inquiry_links').insert({
+                gmail_message_id: activeDelivery.messageId,
+                gmail_thread_id: activeDelivery.threadId,
+                inquiry_id: inq.id,
+                link_type: 'india_rfq',
+              }).then(() => {}, () => {});
+            }
+          }
+        } else {
+          await supabase.from('email_inquiry_links').insert({
+            gmail_message_id: activeDelivery.messageId,
+            gmail_thread_id: activeDelivery.threadId,
+            inquiry_id: inquiry.id,
+            link_type: mode === 'price' ? 'customer_quote' : 'generic',
+          }).then(() => {}, () => {});
+        }
       }
 
       const { data: campaign, error: campaignError } = await supabase
@@ -1077,6 +1153,11 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
                 {isMulti ? `${allInquiries.length} products` : inquiry.company_name}
               </span>
             )}
+            {!minimized && mode === 'price' && quoteOptionsSummary && (
+              <span className="shrink-0 text-[11px] px-2 py-0.5 rounded bg-indigo-600/80 text-white">
+                {quoteOptionsSummary.saved} saved / {quoteOptionsSummary.included} included in quotation
+              </span>
+            )}
           </div>
           <div className="flex items-center gap-1 shrink-0" onClick={e => e.stopPropagation()}>
             {templates.length > 0 && !minimized && (
@@ -1144,15 +1225,78 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
               </span>
             </div>
 
-            {/* Reply-All / Threading status notice */}
+            {/* Reply-All / Threading status notice & Ambiguous Conversation Picker */}
             {!replyTo && (mode === 'price' || mode === 'coa') && replyLookupReason && replyLookupReason !== 'found' && (
-              <div className="flex items-start gap-2 px-4 py-2 bg-amber-50 border-b border-amber-200 text-xs text-amber-800">
-                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
-                <span>
-                  {replyLookupReason === 'ambiguous'
-                    ? 'Multiple matching Gmail conversations were found for this customer and subject. Starting a new email instead of guessing — please verify To and CC recipients.'
-                    : 'Original Gmail conversation could not be found. Sending as a new email (not threaded) — please verify To and CC recipients.'}
-                </span>
+              <div className="px-4 py-2 bg-amber-50 border-b border-amber-200 text-xs text-amber-900 space-y-2">
+                <div className="flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600" />
+                  <span>
+                    {replyLookupReason === 'ambiguous' && ambiguousCandidates.length > 0
+                      ? 'Multiple matching customer Gmail conversations were found. Select the right conversation to reply in-thread, or continue as a new email:'
+                      : 'Original Gmail conversation could not be found. Sending as a new email (not threaded) — please verify To and CC recipients.'}
+                  </span>
+                </div>
+                {replyLookupReason === 'ambiguous' && ambiguousCandidates.length > 0 && (
+                  <div className="space-y-1.5 pl-6 max-h-40 overflow-y-auto">
+                    {ambiguousCandidates.map((cand) => (
+                      <div
+                        key={cand.threadId}
+                        className="flex items-start justify-between gap-2 p-2 bg-white border border-amber-300 rounded"
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="font-semibold text-gray-900 truncate">{cand.subject}</div>
+                          <div className="text-[11px] text-gray-600 truncate">
+                            {cand.from} · {formatJakartaDateTime(cand.date)}
+                          </div>
+                          <div className="text-[10px] text-gray-500 truncate">{cand.snippet}</div>
+                          {cand.matchReasons.length > 0 && (
+                            <div className="text-[10px] text-blue-700 mt-0.5">
+                              Matched: {cand.matchReasons.join(', ')}
+                            </div>
+                          )}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const finalTo = cand.to.length > 0 ? cand.to : parseEmailRecipients(inquiry.contact_email ?? '');
+                            const mergedCc = mergeCustomerDefaultCc(finalTo, cand.cc, cachedDefaultCc, [...DEFAULT_COMPANY_SELF_EMAILS]);
+                            if (finalTo.length > 0) setToEmail(finalTo.join(', '));
+                            if (mergedCc.length > 0) {
+                              setCcEmail(mergedCc.join(', '));
+                              setShowCc(true);
+                            }
+                            if (cand.replySubject) setSubject(cand.replySubject);
+                            setReplyThreadMeta({
+                              threadId: cand.threadId,
+                              inReplyTo: cand.inReplyTo,
+                              references: cand.references,
+                            });
+                            setReplyLookupReason('found');
+                            setAmbiguousCandidates([]);
+                            // Persist confirmed link to email_inquiry_links (deduplicated)
+                            const { data: existingLink } = await supabase
+                              .from('email_inquiry_links')
+                              .select('id')
+                              .eq('inquiry_id', inquiry.id)
+                              .eq('gmail_message_id', cand.messageId)
+                              .maybeSingle();
+                            if (!existingLink) {
+                              await supabase.from('email_inquiry_links').insert({
+                                inquiry_id: inquiry.id,
+                                gmail_message_id: cand.messageId,
+                                gmail_thread_id: cand.threadId,
+                                link_type: 'customer_inquiry',
+                              }).then(() => {}, () => {});
+                            }
+                          }}
+                          className="px-2.5 py-1 text-[11px] font-medium bg-blue-600 text-white rounded hover:bg-blue-700 shrink-0 cursor-pointer"
+                        >
+                          Use This Conversation
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
 

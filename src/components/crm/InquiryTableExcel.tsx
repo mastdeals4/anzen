@@ -21,6 +21,7 @@ import {
   groupInquiriesByCustomer,
 } from './inquiries/inquiryGridUtils';
 import { GmailLikeComposer } from './GmailLikeComposer';
+import { ManufacturerOptionsManagerModal } from '../pricing/ManufacturerOptionsManagerModal';
 import { TaskFormModal } from '../tasks/TaskFormModal';
 import { OurSideChips } from './OurSideChips';
 import { PipelineStatusBadge, pipelineStatusOptions } from './PipelineStatusBadge';
@@ -220,6 +221,22 @@ export function InquiryTableExcel({
   const [emailModalOpen, setEmailModalOpen] = useState(false);
   const [selectedInquiryForEmail, setSelectedInquiryForEmail] = useState<Inquiry | null>(null);
   const [selectedInquiriesForEmail, setSelectedInquiriesForEmail] = useState<Inquiry[]>([]);
+  const [optionsManagerInquiry, setOptionsManagerInquiry] = useState<Inquiry | null>(null);
+  const [inquiryOptionsMap, setInquiryOptionsMap] = useState<
+    Record<
+      string,
+      Array<{
+        id: string;
+        inquiry_id: string;
+        offered_make: string;
+        supplier: string | null;
+        selling_price: number | null;
+        selling_currency: string | null;
+        include_in_customer_quote: boolean | null;
+        is_selected: boolean | null;
+      }>
+    >
+  >({});
   const [emailMode, setEmailMode] = useState<'price' | 'coa' | 'general' | 'india' | 'china'>('general');
   const [indiaDefaultTo, setIndiaDefaultTo] = useState('');
   const [indiaDefaultCc, setIndiaDefaultCc] = useState('');
@@ -492,6 +509,32 @@ return () => {
     }
     loadInquiryContextTimeline(selectedInquiry);
   }, [selectedInquiry?.id, selectedInquiry?.crm_contact_id]);
+
+  useEffect(() => {
+    const ids = inquiries.map(i => i.id).filter(Boolean);
+    if (ids.length === 0) {
+      setInquiryOptionsMap({});
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      const { data } = await supabase
+        .from('crm_inquiry_pricing_options')
+        .select('id, inquiry_id, offered_make, supplier, selling_price, selling_currency, include_in_customer_quote, is_selected')
+        .in('inquiry_id', ids);
+      if (cancelled || !Array.isArray(data)) return;
+      const map: typeof inquiryOptionsMap = {};
+      for (const row of data as any[]) {
+        if (!row.inquiry_id) continue;
+        if (!map[row.inquiry_id]) map[row.inquiry_id] = [];
+        map[row.inquiry_id].push(row);
+      }
+      setInquiryOptionsMap(map);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [inquiries]);
 
   const handleResizeStart = (column: string, e: React.MouseEvent) => {
     e.preventDefault();
@@ -1834,20 +1877,37 @@ return (
     if (!selected.length) return;
 
     if (selected.length > 1) {
-      // Validate same email thread (subject line must match)
-      const subjectKey = (inq: Inquiry) => (inq.mail_subject || inq.email_subject || '').trim().toLowerCase();
-      const firstSubject = subjectKey(selected[0]);
-      const allSameSubject = selected.every(i => subjectKey(i) === firstSubject);
+      // Allow combining multiple inquiries for the SAME customer, even across different subjects/products,
+      // while strictly preventing mixing different customers in one quotation.
+      const customerKey = (inq: Inquiry) =>
+        (inq.customer_id || inq.company_name || '').trim().toLowerCase();
+      const firstCust = customerKey(selected[0]);
+      const allSameCustomer = firstCust && selected.every(i => customerKey(i) === firstCust);
 
-      if (!firstSubject) {
-        showToast({ type: 'error', title: 'Cannot group', message: 'Selected inquiries have no email subject. Multi-product reply requires a shared email thread.' });
+      if (!allSameCustomer) {
+        const names = [...new Set(selected.map(i => i.company_name || 'Unknown'))];
+        showToast({
+          type: 'error',
+          title: 'Different customers selected',
+          message: `Cannot mix different customers in one quotation:\n${names.join(', ')}`,
+        });
         return;
       }
-      if (!allSameSubject) {
-        const subjects = [...new Set(selected.map(i => subjectKey(i)))];
-        showToast({ type: 'error', title: 'Different email threads', message: `Selected inquiries are from different email threads. Only group inquiries from the same email.\n\n${subjects.join('\n')}` });
-        return;
-      }
+    }
+
+    // Prevent sending unapproved supplier prices (must be marked Ready to Quote / have approved customer price)
+    const unapproved = selected.filter(inq => {
+      const opts = inquiryOptionsMap[inq.id] || [];
+      const hasApprovedOption = opts.some(o => o.selling_price != null && Number(o.selling_price) > 0);
+      return !inq.price_ready && !hasApprovedOption && !(inq.offered_price && inq.offered_price > 0);
+    });
+    if (unapproved.length > 0) {
+      showToast({
+        type: 'error',
+        title: 'Unapproved Pricing',
+        message: `Cannot send unapproved supplier prices for ${unapproved.map(u => u.inquiry_number).join(', ')}. Please approve & mark Ready to Quote in Kunal Pricing AI first.`,
+      });
+      return;
     }
 
     setSelectedInquiryForEmail(selected[0]);
@@ -3604,7 +3664,38 @@ return (
 
                     {isColumnVisible('product_name') && (
                       <td className={`px-1.5 py-1 border-r border-gray-200 font-medium align-middle ${getCellChromeClass(inquiry.id, 'product_name')}`}>
-                        {renderExcelTextCell(inquiry, 'product_name', <div className="line-clamp-2 leading-tight">{inquiry.product_name}</div>)}
+                        {renderExcelTextCell(
+                          inquiry,
+                          'product_name',
+                          <div className="leading-tight">
+                            <div className="line-clamp-2">{inquiry.product_name}</div>
+                            {(inquiryOptionsMap[inquiry.id]?.length || 0) > 1 && (() => {
+                              const opts = inquiryOptionsMap[inquiry.id];
+                              const includedCount = opts.filter(
+                                o => o.include_in_customer_quote !== false && o.selling_price != null && Number(o.selling_price) > 0
+                              ).length;
+                              const label =
+                                includedCount !== opts.length
+                                  ? `${opts.length} makes (${includedCount} quoted) · View options`
+                                  : `${opts.length} makes · View options`;
+                              return (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setOptionsManagerInquiry(inquiry);
+                                  }}
+                                  onDoubleClick={(e) => e.stopPropagation()}
+                                  className="mt-0.5 inline-flex items-center gap-1 text-[10.5px] font-normal text-slate-500 hover:text-blue-600 hover:underline p-0 bg-transparent border-0 cursor-pointer leading-none"
+                                  title={`${opts.length} saved / ${includedCount} included in quotation — Click to inspect, edit, or delete manufacturer options`}
+                                >
+                                  <Layers className="w-3 h-3 shrink-0" />
+                                  <span>{label}</span>
+                                </button>
+                              );
+                            })()}
+                          </div>
+                        )}
                       </td>
                     )}
 
@@ -4043,6 +4134,21 @@ return (
           defaultTo={(emailMode === 'india' || emailMode === 'china') ? indiaDefaultTo : undefined}
           defaultCc={(emailMode === 'india' || emailMode === 'china') ? indiaDefaultCc : undefined}
           defaultBcc={(emailMode === 'india' || emailMode === 'china') ? indiaDefaultBcc : undefined}
+        />
+      )}
+
+      {optionsManagerInquiry && (
+        <ManufacturerOptionsManagerModal
+          isOpen={Boolean(optionsManagerInquiry)}
+          onClose={() => setOptionsManagerInquiry(null)}
+          inquiryId={optionsManagerInquiry.id}
+          inquiryNumber={optionsManagerInquiry.inquiry_number}
+          productName={optionsManagerInquiry.product_name}
+          specification={optionsManagerInquiry.specification}
+          quantity={optionsManagerInquiry.quantity}
+          onSaved={() => {
+            onRefresh();
+          }}
         />
       )}
 
