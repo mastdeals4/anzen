@@ -278,15 +278,15 @@ export function CRMDashboardHome({ inquiries, onNavigateTab, canManage }: Props)
           {/* Price Ready */}
           <button
             onClick={() => onNavigateTab('control-center', { filter: 'price_ready' })}
-            className="p-2.5 rounded-lg border border-emerald-200 bg-emerald-50/70 hover:bg-emerald-100/70 text-left transition flex flex-col justify-between"
+            className="p-2.5 rounded-lg border border-red-200 bg-red-50/70 hover:bg-red-100/70 text-left transition flex flex-col justify-between"
           >
             <div className="flex items-center justify-between">
-              <span className="text-[10px] font-bold uppercase text-emerald-800">Price Ready</span>
-              <DollarSign className="w-3.5 h-3.5 text-emerald-600" />
+              <span className="text-[10px] font-bold uppercase text-red-800">Price Ready</span>
+              <DollarSign className="w-3.5 h-3.5 text-red-600" />
             </div>
             <div className="mt-1.5">
-              <div className="text-xl font-bold text-emerald-900 font-mono">{stats.priceReady}</div>
-              <div className="text-[10px] text-emerald-700">Ready to quote</div>
+              <div className="text-xl font-bold text-red-900 font-mono">{stats.priceReady}</div>
+              <div className="text-[10px] text-red-700">Ready to quote</div>
             </div>
           </button>
 

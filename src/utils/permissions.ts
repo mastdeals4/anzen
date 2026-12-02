@@ -69,9 +69,9 @@ const ROLE_DEFAULT_MODULES: Record<UserRole, ModuleId[]> = {
     'sales-orders', 'delivery-challan', 'sales', 'purchase-orders',
     'import-requirements', 'import-containers', 'finance', 'price-calculator',
     'crm', 'command-center', 'tasks', 'inventory', 'document-bank', 'reports',
-    'pricing-dashboard', 'sourcing-outbox', 'pricing-worksheet', 'pricing-ledger',
-    // Advanced pricing intentionally NOT given by default to manager either —
-    // can be enabled per-user from the permission grid if needed.
+    'pricing-dashboard',
+    // Internal pricing (Sourcing Outbox, Pricing Worksheet, Price History) is
+    // strictly restricted to Owner & Admin.
   ],
 
   accounts: [
@@ -136,16 +136,25 @@ export function resolveAccessibleModules(
  * Pricing role helpers — used by the UI to decide what sensitive pricing
  * fields (P.Price, source price, USD landed cost) to render.
  */
-export function canSeeInternalPricing(role: UserRole | string | null | undefined): boolean {
-  return role === 'admin' || role === 'manager';
+export const OWNER_USER_ID = '1075a773-bb55-4296-bc71-af2eab9a0780';
+
+export function canSeeInternalPricing(
+  role: UserRole | string | null | undefined,
+  userId?: string | null
+): boolean {
+  return role === 'admin' || userId === OWNER_USER_ID;
 }
 
 export function canSeeInventoryCosting(role: UserRole | string | null | undefined): boolean {
   return role === 'admin' || role === 'accounts' || role === 'manager';
 }
 
-export function canSeeFinalQuote(role: UserRole | string | null | undefined, priceReady: boolean | null | undefined): boolean {
-  if (role === 'admin' || role === 'manager') return true;
+export function canSeeFinalQuote(
+  role: UserRole | string | null | undefined,
+  priceReady: boolean | null | undefined,
+  userId?: string | null
+): boolean {
+  if (canSeeInternalPricing(role, userId)) return true;
   if (role === 'sales') return !!priceReady;
   return false;
 }

@@ -370,10 +370,9 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
         setQuoteOptionsSummary(null);
         return {};
       }
-      const { data } = await supabase
-        .from('crm_inquiry_pricing_options')
-        .select('id, inquiry_id, offered_make, supplier, selling_price, selling_currency, include_in_customer_quote')
-        .in('inquiry_id', ids);
+      const { data } = await supabase.rpc('get_approved_customer_quote_options', {
+        p_inquiry_ids: ids,
+      });
       const map: Record<string, CustomerQuoteOptionInput[]> = {};
       let savedCount = 0;
       let includedCount = 0;

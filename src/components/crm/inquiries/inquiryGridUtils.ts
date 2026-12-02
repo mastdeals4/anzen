@@ -23,15 +23,11 @@ export interface EditableColumnDef {
 
 export const PIPELINE_STAGE_VALUES = [
   'new',
-  'needs_sourcing',
-  'sourcing',
-  'price_ready',
-  'quoted',
-  'quote_sent',
-  'negotiation',
+  'in_progress',
+  'follow_up',
   'won',
   'lost',
-  'closed',
+  'on_hold',
 ] as const;
 
 export const PRIORITY_VALUES = ['low', 'medium', 'high', 'urgent'] as const;

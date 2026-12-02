@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import DOMPurify from 'dompurify';
 import { supabase } from '../../../lib/supabase';
+import { useAuth } from '../../../contexts/AuthContext';
+import { canSeeInternalPricing } from '../../../utils/permissions';
 import { useNavigation } from '../../../contexts/NavigationContext';
 import { showToast } from '../../ToastNotification';
 import { SpeechToTextButton } from '../SpeechToTextButton';
@@ -117,6 +119,8 @@ interface Props {
 type TabKey = 'overview' | 'pricing' | 'conversation' | 'documents' | 'activity';
 
 export function CrmInquiryDrawer({ isOpen, onClose, inquiry, onRefresh, onOpenCustomer }: Props) {
+  const { profile } = useAuth();
+  const canAccessInternalPricing = canSeeInternalPricing(profile?.role, profile?.id);
   const { setCurrentPage, setNavigationData } = useNavigation();
   const [activeTab, setActiveTab] = useState<TabKey>('overview');
 
@@ -274,36 +278,42 @@ export function CrmInquiryDrawer({ isOpen, onClose, inquiry, onRefresh, onOpenCu
     setLoadingTimeline(true);
     setLoadingDocs(true);
     try {
-      // 1. Fetch AI Pricing Review
-      const { data: rev } = await supabase
-        .from('kunal_ai_email_reviews')
-        .select('*')
-        .eq('matched_inquiry_id', inquiryId)
-        .order('scanned_at', { ascending: false })
-        .limit(1)
-        .maybeSingle();
+      // 1. Fetch AI Pricing Review & Sourcing Options (Owner / Admin only)
+      let rev: any = null;
+      if (canAccessInternalPricing) {
+        const { data: revData } = await supabase
+          .from('kunal_ai_email_reviews')
+          .select('*')
+          .eq('matched_inquiry_id', inquiryId)
+          .order('scanned_at', { ascending: false })
+          .limit(1)
+          .maybeSingle();
+        rev = revData;
 
-      setAiPricingReview(rev);
-      const rawPrice = rev?.source_price ?? rev?.raw_result?.detected_data?.source_price ?? rev?.raw_result?.sourcePrice;
-      if (rawPrice != null && !isNaN(Number(rawPrice))) {
-        // Quick landed cost formula
-        const sp = Number(rawPrice);
-        const curr = rev?.source_currency || rev?.raw_result?.detected_data?.source_currency || rev?.raw_result?.sourceCurrency || 'INR';
-        const rate = curr === 'USD' ? 16200 : 185;
-        setLandedCost(Math.round(sp * rate * 1.075));
+        setAiPricingReview(rev);
+        const rawPrice = rev?.source_price ?? rev?.raw_result?.detected_data?.source_price ?? rev?.raw_result?.sourcePrice;
+        if (rawPrice != null && !isNaN(Number(rawPrice))) {
+          const sp = Number(rawPrice);
+          const curr = rev?.source_currency || rev?.raw_result?.detected_data?.source_currency || rev?.raw_result?.sourceCurrency || 'INR';
+          const rate = curr === 'USD' ? 16200 : 185;
+          setLandedCost(Math.round(sp * rate * 1.075));
+        } else {
+          setLandedCost(null);
+        }
+
+        const { data: pricingOpts } = await supabase
+          .from('crm_inquiry_pricing_options')
+          .select('*')
+          .eq('inquiry_id', inquiryId)
+          .order('is_selected', { ascending: false })
+          .order('created_at', { ascending: true });
+
+        setPricingOptions(pricingOpts || []);
       } else {
+        setAiPricingReview(null);
         setLandedCost(null);
+        setPricingOptions([]);
       }
-
-      // 1b. Fetch Sourcing & Pricing Options
-      const { data: pricingOpts } = await supabase
-        .from('crm_inquiry_pricing_options')
-        .select('*')
-        .eq('inquiry_id', inquiryId)
-        .order('is_selected', { ascending: false })
-        .order('created_at', { ascending: true });
-
-      setPricingOptions(pricingOpts || []);
 
       // 2. Fetch Unified Timeline Events (Email + WhatsApp + Internal)
       const events: TimelineEvent[] = [];
@@ -756,7 +766,7 @@ export function CrmInquiryDrawer({ isOpen, onClose, inquiry, onRefresh, onOpenCu
         <div className="border-b border-gray-200 bg-white px-4 flex gap-4 text-xs font-semibold overflow-x-auto">
           {([
             ['overview', 'Overview'],
-            ['pricing', 'Sourcing & Pricing'],
+            ...(canAccessInternalPricing ? ([['pricing', 'Sourcing & Pricing']] as const) : []),
             ['conversation', `Conversation (${timelineEvents.length})`],
             ['documents', `Documents (${documents.length})`],
             ['activity', `Activity & Reminders (${activities.length + reminders.length})`],
@@ -864,7 +874,7 @@ export function CrmInquiryDrawer({ isOpen, onClose, inquiry, onRefresh, onOpenCu
           {/* ============================================================ */}
           {/* 2. SOURCING & PRICING SECTION (MULTI-MAKE OPTIONS & QUOTING) */}
           {/* ============================================================ */}
-          {activeTab === 'pricing' && (
+          {activeTab === 'pricing' && canAccessInternalPricing && (
             <div className="space-y-4">
               {/* Alternative Make Alert if detected */}
               {inquiry.requested_make && inquiry.offered_make && inquiry.requested_make !== inquiry.offered_make && (

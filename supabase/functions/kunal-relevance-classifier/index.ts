@@ -332,6 +332,20 @@ Deno.serve(async (req: Request) => {
     const { data: userData, error: userErr } = await userClient.auth.getUser();
     if (userErr || !userData?.user) return json({ success: false, code: "INVALID_AUTH" }, 401);
 
+    const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
+    if (!serviceRoleKey) return json({ success: false, code: "MISSING_SERVICE_KEY" }, 500);
+    const adminClient = createClient(supabaseUrl, serviceRoleKey);
+    const { data: profile } = await adminClient
+      .from("user_profiles")
+      .select("role,is_active")
+      .eq("id", userData.user.id)
+      .maybeSingle();
+    const userRole = String(profile?.role || "").toLowerCase();
+    const isOwner = userData.user.id === "1075a773-bb55-4296-bc71-af2eab9a0780";
+    if (profile?.is_active === false || (userRole !== "admin" && !isOwner)) {
+      return json({ success: false, code: "FORBIDDEN", error: "Internal pricing access required" }, 403);
+    }
+
     const body = await req.json().catch(() => ({}));
     const emails: EmailInput[] = Array.isArray(body?.emails) ? body.emails : [];
     if (emails.length === 0) return json({ success: true, results: [] });

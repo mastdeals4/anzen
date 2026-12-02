@@ -974,7 +974,8 @@ Deno.serve(async (req: Request) => {
           .maybeSingle();
 
         const role = String(profile?.role || "").toLowerCase();
-        if (profile?.is_active !== false && ["admin", "manager", "sales"].includes(role)) {
+        const isOwner = userData.user.id === "1075a773-bb55-4296-bc71-af2eab9a0780";
+        if (profile?.is_active !== false && (role === "admin" || isOwner)) {
           isAuthorized = true;
         }
       }

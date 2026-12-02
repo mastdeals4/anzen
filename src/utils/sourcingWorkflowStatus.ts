@@ -182,7 +182,7 @@ export function getOperationalStatus(inq: InquiryStatusInput): OperationalStatus
         isSubmitted: false,
         isClosed: false,
         badgeClass: 'bg-amber-100 text-amber-800 border-amber-300',
-        priceBadge: { label: 'Price Received', className: 'bg-emerald-100 text-emerald-800 border-emerald-200' },
+        priceBadge: { label: 'Price Received', className: 'bg-red-50 text-red-700 border-red-300' },
         coaBadge: { label: 'COA Pending', className: 'bg-amber-100 text-amber-800 border-amber-200' },
       };
     }
@@ -195,8 +195,8 @@ export function getOperationalStatus(inq: InquiryStatusInput): OperationalStatus
       coaComplete: true,
       isSubmitted: false,
       isClosed: false,
-      badgeClass: 'bg-emerald-100 text-emerald-800 border-emerald-300',
-      priceBadge: { label: 'Price Received', className: 'bg-emerald-100 text-emerald-800 border-emerald-200' },
+      badgeClass: 'bg-red-50 text-red-700 border-red-300',
+      priceBadge: { label: 'Price Received', className: 'bg-red-50 text-red-700 border-red-300' },
       coaBadge: coaRequired ? { label: 'COA Received', className: 'bg-blue-100 text-blue-800 border-blue-200' } : undefined,
     };
   }

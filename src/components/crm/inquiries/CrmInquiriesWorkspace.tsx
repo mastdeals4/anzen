@@ -7,7 +7,7 @@ import { PipelineBoard } from '../PipelineBoard';
 import { InquiryTableExcel } from '../InquiryTableExcel';
 import { ProductDocumentsPanel } from '../ProductDocumentsPanel';
 import { CustomerFollowUpModal } from '../CustomerFollowUpModal';
-import { useCrmInquiries } from './useCrmInquiries';
+import { useCrmInquiries, normalizeCrmStatusFilter } from './useCrmInquiries';
 import {
   Search,
   List,
@@ -27,6 +27,8 @@ import {
   SlidersHorizontal,
   ChevronDown,
   ChevronRight,
+  Calendar,
+  Layers,
 } from 'lucide-react';
 
 export type InquiryFilter =
@@ -78,6 +80,7 @@ interface InquiryRow {
   source_status?: string | null;
   quote_status?: string | null;
   quote_sent_at?: string | null;
+  price_quoted?: boolean | null;
   last_sourcing_sent_at?: string | null;
   last_reminder_sent_at?: string | null;
   kunal_price_status?: string | null;
@@ -108,20 +111,8 @@ export function CrmInquiriesWorkspace({
   initialInquiryId,
 }: Props) {
   const [searchParams, setSearchParams] = useSearchParams();
-  const urlFilter = searchParams.get('filter')?.toLowerCase() as InquiryFilter | null;
-  const initialFilter: InquiryFilter = urlFilter && [
-    'all',
-    'active',
-    'needs_attention',
-    'waiting_india',
-    'waiting_customer',
-    'price_ready',
-    'quote_sent',
-    'followup_due',
-    'closed',
-  ].includes(urlFilter)
-    ? urlFilter
-    : 'all';
+  const urlFilter = searchParams.get('filter')?.toLowerCase() ?? null;
+  const initialFilter: InquiryFilter = (urlFilter ? normalizeCrmStatusFilter(urlFilter) : 'all') as InquiryFilter;
 
   const [viewMode, setViewMode] = useState<'list' | 'pipeline'>('list');
   const [quickFilter, setQuickFilter] = useState<InquiryFilter>(initialFilter);
@@ -130,18 +121,43 @@ export function CrmInquiriesWorkspace({
   const [showAllKpis, setShowAllKpis] = useState(false);
   const [kpiCollapsed, setKpiCollapsed] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
+  const [dateMenuOpen, setDateMenuOpen] = useState(false);
+  const [operationalFilter, setOperationalFilter] = useState<string>('all');
+  const [groupByCustomer, setGroupByCustomer] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('crm_inquiry_group_by_customer') === 'true';
+    } catch {
+      return false;
+    }
+  });
   const filtersPopoverRef = useRef<HTMLDivElement>(null);
+  const dateMenuRef = useRef<HTMLDivElement>(null);
+
+  const toggleGroupByCustomer = () => {
+    setGroupByCustomer((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('crm_inquiry_group_by_customer', String(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
 
   useEffect(() => {
-    if (!filtersOpen) return;
+    if (!filtersOpen && !dateMenuOpen) return;
     const handleOutside = (e: MouseEvent) => {
-      if (filtersPopoverRef.current && !filtersPopoverRef.current.contains(e.target as Node)) {
+      if (filtersOpen && filtersPopoverRef.current && !filtersPopoverRef.current.contains(e.target as Node)) {
         setFiltersOpen(false);
+      }
+      if (dateMenuOpen && dateMenuRef.current && !dateMenuRef.current.contains(e.target as Node)) {
+        setDateMenuOpen(false);
       }
     };
     document.addEventListener('mousedown', handleOutside);
     return () => document.removeEventListener('mousedown', handleOutside);
-  }, [filtersOpen]);
+  }, [filtersOpen, dateMenuOpen]);
 
   // Authoritative shared inquiry & staff loading (single network query with in-flight deduplication)
   const {
@@ -174,11 +190,11 @@ export function CrmInquiriesWorkspace({
 
     return (rawInquiries || []).map((row: any) => {
       const stage = (row.pipeline_status || row.status || 'new').toLowerCase();
-      const hasQuoteSent = Boolean(row.quote_sent_at) || row.price_quoted === true || stage === 'quoted' || stage === 'quote_sent';
-      const hasSupplierSent = Boolean(row.last_sourcing_sent_at) || row.source_status === 'waiting_supplier' || stage === 'sourcing';
-      const isPriceReady = row.price_ready === true || row.kunal_price_status === 'price_received';
-      const isNeedsReview = row.kunal_price_status === 'needs_review' || row.status === 'needs_review';
-      const isClosed = ['won', 'lost', 'closed'].includes(stage);
+      const hasQuoteSent = Boolean(row.quote_sent_at) || row.price_quoted === true || row.quote_status === 'sent';
+      const hasSupplierSent = Boolean(row.last_sourcing_sent_at) || ['sent', 'waiting_reply'].includes(String(row.source_status || '').toLowerCase());
+      const isPriceReady = row.price_ready === true || row.kunal_price_status === 'entered';
+      const isNeedsReview = row.kunal_price_status === 'entered' && row.price_ready !== true;
+      const isClosed = ['won', 'lost'].includes(stage);
 
       // 1. Determine "Waiting For"
       let waitingFor: 'Customer' | 'Supplier' | 'Internal' | 'Pricing' | 'None' = 'None';
@@ -188,7 +204,7 @@ export function CrmInquiriesWorkspace({
         waitingFor = 'Pricing';
       } else if (hasSupplierSent && !isPriceReady) {
         waitingFor = 'Supplier';
-      } else if (['new', 'needs_sourcing'].includes(stage)) {
+      } else if (['new', 'in_progress'].includes(stage)) {
         waitingFor = 'Internal';
       }
 
@@ -275,7 +291,7 @@ export function CrmInquiriesWorkspace({
     // 1. KPI Filter
     switch (quickFilter) {
       case 'active':
-        list = list.filter((i) => !['won', 'lost', 'closed'].includes((i.pipeline_status || i.status || '').toLowerCase()));
+        list = list.filter((i) => !['won', 'lost'].includes((i.pipeline_status || i.status || '').toLowerCase()));
         break;
       case 'needs_action':
       case 'needs_attention':
@@ -286,49 +302,49 @@ export function CrmInquiriesWorkspace({
         list = list.filter((i) => {
           const stage = (i.pipeline_status || i.status || '').toLowerCase();
           return (
-            !['won', 'lost', 'closed'].includes(stage) &&
-            (i.waitingFor === 'Supplier' || i.source_status === 'waiting_supplier' || stage === 'sourcing' || (!i.supplier_name && !i.purchase_price))
+            !['won', 'lost'].includes(stage) &&
+            (i.waitingFor === 'Supplier' || Boolean(i.last_sourcing_sent_at) || i.source_status === 'sent' || i.source_status === 'waiting_reply' || (!i.supplier_name && !i.purchase_price))
           );
         });
         break;
       case 'waiting_customer':
         list = list.filter((i) => {
           const stage = (i.pipeline_status || i.status || '').toLowerCase();
-          return !['won', 'lost', 'closed'].includes(stage) && (i.waitingFor === 'Customer' || Boolean(i.quote_sent_at) || stage === 'quoted');
+          return !['won', 'lost'].includes(stage) && (i.waitingFor === 'Customer' || Boolean(i.quote_sent_at) || i.price_quoted === true || i.quote_status === 'sent');
         });
         break;
       case 'needs_sourcing':
         list = list.filter((i) => {
           const stage = (i.pipeline_status || i.status || '').toLowerCase();
-          return !['won', 'lost', 'closed'].includes(stage) && (!i.supplier_name || i.source_status === 'needs_sourcing');
+          return !['won', 'lost'].includes(stage) && (!i.supplier_name || i.source_status === 'not_sent');
         });
         break;
       case 'price_ready':
         list = list.filter((i) => {
           const stage = (i.pipeline_status || i.status || '').toLowerCase();
-          return !['won', 'lost', 'closed'].includes(stage) && (i.price_ready === true || i.kunal_price_status === 'price_received') && !i.quote_sent_at;
+          return !['won', 'lost'].includes(stage) && i.price_ready === true && !i.quote_sent_at;
         });
         break;
       case 'quote_sent':
         list = list.filter((i) => {
           const stage = (i.pipeline_status || i.status || '').toLowerCase();
-          return !['won', 'lost', 'closed'].includes(stage) && (Boolean(i.quote_sent_at) || stage === 'quoted');
+          return !['won', 'lost'].includes(stage) && (Boolean(i.quote_sent_at) || i.price_quoted === true || i.quote_status === 'sent');
         });
         break;
       case 'needs_review':
-        list = list.filter((i) => i.kunal_price_status === 'needs_review');
+        list = list.filter((i) => i.kunal_price_status === 'pending' && i.source_status === 'partial_received');
         break;
       case 'followup_due':
         list = list.filter((i) => {
           const stage = (i.pipeline_status || i.status || '').toLowerCase();
-          return !['won', 'lost', 'closed'].includes(stage) && i.next_follow_up && new Date(i.next_follow_up).getTime() <= tomorrow;
+          return !['won', 'lost'].includes(stage) && ((i.next_follow_up && new Date(i.next_follow_up).getTime() <= tomorrow) || i.quote_status === 'follow_up_due');
         });
         break;
       case 'archived':
         list = list.filter((i) => i.is_archived);
         break;
       case 'closed':
-        list = list.filter((i) => ['won', 'lost', 'closed'].includes((i.pipeline_status || i.status || '').toLowerCase()));
+        list = list.filter((i) => ['won', 'lost'].includes((i.pipeline_status || i.status || '').toLowerCase()));
         break;
       case 'all':
       default:
@@ -392,9 +408,15 @@ export function CrmInquiriesWorkspace({
   }, [searchQuery, assignedStaffFilter]);
 
   const activeFilterCount =
-    (quickFilter !== 'all' ? 1 : 0) +
-    (assignedStaffFilter !== 'all' ? 1 : 0) +
-    (datePreset !== 'last_7_days' ? 1 : 0);
+    (operationalFilter !== 'all' ? 1 : 0) +
+    (assignedStaffFilter !== 'all' ? 1 : 0);
+
+  const datePresetLabel =
+    datePreset === 'last_7_days'
+      ? 'Last 7 Days'
+      : datePreset === 'this_month'
+        ? 'This Month'
+        : 'All History';
 
   const kpiItems = [
     ['all', 'All Inquiries', kpis.total, 'text-slate-900', 'text-slate-500', Inbox, true],
@@ -402,7 +424,7 @@ export function CrmInquiriesWorkspace({
     ['needs_attention', 'Needs Attention', kpis.needsAttention, 'text-rose-700', 'text-rose-600', AlertTriangle, true],
     ['waiting_india', 'Waiting India', kpis.waitingIndia, 'text-slate-900', 'text-indigo-600', Clock, false],
     ['waiting_customer', 'Waiting Customer', kpis.waitingCustomer, 'text-slate-900', 'text-purple-600', Users, false],
-    ['price_ready', 'Price Ready', kpis.priceReady, 'text-emerald-700', 'text-emerald-600', Tag, false],
+    ['price_ready', 'Price Ready', kpis.priceReady, 'text-red-700', 'text-red-600', Tag, false],
     ['quote_sent', 'Quote Sent', kpis.quoteSent, 'text-teal-700', 'text-teal-600', Send, false],
     ['followup_due', 'Follow-up Due', kpis.followupDue, 'text-amber-700', 'text-amber-600', Bell, true],
     ['closed', 'Won / Closed', kpis.closed, 'text-slate-700', 'text-emerald-600', CheckCircle2, false],
@@ -483,157 +505,114 @@ export function CrmInquiriesWorkspace({
         </div>
       )}
 
-      {/* Primary Toolbar: Compact single-row in List (Excel) view with Filters popover; preserved in Pipeline view */}
-      <div className={`flex flex-col lg:flex-row items-stretch lg:items-center justify-between bg-white rounded-lg border border-slate-200 min-w-0 ${viewMode === 'list' ? 'gap-2 px-2.5 py-1.5' : 'gap-2.5 p-2.5 sm:p-3'}`}>
-        {/* Search, Filters & Refresh */}
+      {/* Primary Toolbar: Compact single-line controls */}
+      <div className="flex flex-wrap lg:flex-nowrap items-center justify-between gap-1.5 bg-white rounded-lg border border-slate-200 px-2 py-1 min-w-0">
+        {/* Left: Search -> Filters -> Date Range -> Refresh -> Group by Customer */}
         <div className="flex flex-wrap sm:flex-nowrap items-center gap-1.5 flex-1 min-w-0">
-          <div className="relative flex-1 min-w-[180px] max-w-md">
-            <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
+          <div className="relative flex-1 min-w-[150px] max-w-xs">
+            <Search className="w-3 h-3 absolute left-2 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="Search inquiry #, customer, product, supplier..."
-              style={{ paddingLeft: '2rem' }}
-              className="w-full pl-8 pr-2.5 py-1 text-xs bg-slate-50 border border-slate-300 rounded-md focus:outline-none focus:ring-1 focus:ring-blue-600 focus:bg-white transition"
+              style={{ paddingLeft: '1.65rem' }}
+              className="w-full h-7 pl-7 pr-2 text-[11px] bg-slate-50 border border-slate-300 rounded-md focus:outline-none focus:ring-1 focus:ring-blue-600 focus:bg-white transition"
             />
           </div>
 
-          {viewMode === 'list' ? (
-            <div className="relative" ref={filtersPopoverRef}>
-              <button
-                type="button"
-                onClick={() => setFiltersOpen((o) => !o)}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs font-medium transition ${
-                  activeFilterCount > 0 || filtersOpen
-                    ? 'bg-blue-50 border-blue-300 text-blue-700'
-                    : 'bg-slate-50 border-slate-300 text-slate-700 hover:bg-white'
-                }`}
-              >
-                <SlidersHorizontal className="w-3.5 h-3.5" />
-                <span>Filters</span>
-                {activeFilterCount > 0 && (
-                  <span className="px-1.5 py-0.2 rounded-full bg-blue-600 text-white text-[10px] font-semibold leading-tight">
-                    {activeFilterCount}
-                  </span>
-                )}
-                <ChevronDown className="w-3 h-3 opacity-60" />
-              </button>
-              {filtersOpen && (
-                <div className="absolute left-0 top-full mt-1 w-72 bg-white border border-slate-200 rounded-lg shadow-lg z-50 p-3 space-y-2.5 text-xs">
-                  <div className="flex items-center justify-between border-b border-slate-100 pb-1.5">
-                    <span className="font-semibold text-slate-800">Filter Inquiries</span>
-                    {activeFilterCount > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          handleFilterClick('all');
-                          setAssignedStaffFilter('all');
-                          setDatePreset('last_7_days');
-                        }}
-                        className="text-[11px] font-medium text-blue-600 hover:underline"
-                      >
-                        Reset all
-                      </button>
-                    )}
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-medium text-slate-500 mb-1">Status</label>
-                    <select
-                      value={quickFilter}
-                      onChange={(e) => handleFilterClick(e.target.value as InquiryFilter)}
-                      aria-label="Filter by inquiry status"
-                      className="w-full text-xs border border-slate-300 rounded-md px-2 py-1.5 bg-slate-50 font-medium text-slate-700 focus:outline-none focus:ring-1 focus:ring-blue-600"
-                    >
-                      <option value="all">All Statuses</option>
-                      <option value="active">Active</option>
-                      <option value="needs_attention">Needs Attention</option>
-                      <option value="waiting_india">Waiting India</option>
-                      <option value="waiting_customer">Waiting Customer</option>
-                      <option value="price_ready">Price Ready</option>
-                      <option value="quote_sent">Quote Sent</option>
-                      <option value="followup_due">Follow-up Due</option>
-                      <option value="closed">Won / Closed</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-medium text-slate-500 mb-1">Sales Staff</label>
-                    <select
-                      value={assignedStaffFilter}
-                      onChange={(e) => setAssignedStaffFilter(e.target.value)}
-                      className="w-full text-xs border border-slate-300 rounded-md px-2 py-1.5 bg-slate-50 font-medium text-slate-700 focus:outline-none focus:ring-1 focus:ring-blue-600"
-                      title="Filter by Assigned Salesperson"
-                    >
-                      <option value="all">All Sales Staff</option>
-                      <option value="unassigned">Unassigned</option>
-                      {Array.isArray(staffList) && staffList.map((s) => (
-                        <option key={s.id} value={s.id}>
-                          {s.full_name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-[11px] font-medium text-slate-500 mb-1">Date Range</label>
-                    <div className="grid grid-cols-3 rounded-md border border-slate-200 bg-slate-100 p-0.5 text-[11px] font-medium" role="group" aria-label="Inquiry Date Range">
-                      {([
-                        { id: 'last_7_days', label: 'Last 7 Days' },
-                        { id: 'this_month', label: 'This Month' },
-                        { id: 'all_history', label: 'All History' },
-                      ] as const).map((opt) => (
-                        <button
-                          key={opt.id}
-                          type="button"
-                          onClick={() => setDatePreset(opt.id)}
-                          className={`px-1.5 py-1 rounded transition ${
-                            datePreset === opt.id
-                              ? 'bg-white text-blue-700 font-semibold shadow-xs'
-                              : 'text-slate-600 hover:text-slate-900'
-                          }`}
-                        >
-                          {opt.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                </div>
+          <div className="relative shrink-0" ref={filtersPopoverRef}>
+            <button
+              type="button"
+              onClick={() => setFiltersOpen((o) => !o)}
+              className={`inline-flex items-center gap-1 h-7 px-2 rounded-md border text-[11px] font-medium transition whitespace-nowrap ${
+                activeFilterCount > 0 || filtersOpen
+                  ? 'bg-blue-50 border-blue-300 text-blue-700'
+                  : 'bg-slate-50 border-slate-300 text-slate-700 hover:bg-white'
+              }`}
+            >
+              <SlidersHorizontal className="w-3 h-3" />
+              <span>Filters</span>
+              {activeFilterCount > 0 && (
+                <span className="px-1 py-0 rounded-full bg-blue-600 text-white text-[10px] font-semibold leading-tight">
+                  {activeFilterCount}
+                </span>
               )}
-            </div>
-          ) : (
-            <>
-              <select
-                value={quickFilter}
-                onChange={(e) => handleFilterClick(e.target.value as InquiryFilter)}
-                aria-label="Filter by inquiry status"
-                className="text-xs border border-slate-300 rounded-md px-2.5 py-1.5 bg-slate-50 font-medium text-slate-700 hover:bg-white focus:outline-none focus:ring-1 focus:ring-blue-600 min-w-0"
-              >
-                <option value="all">All Statuses</option>
-                <option value="active">Active</option>
-                <option value="needs_attention">Needs Attention</option>
-                <option value="waiting_india">Waiting India</option>
-                <option value="waiting_customer">Waiting Customer</option>
-                <option value="price_ready">Price Ready</option>
-                <option value="quote_sent">Quote Sent</option>
-                <option value="followup_due">Follow-up Due</option>
-                <option value="closed">Won / Closed</option>
-              </select>
+              <ChevronDown className="w-3 h-3 opacity-60" />
+            </button>
+            {filtersOpen && (
+              <div className="absolute left-0 top-full mt-1 w-64 bg-white border border-slate-200 rounded-lg shadow-lg z-50 p-2.5 space-y-2 text-[11px]">
+                <div className="flex items-center justify-between border-b border-slate-100 pb-1">
+                  <span className="font-semibold text-slate-800">Filters</span>
+                  {activeFilterCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOperationalFilter('all');
+                        setAssignedStaffFilter('all');
+                      }}
+                      className="text-[11px] font-medium text-blue-600 hover:underline"
+                    >
+                      Reset
+                    </button>
+                  )}
+                </div>
+                {viewMode === 'list' && (
+                  <div>
+                    <label className="block text-[10px] font-medium text-slate-500 mb-1">Operational View</label>
+                    <select
+                      value={operationalFilter}
+                      onChange={(e) => setOperationalFilter(e.target.value)}
+                      aria-label="Filter by operational view"
+                      className="w-full h-7 text-[11px] border border-slate-300 rounded-md px-2 bg-slate-50 font-medium text-slate-700 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                    >
+                      <option value="all">All Inquiries</option>
+                      <option value="new_not_sent">New / Not Sent</option>
+                      <option value="reminder_due">Reminder Due</option>
+                      <option value="need_kunal">Need Price</option>
+                      <option value="reply_pending">Reply Pending</option>
+                    </select>
+                  </div>
+                )}
+                <div>
+                  <label className="block text-[10px] font-medium text-slate-500 mb-1">Sales Staff</label>
+                  <select
+                    value={assignedStaffFilter}
+                    onChange={(e) => setAssignedStaffFilter(e.target.value)}
+                    className="w-full h-7 text-[11px] border border-slate-300 rounded-md px-2 bg-slate-50 font-medium text-slate-700 focus:outline-none focus:ring-1 focus:ring-blue-600"
+                    title="Filter by Assigned Salesperson"
+                  >
+                    <option value="all">All Sales Staff</option>
+                    <option value="unassigned">Unassigned</option>
+                    {Array.isArray(staffList) && staffList.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.full_name}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            )}
+          </div>
 
-              <select
-                value={assignedStaffFilter}
-                onChange={(e) => setAssignedStaffFilter(e.target.value)}
-                className="text-xs border border-slate-300 rounded-md px-2.5 py-1.5 bg-slate-50 font-medium text-slate-700 hover:bg-white focus:outline-none focus:ring-1 focus:ring-blue-600 min-w-0 flex-1 sm:flex-initial"
-                title="Filter by Assigned Salesperson"
-              >
-                <option value="all">All Sales Staff</option>
-                <option value="unassigned">Unassigned</option>
-                {Array.isArray(staffList) && staffList.map((s) => (
-                  <option key={s.id} value={s.id}>
-                    {s.full_name}
-                  </option>
-                ))}
-              </select>
-
-              <div className="inline-flex rounded-md border border-slate-200 bg-slate-100 p-0.5 text-xs font-medium shrink-0" role="group" aria-label="Inquiry Date Range">
+          <div className="relative shrink-0" ref={dateMenuRef}>
+            <button
+              type="button"
+              onClick={() => setDateMenuOpen((o) => !o)}
+              className={`inline-flex items-center gap-1 h-7 px-2 rounded-md border text-[11px] font-medium transition whitespace-nowrap ${
+                datePreset !== 'last_7_days' || dateMenuOpen
+                  ? 'bg-blue-50 border-blue-300 text-blue-700'
+                  : 'bg-slate-50 border-slate-300 text-slate-700 hover:bg-white'
+              }`}
+              title="Select inquiry date range"
+              aria-label="Select inquiry date range"
+            >
+              <Calendar className="w-3 h-3" />
+              <span>{datePresetLabel}</span>
+              <ChevronDown className="w-3 h-3 opacity-60" />
+            </button>
+            {dateMenuOpen && (
+              <div className="absolute left-0 top-full mt-1 w-40 bg-white border border-slate-200 rounded-lg shadow-lg z-50 py-1 text-[11px]">
                 {([
                   { id: 'last_7_days', label: 'Last 7 Days' },
                   { id: 'this_month', label: 'This Month' },
@@ -642,63 +621,85 @@ export function CrmInquiriesWorkspace({
                   <button
                     key={opt.id}
                     type="button"
-                    onClick={() => setDatePreset(opt.id)}
-                    className={`px-2 py-1 rounded transition ${
-                      datePreset === opt.id
-                        ? 'bg-white text-blue-700 font-semibold shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
+                    onClick={() => {
+                      setDatePreset(opt.id);
+                      setDateMenuOpen(false);
+                    }}
+                    className={`w-full text-left px-2.5 py-1.5 flex items-center justify-between hover:bg-slate-50 ${
+                      datePreset === opt.id ? 'bg-blue-50 text-blue-700 font-semibold' : 'text-slate-700'
                     }`}
                   >
-                    {opt.label}
+                    <span>{opt.label}</span>
+                    {datePreset === opt.id && <CheckCircle2 className="w-3 h-3 text-blue-600" />}
                   </button>
                 ))}
               </div>
-            </>
-          )}
+            )}
+          </div>
 
           <button
+            type="button"
             onClick={loadInquiries}
             disabled={loading}
-            className="p-1.5 text-slate-500 hover:text-slate-800 hover:bg-slate-100 rounded border border-slate-200 transition shrink-0"
+            className="inline-flex items-center justify-center h-7 w-7 text-slate-500 hover:text-slate-800 hover:bg-slate-100 rounded-md border border-slate-300 bg-slate-50 transition shrink-0"
             title="Refresh Inquiries"
             aria-label="Refresh Inquiries"
           >
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
           </button>
+
+          {viewMode === 'list' && (
+            <button
+              type="button"
+              onClick={toggleGroupByCustomer}
+              className={`inline-flex items-center gap-1 h-7 px-2 rounded-md border text-[11px] font-medium transition whitespace-nowrap shrink-0 ${
+                groupByCustomer
+                  ? 'bg-blue-50 border-blue-300 text-blue-700'
+                  : 'bg-slate-50 border-slate-300 text-slate-700 hover:bg-white'
+              }`}
+              title="Group multiple inquiries under each customer with expand/collapse"
+            >
+              <Layers className="w-3 h-3" />
+              <span>Group by Customer</span>
+            </button>
+          )}
         </div>
 
         {/* Right Action Bar: Document Bank & View Mode Toggle */}
-        <div className="flex flex-wrap items-center gap-2 shrink-0 max-w-full">
+        <div className="flex items-center gap-1.5 shrink-0">
           <button
+            type="button"
             onClick={() => setShowDocumentsModal(true)}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 bg-slate-50 hover:bg-slate-100 text-slate-700 border border-slate-200 rounded-md text-xs font-medium transition"
+            className="inline-flex items-center gap-1.5 h-7 px-2.5 bg-slate-50 hover:bg-slate-100 text-slate-700 border border-slate-300 rounded-md text-[11px] font-medium transition whitespace-nowrap"
             title="Open Document Bank (COA, MSDS, Specs)"
           >
-            <FileText className="w-3.5 h-3.5 text-blue-600" />
+            <FileText className="w-3 h-3 text-blue-600" />
             <span>Document Bank</span>
           </button>
 
-          <div className="inline-flex rounded-md border border-slate-200 bg-slate-100 p-0.5 text-xs font-semibold">
+          <div className="inline-flex items-center h-7 rounded-md border border-slate-300 bg-slate-100 p-0.5 text-[11px] font-semibold">
             <button
+              type="button"
               onClick={() => setViewMode('list')}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded transition ${
+              className={`inline-flex items-center gap-1 h-6 px-2 rounded transition whitespace-nowrap ${
                 viewMode === 'list'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-500 hover:text-slate-900'
               }`}
             >
-              <List className="w-3.5 h-3.5" />
+              <List className="w-3 h-3" />
               LIST (EXCEL)
             </button>
             <button
+              type="button"
               onClick={() => setViewMode('pipeline')}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded transition ${
+              className={`inline-flex items-center gap-1 h-6 px-2 rounded transition whitespace-nowrap ${
                 viewMode === 'pipeline'
                   ? 'bg-white text-slate-900 shadow-xs'
                   : 'text-slate-500 hover:text-slate-900'
               }`}
             >
-              <LayoutGrid className="w-3.5 h-3.5" />
+              <LayoutGrid className="w-3 h-3" />
               PIPELINE
             </button>
           </div>
@@ -773,6 +774,10 @@ export function CrmInquiriesWorkspace({
             onEditInquiry={onEditInquiry}
             onOpenDrawer={handleOpenInquiryDrawer}
             onOpenCustomer={onOpenCustomer}
+            groupByCustomer={groupByCustomer}
+            onToggleGroupByCustomer={toggleGroupByCustomer}
+            operationalFilter={operationalFilter}
+            onOperationalFilterChange={setOperationalFilter}
           />
           {totalCount > pageSize && (
             <div className="flex items-center justify-between px-3 py-2 bg-white border border-slate-200 rounded-md text-xs text-slate-600">

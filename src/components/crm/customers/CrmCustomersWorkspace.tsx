@@ -203,7 +203,7 @@ export function CrmCustomersWorkspace({
         const contactInquiries = inquiriesByContact.get(c.id) || inquiriesByName.get(normName) || [];
         
         const openInquiries = contactInquiries.filter(
-          (i: any) => !['won', 'lost', 'closed', 'rejected', 'archived'].includes((i.pipeline_status || i.status || '').toLowerCase())
+          (i: any) => !['won', 'lost'].includes((i.pipeline_status || i.status || '').toLowerCase())
         );
 
         const erpId = erpCustMap.get(normName) || null;

@@ -222,6 +222,24 @@ Deno.serve(async (req: Request) => {
         { status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" } });
     }
 
+    const serviceRoleKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY") || "";
+    if (!serviceRoleKey) {
+      return new Response(JSON.stringify({ success: false, error: "Missing service role key", code: "SERVER_ERROR" } as ParsedResponse),
+        { status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    }
+    const adminClient = createClient(supabaseUrl, serviceRoleKey);
+    const { data: profile } = await adminClient
+      .from("user_profiles")
+      .select("role,is_active")
+      .eq("id", authData.user.id)
+      .maybeSingle();
+    const userRole = String(profile?.role || "").toLowerCase();
+    const isOwner = authData.user.id === "1075a773-bb55-4296-bc71-af2eab9a0780";
+    if (profile?.is_active === false || (userRole !== "admin" && !isOwner)) {
+      return new Response(JSON.stringify({ success: false, error: "Forbidden: internal pricing access required", code: "FORBIDDEN" } as ParsedResponse),
+        { status: 403, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    }
+
     // 2. Parse + validate body
     const body = await req.json() as RequestBody;
     const emailBody = (body.emailBody || "").toString();

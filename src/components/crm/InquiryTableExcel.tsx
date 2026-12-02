@@ -166,6 +166,10 @@ interface InquiryTableProps {
   onEditInquiry?: (inquiry: Inquiry) => void;
   onOpenDrawer?: (inquiry: Inquiry) => void;
   onOpenCustomer?: (customerId: string) => void;
+  groupByCustomer?: boolean;
+  onToggleGroupByCustomer?: () => void;
+  operationalFilter?: string;
+  onOperationalFilterChange?: (value: string) => void;
 }
 
 export function InquiryTableExcel({
@@ -176,13 +180,17 @@ export function InquiryTableExcel({
   onEditInquiry,
   onOpenDrawer,
   onOpenCustomer,
+  groupByCustomer: controlledGroupByCustomer,
+  onToggleGroupByCustomer,
+  operationalFilter,
+  onOperationalFilterChange,
 }: InquiryTableProps) {
   const { profile } = useAuth();
   const { t } = useLanguage();
   // Role-based pricing masks: P.Price is admin/manager only; O.Price is
   // admin/manager always, sales only when price_ready=true; warehouse / auditor
   // never see either.
-  const canSeePPrice = canSeeInternalPricing(profile?.role);
+  const canSeePPrice = canSeeInternalPricing(profile?.role, profile?.id);
   const isSalesRole = profile?.role === 'sales';
   const isInternalRestrictedRole = profile?.role === 'warehouse' || profile?.role === 'auditor_ca';
   // Header visibility of O.Price column. Sales sees the column (cells masked per-row);
@@ -191,7 +199,9 @@ export function InquiryTableExcel({
   const [selectedRows, setSelectedRows] = useState<Set<string>>(new Set());
   const [filters, setFilters] = useState<ColumnFilter[]>([]);
   const [productSearch, setProductSearch] = useState('');
-  const [quickFilter, setQuickFilter] = useState('all');
+  const [internalQuickFilter, setInternalQuickFilter] = useState('all');
+  const quickFilter = operationalFilter ?? internalQuickFilter;
+  const setQuickFilter = onOperationalFilterChange ?? setInternalQuickFilter;
   const [openFilter, setOpenFilter] = useState<string | null>(null);
   const [filteredData, setFilteredData] = useState<Inquiry[]>(inquiries);
   const [sortConfig, setSortConfig] = useState<{ column: string; direction: 'asc' | 'desc' | null }>({ column: 'inquiry_date', direction: 'desc' });
@@ -202,13 +212,29 @@ export function InquiryTableExcel({
   const [cellSaveState, setCellSaveState] = useState<Record<string, 'saving' | 'saved' | 'error'>>({});
   const [cellErrors, setCellErrors] = useState<Record<string, string>>({});
   const [pasteErrors, setPasteErrors] = useState<Array<{ rowId: string; field: string; message: string }>>([]);
-  const [groupByCustomer, setGroupByCustomer] = useState<boolean>(() => {
+  const [internalGroupByCustomer, setInternalGroupByCustomer] = useState<boolean>(() => {
     try {
       return localStorage.getItem('crm_inquiry_group_by_customer') === 'true';
     } catch {
       return false;
     }
   });
+  const groupByCustomer = controlledGroupByCustomer ?? internalGroupByCustomer;
+  const toggleGroupByCustomer = () => {
+    if (onToggleGroupByCustomer) {
+      onToggleGroupByCustomer();
+      return;
+    }
+    setInternalGroupByCustomer((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('crm_inquiry_group_by_customer', String(next));
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  };
   const [expandedCustomerGroups, setExpandedCustomerGroups] = useState<Set<string>>(new Set());
   const [mobileExpandedIds, setMobileExpandedIds] = useState<Set<string>>(new Set());
   const [mobileEditInquiry, setMobileEditInquiry] = useState<Inquiry | null>(null);
@@ -363,22 +389,17 @@ export function InquiryTableExcel({
   const [columnsMenuOpen, setColumnsMenuOpen] = useState(false);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [importMenuOpen, setImportMenuOpen] = useState(false);
-  const [viewsMenuOpen, setViewsMenuOpen] = useState(false);
   const [moreActionsOpen, setMoreActionsOpen] = useState(false);
   const [editingDocsInquiryId, setEditingDocsInquiryId] = useState<string | null>(null);
   const [timelineExpanded, setTimelineExpanded] = useState(false);
-  const viewsMenuRef = useRef<HTMLDivElement>(null);
   const moreActionsRef = useRef<HTMLDivElement>(null);
   const docsPopoverRef = useRef<HTMLDivElement>(null);
   const [resizing, setResizing] = useState<{ column: string; startX: number; startWidth: number } | null>(null);
   const selectedInquiry = filteredData.find(i => selectedRows.has(i.id));
 
   useEffect(() => {
-    if (!viewsMenuOpen && !moreActionsOpen && !editingDocsInquiryId) return;
+    if (!moreActionsOpen && !editingDocsInquiryId) return;
     const handleOutside = (e: MouseEvent) => {
-      if (viewsMenuOpen && viewsMenuRef.current && !viewsMenuRef.current.contains(e.target as Node)) {
-        setViewsMenuOpen(false);
-      }
       if (moreActionsOpen && moreActionsRef.current && !moreActionsRef.current.contains(e.target as Node)) {
         setMoreActionsOpen(false);
       }
@@ -388,7 +409,7 @@ export function InquiryTableExcel({
     };
     document.addEventListener('mousedown', handleOutside);
     return () => document.removeEventListener('mousedown', handleOutside);
-  }, [viewsMenuOpen, moreActionsOpen, editingDocsInquiryId]);
+  }, [moreActionsOpen, editingDocsInquiryId]);
 
   const priorityOptions = [
     { value: 'urgent', label: 'Urgent', icon: <Flame className="w-3 h-3 text-red-600" /> },
@@ -518,10 +539,12 @@ return () => {
     }
     let cancelled = false;
     (async () => {
-      const { data } = await supabase
-        .from('crm_inquiry_pricing_options')
-        .select('id, inquiry_id, offered_make, supplier, selling_price, selling_currency, include_in_customer_quote, is_selected')
-        .in('inquiry_id', ids);
+      const { data } = canSeePPrice
+        ? await supabase
+            .from('crm_inquiry_pricing_options')
+            .select('id, inquiry_id, offered_make, supplier, selling_price, selling_currency, include_in_customer_quote, is_selected')
+            .in('inquiry_id', ids)
+        : await supabase.rpc('get_approved_customer_quote_options', { p_inquiry_ids: ids });
       if (cancelled || !Array.isArray(data)) return;
       const map: typeof inquiryOptionsMap = {};
       for (const row of data as any[]) {
@@ -534,7 +557,7 @@ return () => {
     return () => {
       cancelled = true;
     };
-  }, [inquiries]);
+  }, [inquiries, canSeePPrice]);
 
   const handleResizeStart = (column: string, e: React.MouseEvent) => {
     e.preventDefault();
@@ -905,10 +928,11 @@ return (
 
   const workflowStatusClass = (status: string) => {
     switch (status) {
-      case 'Won':
       case 'Price Ready':
-      case 'Docs Ready':
       case 'Price & Docs Ready':
+        return 'bg-red-50 text-red-700 border-red-300';
+      case 'Won':
+      case 'Docs Ready':
         return 'bg-emerald-50 text-emerald-700 border-emerald-200';
       case 'Lost':
       case 'Closed':
@@ -1880,7 +1904,7 @@ return (
       // Allow combining multiple inquiries for the SAME customer, even across different subjects/products,
       // while strictly preventing mixing different customers in one quotation.
       const customerKey = (inq: Inquiry) =>
-        (inq.customer_id || inq.company_name || '').trim().toLowerCase();
+        (inq.crm_contact_id || inq.customer_id || inq.company_name || '').trim().toLowerCase();
       const firstCust = customerKey(selected[0]);
       const allSameCustomer = firstCust && selected.every(i => customerKey(i) === firstCust);
 
@@ -2426,17 +2450,6 @@ return (
     return entries;
   }, [groupByCustomer, filteredData, customerGroups, expandedCustomerGroups]);
 
-  const viewOptions: ReadonlyArray<[string, string]> = [
-    ['all', 'All'],
-    ['new_not_sent', 'New / Not Sent'],
-    ['waiting_india', 'Waiting India'],
-    ['reminder_due', 'Reminder Due'],
-    ['need_kunal', 'Need Price'],
-    ['reply_pending', 'Reply Pending'],
-    ['quote_sent', 'Quote Sent'],
-  ];
-  const activeViewLabel = viewOptions.find(([v]) => v === quickFilter)?.[1] || 'All';
-
   const visibleGridColumns = [
     'checkbox',
     ...(isColumnVisible('inquiry_number') ? ['inquiry_number'] : []),
@@ -2463,17 +2476,17 @@ return (
 
 return (
     <div className="space-y-1.5">
-      {/* Compact Excel Toolbar — Actions, Group by Customer, Views Dropdown, Autosave & Count */}
-      <div className="flex flex-wrap items-center justify-between gap-1.5">
-        <div className="flex flex-wrap items-center gap-1.5">
+      {/* Compact Metadata Strip — Actions menu + Inquiry count, Sort & Autosave status */}
+      <div className="flex flex-wrap items-center justify-between gap-1.5 py-0.5">
+        <div className="flex items-center gap-1.5">
           {/* Unified Actions Menu (Export, Import, Columns) */}
           <div className="relative">
             <button
               type="button"
               onClick={() => setActionsMenuOpen((o) => !o)}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition min-h-[32px]"
+              className="inline-flex items-center gap-1 h-6 px-2 text-[11px] font-medium text-slate-600 bg-white border border-slate-200 rounded hover:bg-slate-50 transition"
             >
-              <FileSpreadsheet className="w-3.5 h-3.5 text-slate-500" />
+              <FileSpreadsheet className="w-3 h-3 text-slate-500" />
               <span>{t('common.actions') === 'common.actions' ? 'Actions' : t('common.actions')}</span>
               <ChevronDown className="w-3 h-3 opacity-60" />
             </button>
@@ -2582,76 +2595,14 @@ return (
               </div>
             )}
           </div>
-
-          <button
-            type="button"
-            onClick={() => {
-              setGroupByCustomer((prev) => {
-                const next = !prev;
-                try {
-                  localStorage.setItem('crm_inquiry_group_by_customer', String(next));
-                } catch {
-                  // ignore storage errors
-                }
-                return next;
-              });
-            }}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs font-medium transition min-h-[32px] ${
-              groupByCustomer
-                ? 'bg-blue-50 border-blue-300 text-blue-700'
-                : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
-            }`}
-            title="Group multiple inquiries under each customer with expand/collapse"
-          >
-            <Layers className="w-3.5 h-3.5" />
-            <span>Group by Customer</span>
-          </button>
-
-          {/* Compact Views dropdown on desktop (lg+) replacing the stacked filter chips row */}
-          <div className="hidden lg:block relative" ref={viewsMenuRef}>
-            <button
-              type="button"
-              onClick={() => setViewsMenuOpen((o) => !o)}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs font-medium transition min-h-[30px] ${
-                quickFilter !== 'all'
-                  ? 'bg-blue-50 border-blue-300 text-blue-700'
-                  : 'bg-white border-slate-300 text-slate-700 hover:bg-slate-50'
-              }`}
-              title="Switch inquiry view"
-            >
-              <span className="text-slate-400 font-normal">View:</span>
-              <span>{activeViewLabel}</span>
-              <ChevronDown className="w-3 h-3 opacity-60" />
-            </button>
-            {viewsMenuOpen && (
-              <div className="absolute left-0 top-full mt-1 w-48 bg-white border border-slate-200 rounded-lg shadow-lg z-50 py-1 text-xs">
-                {viewOptions.map(([value, label]) => (
-                  <button
-                    key={value}
-                    type="button"
-                    onClick={() => {
-                      setQuickFilter(value);
-                      setViewsMenuOpen(false);
-                    }}
-                    className={`w-full text-left px-3 py-1.5 flex items-center justify-between hover:bg-slate-50 ${
-                      quickFilter === value ? 'bg-blue-50 text-blue-700 font-semibold' : 'text-slate-700'
-                    }`}
-                  >
-                    <span>{label}</span>
-                    {quickFilter === value && <CheckCircle2 className="w-3.5 h-3.5 text-blue-600" />}
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
         </div>
 
         {/* Subtle autosave indicator & inquiry count */}
-        <div className="flex items-center gap-2.5 text-xs text-slate-500 ml-auto">
+        <div className="flex items-center gap-2 text-[11px] text-slate-500 ml-auto">
           <span>
             {filteredData.length} {filteredData.length === 1 ? 'inquiry' : 'inquiries'}
-            {filters.length > 0 && ' · filtered'}
-            {sortConfig.direction && ' · sorted'}
+            {filters.length > 0 && ' · Filtered'}
+            {sortConfig.direction && ' · Sorted'}
           </span>
           {savingCellCount > 0 ? (
             <span className="inline-flex items-center gap-1 text-amber-700 font-medium">
@@ -2681,27 +2632,25 @@ return (
               ? [{ key: 'quickFilter', label: `Status: ${quickFilter.replace(/_/g, ' ')}`, onRemove: () => setQuickFilter('all') }]
               : []),
             ...(groupByCustomer
-              ? [{ key: 'group', label: 'Grouped by Customer', onRemove: () => setGroupByCustomer(false) }]
+              ? [{ key: 'group', label: 'Grouped by Customer', onRemove: () => toggleGroupByCustomer() }]
               : []),
           ]}
           onClearAll={() => {
             setQuickFilter('all');
             setProductSearch('');
-            if (groupByCustomer) setGroupByCustomer(false);
+            if (groupByCustomer) toggleGroupByCustomer();
           }}
           filters={
             <div className="space-y-3">
               <div>
-                <p className="text-[11px] font-semibold uppercase tracking-wider text-gray-500 mb-1.5">Quick Status</p>
+                <p className="text-[11px] font-semibold uppercase tracking-wider text-gray-500 mb-1.5">Operational View</p>
                 <div className="flex flex-wrap gap-1.5">
                   {[
                     ['all', 'All'],
-                    ['new_not_sent', 'New Not Sent'],
-                    ['waiting_india', 'Waiting India'],
+                    ['new_not_sent', 'New / Not Sent'],
                     ['reminder_due', 'Reminder Due'],
-                    ['need_kunal', 'Need Kunal Price'],
+                    ['need_kunal', 'Need Price'],
                     ['reply_pending', 'Reply Pending'],
-                    ['quote_sent', 'Quote Sent'],
                   ].map(([value, label]) => (
                     <button
                       key={value}
@@ -2722,7 +2671,7 @@ return (
                 <input
                   type="checkbox"
                   checked={groupByCustomer}
-                  onChange={() => setGroupByCustomer(prev => !prev)}
+                  onChange={() => toggleGroupByCustomer()}
                   className="rounded border-gray-300 text-blue-600"
                 />
                 <span>Group inquiries by customer</span>
@@ -3539,7 +3488,7 @@ return (
                           </button>
                         </div>
                         {inquiry.price_ready && !isQuotationSent(inquiry) && (
-                          <span className="text-[10px] font-medium text-emerald-700 whitespace-nowrap leading-tight" title="Final price ready — quote can be sent to customer">
+                          <span className="text-[10px] font-semibold text-red-600 whitespace-nowrap leading-tight" title="Final price ready — quote can be sent to customer">
                             Price Ready
                           </span>
                         )}
@@ -3676,9 +3625,9 @@ return (
                               ).length;
                               const label =
                                 includedCount !== opts.length
-                                  ? `${opts.length} makes (${includedCount} quoted) · View options`
-                                  : `${opts.length} makes · View options`;
-                              return (
+                                  ? `${opts.length} makes (${includedCount} quoted)${canSeePPrice ? ' · View options' : ''}`
+                                  : `${opts.length} makes${canSeePPrice ? ' · View options' : ''}`;
+                              return canSeePPrice ? (
                                 <button
                                   type="button"
                                   onClick={(e) => {
@@ -3686,12 +3635,20 @@ return (
                                     setOptionsManagerInquiry(inquiry);
                                   }}
                                   onDoubleClick={(e) => e.stopPropagation()}
-                                  className="mt-0.5 inline-flex items-center gap-1 text-[10.5px] font-normal text-slate-500 hover:text-blue-600 hover:underline p-0 bg-transparent border-0 cursor-pointer leading-none"
+                                  className="mt-0.5 inline-flex items-center gap-0.5 text-[9.5px] font-medium text-red-600 hover:text-red-700 hover:underline p-0 bg-transparent border-0 cursor-pointer leading-tight"
                                   title={`${opts.length} saved / ${includedCount} included in quotation — Click to inspect, edit, or delete manufacturer options`}
                                 >
-                                  <Layers className="w-3 h-3 shrink-0" />
+                                  <Layers className="w-2.5 h-2.5 shrink-0" />
                                   <span>{label}</span>
                                 </button>
+                              ) : (
+                                <span
+                                  className="mt-0.5 inline-flex items-center gap-0.5 text-[9.5px] font-medium text-red-600 leading-tight"
+                                  title={`${opts.length} approved manufacturer options`}
+                                >
+                                  <Layers className="w-2.5 h-2.5 shrink-0" />
+                                  <span>{label}</span>
+                                </span>
                               );
                             })()}
                           </div>

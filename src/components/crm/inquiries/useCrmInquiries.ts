@@ -167,6 +167,25 @@ export function buildInquiryQueryKey(params: InquiryQueryParams): string {
   ]);
 }
 
+export const VALID_PIPELINE_STATUSES = [
+  'new',
+  'in_progress',
+  'follow_up',
+  'won',
+  'lost',
+  'on_hold',
+] as const;
+
+export function normalizeCrmStatusFilter(raw: string | null | undefined): string {
+  const val = (raw || '').trim().toLowerCase();
+  if (!val) return 'all';
+  if (val === 'sourcing' || val === 'waiting_supplier') return 'waiting_india';
+  if (val === 'quoted') return 'quote_sent';
+  if (val === 'needs_action') return 'needs_attention';
+  if (val === 'won' || val === 'lost') return 'closed';
+  return val;
+}
+
 export function computeKpiCounts(rows: Array<Record<string, any>>): InquiryKpiCounts {
   const now = Date.now();
   const tomorrow = now + 86400000;
@@ -183,11 +202,18 @@ export function computeKpiCounts(rows: Array<Record<string, any>>): InquiryKpiCo
   for (const row of rows) {
     total++;
     const stage = String(row.pipeline_status || row.status || 'new').toLowerCase();
-    const isClosed = ['won', 'lost', 'closed'].includes(stage);
-    const isQuoted = Boolean(row.quote_sent_at) || row.price_quoted === true || stage === 'quoted' || stage === 'quote_sent';
-    const isReady = row.price_ready === true || row.kunal_price_status === 'price_received';
-    const hasSupplierSent = Boolean(row.last_sourcing_sent_at) || row.source_status === 'waiting_supplier' || stage === 'sourcing';
-    const isNeedsReview = row.kunal_price_status === 'needs_review' || row.status === 'needs_review';
+    const isClosed = stage === 'won' || stage === 'lost';
+    const isQuoted =
+      Boolean(row.quote_sent_at) ||
+      row.price_quoted === true ||
+      row.quote_status === 'sent' ||
+      row.quote_status === 'follow_up_due';
+    const isReady = row.price_ready === true;
+    const hasSupplierSent =
+      Boolean(row.last_sourcing_sent_at) ||
+      row.source_status === 'sent' ||
+      row.source_status === 'waiting_reply';
+    const isNeedsReview = row.kunal_price_status === 'pending' && row.source_status === 'partial_received';
     const genuinelyNeedsAction =
       !isClosed &&
       (isNeedsReview ||
@@ -200,7 +226,7 @@ export function computeKpiCounts(rows: Array<Record<string, any>>): InquiryKpiCo
     } else {
       active++;
       if (genuinelyNeedsAction) needsAttention++;
-      if (hasSupplierSent || row.source_status === 'waiting_supplier' || stage === 'sourcing' || (!row.supplier_name && !row.purchase_price)) {
+      if (hasSupplierSent || (!row.supplier_name && !row.purchase_price)) {
         waitingIndia++;
       }
       if (isQuoted) {
@@ -210,7 +236,10 @@ export function computeKpiCounts(rows: Array<Record<string, any>>): InquiryKpiCo
       if (isReady && !isQuoted) {
         priceReady++;
       }
-      if (row.next_follow_up && new Date(row.next_follow_up).getTime() <= tomorrow) {
+      if (
+        (row.next_follow_up && new Date(row.next_follow_up).getTime() <= tomorrow) ||
+        row.quote_status === 'follow_up_due'
+      ) {
         followupDue++;
       }
     }
@@ -246,42 +275,44 @@ function applyBaseFilters(query: any, params: InquiryQueryParams) {
 }
 
 function applyStatusFilter(query: any, statusFilter: string) {
+  const normalizedFilter = normalizeCrmStatusFilter(statusFilter);
   const tomorrowIso = new Date(Date.now() + 86400000).toISOString();
-  switch (statusFilter) {
+  switch (normalizedFilter) {
     case 'active':
-      return query.not('pipeline_status', 'in', '(won,lost,closed)');
+      return query.not('pipeline_status', 'in', '(won,lost)');
     case 'closed':
-      return query.in('pipeline_status', ['won', 'lost', 'closed']);
+      return query.in('pipeline_status', ['won', 'lost']);
     case 'price_ready':
       return query
-        .not('pipeline_status', 'in', '(won,lost,closed)')
-        .or('price_ready.eq.true,kunal_price_status.eq.price_received')
+        .not('pipeline_status', 'in', '(won,lost)')
+        .eq('price_ready', true)
         .is('quote_sent_at', null);
     case 'quote_sent':
     case 'waiting_customer':
       return query
-        .not('pipeline_status', 'in', '(won,lost,closed)')
-        .or('quote_sent_at.not.is.null,pipeline_status.eq.quoted');
+        .not('pipeline_status', 'in', '(won,lost)')
+        .or('quote_sent_at.not.is.null,price_quoted.eq.true,quote_status.in.(sent,follow_up_due)');
     case 'waiting_india':
-    case 'waiting_supplier':
       return query
-        .not('pipeline_status', 'in', '(won,lost,closed)')
-        .or('source_status.eq.waiting_supplier,pipeline_status.eq.sourcing,and(supplier_name.is.null,purchase_price.is.null)');
+        .not('pipeline_status', 'in', '(won,lost)')
+        .or('last_sourcing_sent_at.not.is.null,source_status.in.(sent,waiting_reply),and(supplier_name.is.null,purchase_price.is.null)');
     case 'needs_sourcing':
       return query
-        .not('pipeline_status', 'in', '(won,lost,closed)')
-        .or('supplier_name.is.null,source_status.eq.needs_sourcing');
+        .not('pipeline_status', 'in', '(won,lost)')
+        .or('supplier_name.is.null,source_status.eq.not_sent');
     case 'needs_review':
-      return query.eq('kunal_price_status', 'needs_review');
+      return query
+        .not('pipeline_status', 'in', '(won,lost)')
+        .eq('kunal_price_status', 'pending')
+        .eq('source_status', 'partial_received');
     case 'followup_due':
       return query
-        .not('pipeline_status', 'in', '(won,lost,closed)')
-        .lte('next_follow_up', tomorrowIso);
+        .not('pipeline_status', 'in', '(won,lost)')
+        .or(`next_follow_up.lte.${tomorrowIso},quote_status.eq.follow_up_due`);
     case 'needs_attention':
-    case 'needs_action':
       return query
-        .not('pipeline_status', 'in', '(won,lost,closed)')
-        .or(`kunal_price_status.eq.needs_review,price_ready.eq.true,next_follow_up.lte.${tomorrowIso},and(supplier_name.is.null,purchase_price.is.null)`);
+        .not('pipeline_status', 'in', '(won,lost)')
+        .or(`price_ready.eq.true,next_follow_up.lte.${tomorrowIso},and(supplier_name.is.null,purchase_price.is.null)`);
     case 'all':
     default:
       return query;

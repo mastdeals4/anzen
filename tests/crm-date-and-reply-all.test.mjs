@@ -928,8 +928,8 @@ test('single Supplier field per option and Original Requested Make (Aarti vs S K
   assert.equal(migSrc.includes('THEN BTRIM(ci.supplier_name)'), false);
 
   const tableSrc = fs.readFileSync(path.resolve('src/components/crm/InquiryTableExcel.tsx'), 'utf8');
-  assert.ok(tableSrc.includes('makes · View options'));
-  assert.ok(tableSrc.includes('<Layers className="w-3 h-3 shrink-0" />'));
+  assert.ok(tableSrc.includes('View options'));
+  assert.ok(tableSrc.includes('<Layers className="w-2.5 h-2.5 shrink-0" />'));
 
   // 3. Classify offered options against original requested make without mutating either
   assert.equal(classifyOfferVsRequestedMake(reqMake, 'S Kant'), 'alternative');
@@ -974,4 +974,85 @@ test('single Supplier field per option and Original Requested Make (Aarti vs S K
   assert.ok(quoteHtml.includes('S Kant'));
   assert.ok(quoteHtml.includes('Prachin Pharmachem'));
   assert.equal(quoteHtml.includes('Aarti'), false);
+});
+
+test('internal pricing permissions restrict pricing to Owner and Admin only', async () => {
+  const {
+    OWNER_USER_ID,
+    canSeeInternalPricing,
+    canSeeFinalQuote,
+    getDefaultModulesForRole,
+  } = await loadTsModule('src/utils/permissions.ts');
+
+  // Owner & Admin
+  assert.equal(canSeeInternalPricing('admin'), true);
+  assert.equal(canSeeInternalPricing('sales', OWNER_USER_ID), true);
+  assert.equal(canSeeFinalQuote('admin', false), true);
+  assert.equal(canSeeFinalQuote('admin', true), true);
+
+  // Manager & Sales & other roles must NOT see internal pricing
+  assert.equal(canSeeInternalPricing('manager'), false);
+  assert.equal(canSeeInternalPricing('sales'), false);
+  assert.equal(canSeeInternalPricing('accounts'), false);
+  assert.equal(canSeeInternalPricing('warehouse'), false);
+  assert.equal(canSeeInternalPricing('auditor_ca'), false);
+
+  // Sales sees final quote ONLY when price_ready = true
+  assert.equal(canSeeFinalQuote('sales', false), false);
+  assert.equal(canSeeFinalQuote('sales', null), false);
+  assert.equal(canSeeFinalQuote('sales', true), true);
+  assert.equal(canSeeFinalQuote('manager', true), false);
+
+  // Manager & Sales default modules exclude internal pricing modules
+  for (const r of ['manager', 'sales']) {
+    const mods = getDefaultModulesForRole(r);
+    assert.equal(mods.includes('sourcing-outbox'), false);
+    assert.equal(mods.includes('pricing-worksheet'), false);
+    assert.equal(mods.includes('pricing-ledger'), false);
+  }
+});
+
+test('CRM pipeline_status_enum values and status filter normalization exclude invalid closed/sourcing/quoted values', async () => {
+  const { PIPELINE_STAGE_VALUES, groupInquiriesByCustomer } = await loadTsModule(
+    'src/components/crm/inquiries/inquiryGridUtils.ts'
+  );
+  assert.deepEqual([...PIPELINE_STAGE_VALUES], ['new', 'in_progress', 'follow_up', 'won', 'lost', 'on_hold']);
+  assert.equal(PIPELINE_STAGE_VALUES.includes('closed'), false);
+  assert.equal(PIPELINE_STAGE_VALUES.includes('sourcing'), false);
+  assert.equal(PIPELINE_STAGE_VALUES.includes('quoted'), false);
+
+  // Verify useCrmInquiries source has no invalid enum literals in applyStatusFilter
+  const hookSrc = fs.readFileSync(path.resolve('src/components/crm/inquiries/useCrmInquiries.ts'), 'utf8');
+  assert.equal(hookSrc.includes("pipeline_status.eq.sourcing"), false);
+  assert.equal(hookSrc.includes("pipeline_status.eq.quoted"), false);
+  assert.equal(hookSrc.includes("'(won,lost,closed)'"), false);
+
+  // Customer grouping keeps same-customer inquiries together and isolates unlinked rows
+  const grouped = groupInquiriesByCustomer([
+    { id: '1', crm_contact_id: 'c-novell', company_name: 'PT Novell' },
+    { id: '2', crm_contact_id: 'c-erela', company_name: 'PT Erela' },
+    { id: '3', crm_contact_id: 'c-novell', company_name: 'PT Novell' },
+    { id: '4', crm_contact_id: null, customer_id: null, company_name: '' },
+  ]);
+  assert.equal(grouped.length, 3);
+  assert.equal(grouped[0].items.length, 2);
+  assert.equal(grouped[1].items.length, 1);
+  assert.equal(grouped[2].isUnlinked, true);
+});
+
+test('Price Ready badges and KPI use red styling consistently without altering Quote Sent', async () => {
+  const { getOperationalStatus } = await loadTsModule('src/utils/sourcingWorkflowStatus.ts');
+  const readyOp = getOperationalStatus({
+    id: 'inq-ready',
+    created_at: '2026-12-01T10:00:00Z',
+    price_ready: true,
+    quote_status: 'not_sent',
+    coa_required: false,
+  });
+  assert.equal(readyOp.badgeClass, 'bg-red-50 text-red-700 border-red-300');
+  assert.equal(readyOp.priceBadge?.className, 'bg-red-50 text-red-700 border-red-300');
+
+  const wsSrc = fs.readFileSync(path.resolve('src/components/crm/inquiries/CrmInquiriesWorkspace.tsx'), 'utf8');
+  assert.ok(wsSrc.includes("['price_ready', 'Price Ready', kpis.priceReady, 'text-red-700', 'text-red-600'"));
+  assert.ok(wsSrc.includes("['quote_sent', 'Quote Sent', kpis.quoteSent, 'text-teal-700', 'text-teal-600'"));
 });
