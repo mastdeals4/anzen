@@ -2,6 +2,8 @@ import React, { useEffect, useState, useMemo } from 'react';
 import { supabase } from '../../../lib/supabase';
 import { useAuth } from '../../../contexts/AuthContext';
 import { showToast } from '../../ToastNotification';
+import { PendingQuotationsRegister } from './PendingQuotationsRegister';
+import type { PendingQuoteAgeBucket } from '../../../utils/crmFollowupEngine';
 import {
   Calendar,
   CheckSquare,
@@ -45,7 +47,9 @@ interface Props {
   onOpenCustomer?: (customerId: string) => void;
   onOpenInquiry?: (inquiryId: string) => void;
   onNavigateTab?: (tab: string, params?: Record<string, any>) => void;
-  initialTab?: 'todo' | 'meetings';
+  initialTab?: 'quotations' | 'todo' | 'meetings';
+  initialAgeBucket?: PendingQuoteAgeBucket;
+  initialAssignedTo?: string;
 }
 
 interface FollowupTask {
@@ -84,10 +88,12 @@ export function CrmFollowupsWorkspace({
   onOpenCustomer,
   onOpenInquiry,
   onNavigateTab,
-  initialTab = 'todo',
+  initialTab = 'quotations',
+  initialAgeBucket = 'all',
+  initialAssignedTo = 'all',
 }: Props) {
   const { user, profile } = useAuth();
-  const [activeTab, setActiveTab] = useState<'todo' | 'meetings'>(initialTab);
+  const [activeTab, setActiveTab] = useState<'quotations' | 'todo' | 'meetings'>(initialTab);
 
   useEffect(() => {
     if (initialTab) {
@@ -95,14 +101,25 @@ export function CrmFollowupsWorkspace({
     }
   }, [initialTab]);
 
-  // Sales team members
+  // Sales team members & customers
   const [salesMembers, setSalesMembers] = useState<any[]>([]);
+  const [customersList, setCustomersList] = useState<Array<{ id: string; company_name: string }>>([]);
 
   // TO-DO state
   const [todoTasks, setTodoTasks] = useState<FollowupTask[]>([]);
   const [todoSearch, setTodoSearch] = useState('');
   const [loadingTasks, setLoadingTasks] = useState(false);
   const [showNewTaskModal, setShowNewTaskModal] = useState(false);
+  const [editingTask, setEditingTask] = useState<FollowupTask | null>(null);
+  const [editTaskTitle, setEditTaskTitle] = useState('');
+  const [editTaskDescription, setEditTaskDescription] = useState('');
+  const [editTaskDate, setEditTaskDate] = useState('');
+  const [editTaskTime, setEditTaskTime] = useState('14:00');
+  const [editTaskPriority, setEditTaskPriority] = useState<'low' | 'medium' | 'high' | 'urgent'>('medium');
+  const [editTaskStatus, setEditTaskStatus] = useState<'to_do' | 'in_progress' | 'completed'>('to_do');
+  const [editTaskAssignedTo, setEditTaskAssignedTo] = useState<string>('');
+  const [editTaskCustomerId, setEditTaskCustomerId] = useState<string>('');
+  const [savingEditTask, setSavingEditTask] = useState(false);
 
   // New task form
   const [newTaskTitle, setNewTaskTitle] = useState('');
@@ -117,7 +134,10 @@ export function CrmFollowupsWorkspace({
 
   // MEETINGS state
   const [calendarView, setCalendarView] = useState<'day' | 'week' | 'month'>('week');
+  const [currentDayOffset, setCurrentDayOffset] = useState(0);
   const [currentWeekOffset, setCurrentWeekOffset] = useState(0);
+  const [currentMonthOffset, setCurrentMonthOffset] = useState(0);
+  const [newMeetingAttendees, setNewMeetingAttendees] = useState('');
   const [meetings, setMeetings] = useState<CalendarMeeting[]>([]);
   const [meetingSearch, setMeetingSearch] = useState('');
   const [loadingMeetings, setLoadingMeetings] = useState(false);
@@ -143,9 +163,24 @@ export function CrmFollowupsWorkspace({
 
   useEffect(() => {
     loadSalesMembers();
+    loadCustomersList();
     loadTasks();
     loadMeetings();
   }, []);
+
+  const loadCustomersList = async () => {
+    try {
+      const { data } = await supabase
+        .from('customers')
+        .select('id, company_name')
+        .eq('is_active', true)
+        .order('company_name')
+        .limit(500);
+      setCustomersList(data || []);
+    } catch (err) {
+      console.error('Error loading customers:', err);
+    }
+  };
 
   const loadSalesMembers = async () => {
     try {
@@ -186,6 +221,44 @@ export function CrmFollowupsWorkspace({
     }
     return days;
   }, [currentWeekOffset]);
+
+  const selectedDayInfo = useMemo(() => {
+    const d = new Date();
+    d.setDate(d.getDate() + currentDayOffset);
+    const dateStr = getJakartaDateStr(d);
+    return {
+      dateStr,
+      label: d.toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric', year: 'numeric' }),
+      isToday: dateStr === getJakartaDateStr(new Date()),
+    };
+  }, [currentDayOffset]);
+
+  const monthCalendar = useMemo(() => {
+    const now = new Date();
+    const target = new Date(now.getFullYear(), now.getMonth() + currentMonthOffset, 1);
+    const year = target.getFullYear();
+    const month = target.getMonth();
+    const label = target.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+
+    const firstWeekday = target.getDay(); // 0=Sun..6=Sat
+    const mondayOffset = firstWeekday === 0 ? -6 : 1 - firstWeekday;
+    const gridStart = new Date(year, month, 1 + mondayOffset);
+    const todayStr = getJakartaDateStr(new Date());
+
+    const cells: Array<{ dateStr: string; dayNum: number; inMonth: boolean; isToday: boolean }> = [];
+    for (let i = 0; i < 42; i++) {
+      const cellDate = new Date(gridStart);
+      cellDate.setDate(gridStart.getDate() + i);
+      const dateStr = getJakartaDateStr(cellDate);
+      cells.push({
+        dateStr,
+        dayNum: cellDate.getDate(),
+        inMonth: cellDate.getMonth() === month,
+        isToday: dateStr === todayStr,
+      });
+    }
+    return { label, cells };
+  }, [currentMonthOffset]);
 
   const loadTasks = async () => {
     setLoadingTasks(true);
@@ -337,6 +410,56 @@ export function CrmFollowupsWorkspace({
       console.error('Error loading meetings:', err);
     } finally {
       setLoadingMeetings(false);
+    }
+  };
+
+  const openEditTask = (task: FollowupTask) => {
+    const d = new Date(task.deadline);
+    const jDate = getJakartaDateStr(d);
+    const timeStr = new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Jakarta',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    }).format(d);
+    setEditingTask(task);
+    setEditTaskTitle(task.title || '');
+    setEditTaskDescription(task.description || '');
+    setEditTaskDate(jDate);
+    setEditTaskTime(timeStr || '14:00');
+    setEditTaskPriority((task.priority as any) || 'medium');
+    setEditTaskStatus(task.isCompleted ? 'completed' : 'to_do');
+    setEditTaskAssignedTo(task.assignedUsers?.[0] || salesMembers[0]?.id || '');
+    setEditTaskCustomerId(task.customerId || '');
+  };
+
+  const handleSaveEditTask = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingTask) return;
+    setSavingEditTask(true);
+    try {
+      const deadlineIso = new Date(`${editTaskDate}T${editTaskTime || '14:00'}:00+07:00`).toISOString();
+      const { error } = await supabase
+        .from('tasks')
+        .update({
+          title: editTaskTitle.trim(),
+          description: editTaskDescription.trim(),
+          deadline: deadlineIso,
+          priority: editTaskPriority,
+          status: editTaskStatus,
+          assigned_users: editTaskAssignedTo ? [editTaskAssignedTo] : [],
+          customer_id: editTaskCustomerId || null,
+          completed_at: editTaskStatus === 'completed' ? new Date().toISOString() : null,
+        })
+        .eq('id', editingTask.id);
+      if (error) throw error;
+      showToast({ type: 'success', title: 'Task Updated', message: 'Task details saved.' });
+      setEditingTask(null);
+      await loadTasks();
+    } catch (err: any) {
+      showToast({ type: 'error', title: 'Error', message: err.message || 'Failed to update task' });
+    } finally {
+      setSavingEditTask(false);
     }
   };
 
@@ -567,9 +690,20 @@ export function CrmFollowupsWorkspace({
 
   return (
     <div className="space-y-3 animate-in fade-in duration-150">
-      {/* Top Workspace Tab Switcher (TO-DO | MEETINGS) */}
+      {/* Top Workspace Tab Switcher (PENDING QUOTATIONS | TO-DO | MEETINGS) */}
       <div className="bg-white rounded-xl border border-slate-200/90 shadow-2xs px-4 py-2 flex items-center justify-between gap-4 flex-wrap">
         <div className="flex items-center gap-1 bg-slate-100 p-1 rounded-lg">
+          <button
+            onClick={() => setActiveTab('quotations')}
+            className={`px-4 py-1.5 rounded-md text-xs font-bold transition flex items-center gap-2 ${
+              activeTab === 'quotations'
+                ? 'bg-white text-slate-900 shadow-2xs border border-slate-200'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Clock className="w-3.5 h-3.5 text-amber-600" />
+            <span>PENDING QUOTATIONS</span>
+          </button>
           <button
             onClick={() => setActiveTab('todo')}
             className={`px-4 py-1.5 rounded-md text-xs font-bold transition flex items-center gap-2 ${
@@ -579,7 +713,7 @@ export function CrmFollowupsWorkspace({
             }`}
           >
             <CheckSquare className="w-3.5 h-3.5 text-blue-600" />
-            <span>TO-DO</span>
+            <span>INTERNAL TO-DO</span>
           </button>
           <button
             onClick={() => setActiveTab('meetings')}
@@ -595,9 +729,22 @@ export function CrmFollowupsWorkspace({
         </div>
 
         <div className="text-xs text-slate-500 font-medium">
-          {activeTab === 'todo' ? 'Pipeline task actions & priority reminders' : 'Weekly 8am–5pm client meeting grid'}
+          {activeTab === 'quotations'
+            ? 'Submitted customer quotations awaiting response (follow-up starts day after submission)'
+            : activeTab === 'todo'
+            ? 'Internal pipeline task actions & priority reminders'
+            : 'Weekly 8am–5pm client meeting grid'}
         </div>
       </div>
+
+      {activeTab === 'quotations' && (
+        <PendingQuotationsRegister
+          onOpenInquiry={onOpenInquiry}
+          onOpenCustomer={onOpenCustomer}
+          initialAgeBucket={initialAgeBucket}
+          initialAssignedTo={initialAssignedTo}
+        />
+      )}
 
       {/* ========================================================================= */}
       {/* TAB 1: TO-DO (REFERENCE IMAGE 3 STYLE)                                     */}
@@ -628,7 +775,7 @@ export function CrmFollowupsWorkspace({
                   className="px-3 py-1 text-xs font-bold bg-blue-600 text-white rounded hover:bg-blue-700 flex items-center gap-1.5 shadow-2xs"
                 >
                   <Plus className="w-3.5 h-3.5" />
-                  <span>+ Automation / Add Task</span>
+                  <span>Add Task</span>
                 </button>
               </div>
             </div>
@@ -721,6 +868,14 @@ export function CrmFollowupsWorkspace({
                       <div className="col-span-3 sm:col-span-2 text-right flex items-center justify-end gap-1.5 text-xs text-slate-600 font-medium">
                         <Calendar className="w-3.5 h-3.5 text-slate-400" />
                         <span>{task.deadlineLabel}</span>
+                        <button
+                          type="button"
+                          onClick={() => openEditTask(task)}
+                          className="p-1 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded"
+                          title="Edit or reschedule task"
+                        >
+                          <Edit2 className="w-3.5 h-3.5" />
+                        </button>
                       </div>
                     </div>
                   ))
@@ -786,6 +941,14 @@ export function CrmFollowupsWorkspace({
                       <div className="col-span-3 sm:col-span-2 text-right flex items-center justify-end gap-1.5 text-xs text-slate-600 font-medium">
                         <Calendar className="w-3.5 h-3.5 text-slate-400" />
                         <span>{task.deadlineLabel}</span>
+                        <button
+                          type="button"
+                          onClick={() => openEditTask(task)}
+                          className="p-1 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded"
+                          title="Edit or reschedule task"
+                        >
+                          <Edit2 className="w-3.5 h-3.5" />
+                        </button>
                       </div>
                     </div>
                   ))
@@ -840,6 +1003,14 @@ export function CrmFollowupsWorkspace({
                       <div className="col-span-3 sm:col-span-2 text-right flex items-center justify-end gap-1.5 text-xs text-rose-700 font-bold">
                         <Calendar className="w-3.5 h-3.5" />
                         <span>{task.deadlineLabel}</span>
+                        <button
+                          type="button"
+                          onClick={() => openEditTask(task)}
+                          className="p-1 text-rose-500 hover:text-blue-600 hover:bg-white rounded"
+                          title="Edit or reschedule overdue task"
+                        >
+                          <Edit2 className="w-3.5 h-3.5" />
+                        </button>
                       </div>
                     </div>
                   ))}
@@ -910,26 +1081,42 @@ export function CrmFollowupsWorkspace({
           <div className="p-4 border-b border-slate-200 bg-slate-50/50 flex items-center justify-between gap-3 flex-wrap">
             <div className="flex items-center gap-3">
               <h2 className="text-base font-bold text-slate-900">
-                Weekly meetings ({weekDays[0].formatted} - {weekDays[4].formatted})
+                {calendarView === 'month'
+                  ? monthCalendar.label
+                  : calendarView === 'day'
+                  ? selectedDayInfo.label
+                  : `Weekly meetings (${weekDays[0].formatted} - ${weekDays[4].formatted})`}
               </h2>
               <div className="flex items-center gap-1">
                 <button
-                  onClick={() => setCurrentWeekOffset(prev => prev - 1)}
+                  onClick={() => {
+                    if (calendarView === 'month') setCurrentMonthOffset((p) => p - 1);
+                    else if (calendarView === 'day') setCurrentDayOffset((p) => p - 1);
+                    else setCurrentWeekOffset((p) => p - 1);
+                  }}
                   className="p-1 text-slate-500 hover:bg-slate-200 rounded"
-                  title="Previous week"
+                  title={`Previous ${calendarView}`}
                 >
                   <ChevronLeft className="w-4 h-4" />
                 </button>
                 <button
-                  onClick={() => setCurrentWeekOffset(0)}
+                  onClick={() => {
+                    if (calendarView === 'month') setCurrentMonthOffset(0);
+                    else if (calendarView === 'day') setCurrentDayOffset(0);
+                    else setCurrentWeekOffset(0);
+                  }}
                   className="px-2 py-0.5 text-xs font-semibold bg-white border border-slate-300 rounded text-slate-700"
                 >
-                  Current Week
+                  {calendarView === 'month' ? 'This Month' : calendarView === 'day' ? 'Today' : 'Current Week'}
                 </button>
                 <button
-                  onClick={() => setCurrentWeekOffset(prev => prev + 1)}
+                  onClick={() => {
+                    if (calendarView === 'month') setCurrentMonthOffset((p) => p + 1);
+                    else if (calendarView === 'day') setCurrentDayOffset((p) => p + 1);
+                    else setCurrentWeekOffset((p) => p + 1);
+                  }}
                   className="p-1 text-slate-500 hover:bg-slate-200 rounded"
-                  title="Next week"
+                  title={`Next ${calendarView}`}
                 >
                   <ChevronRight className="w-4 h-4" />
                 </button>
@@ -975,7 +1162,127 @@ export function CrmFollowupsWorkspace({
             </div>
           </div>
 
-          {/* 8am–5pm Weekly Calendar Grid (Image 2) */}
+          {/* Calendar Body: Month / Day / Week */}
+          {calendarView === 'month' ? (
+            <div className="p-3">
+              <div className="grid grid-cols-7 border-b border-slate-200 bg-slate-50 text-center text-[11px] font-bold text-slate-600 uppercase">
+                {['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((d) => (
+                  <div key={d} className="py-2 border-r border-slate-200 last:border-r-0">
+                    {d}
+                  </div>
+                ))}
+              </div>
+              <div className="grid grid-cols-7 border-l border-b border-slate-200">
+                {monthCalendar.cells.map((cell) => {
+                  const q = meetingSearch.trim().toLowerCase();
+                  const dayMeetings = meetings.filter((m) => {
+                    if (m.date !== cell.dateStr) return false;
+                    if (!q) return true;
+                    return `${m.title} ${m.companyName} ${m.contactPerson || ''}`.toLowerCase().includes(q);
+                  });
+                  return (
+                    <div
+                      key={cell.dateStr}
+                      onDoubleClick={() => {
+                        setNewMeetingDate(cell.dateStr);
+                        setNewMeetingStartTime('10:00');
+                        setNewMeetingEndTime('11:00');
+                        setShowNewMeetingModal(true);
+                      }}
+                      title="Double-click to schedule a meeting on this date"
+                      className={`min-h-[96px] p-1.5 border-t border-r border-slate-200 cursor-pointer transition hover:bg-blue-50/30 ${
+                        !cell.inMonth ? 'bg-slate-50/60 text-slate-400' : 'bg-white'
+                      } ${cell.isToday ? 'ring-1 ring-inset ring-blue-500 bg-blue-50/20' : ''}`}
+                    >
+                      <div className="flex items-center justify-between mb-1">
+                        <span
+                          className={`text-[11px] font-bold px-1.5 py-0.2 rounded ${
+                            cell.isToday ? 'bg-blue-600 text-white' : cell.inMonth ? 'text-slate-700' : 'text-slate-400'
+                          }`}
+                        >
+                          {cell.dayNum}
+                        </span>
+                      </div>
+                      <div className="space-y-1">
+                        {dayMeetings.slice(0, 3).map((m) => (
+                          <div
+                            key={m.id}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setSelectedMeeting(m);
+                              setMeetingNotes(m.description || '');
+                              setRescheduleDate(m.date);
+                              setRescheduleTime(m.startTime || '10:00');
+                            }}
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-semibold truncate border ${
+                              m.isCompleted
+                                ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                : 'bg-blue-50 border-blue-200 text-blue-900 hover:bg-blue-100'
+                            }`}
+                          >
+                            {m.startTime} {m.companyName}: {m.title}
+                          </div>
+                        ))}
+                        {dayMeetings.length > 3 && (
+                          <div className="text-[10px] text-slate-500 font-medium pl-1">
+                            +{dayMeetings.length - 3} more
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+              <p className="text-[11px] text-slate-400 mt-2">
+                Tip: Click any meeting to view or edit it. Double-click any date to schedule a new meeting.
+              </p>
+            </div>
+          ) : calendarView === 'day' ? (
+            <div className="p-3 space-y-1">
+              {[8, 9, 10, 11, 12, 13, 14, 15, 16, 17].map((h24) => {
+                const slotLabel = h24 < 12 ? `${h24}am` : h24 === 12 ? '12pm' : `${h24 - 12}pm`;
+                const q = meetingSearch.trim().toLowerCase();
+                const slotMeetings = meetings.filter((m) => {
+                  if (m.date !== selectedDayInfo.dateStr || m.startHour !== h24) return false;
+                  if (!q) return true;
+                  return `${m.title} ${m.companyName} ${m.contactPerson || ''}`.toLowerCase().includes(q);
+                });
+                return (
+                  <div
+                    key={h24}
+                    onDoubleClick={() => {
+                      setNewMeetingDate(selectedDayInfo.dateStr);
+                      setNewMeetingStartTime(`${String(h24).padStart(2, '0')}:00`);
+                      setNewMeetingEndTime(`${String(h24 + 1).padStart(2, '0')}:00`);
+                      setShowNewMeetingModal(true);
+                    }}
+                    className="grid grid-cols-12 border border-slate-200 rounded min-h-[48px] hover:bg-slate-50/60 cursor-pointer"
+                  >
+                    <div className="col-span-2 sm:col-span-1 p-2 border-r border-slate-200 text-xs font-mono text-slate-500">
+                      {slotLabel}
+                    </div>
+                    <div className="col-span-10 sm:col-span-11 p-1.5 flex flex-wrap gap-2">
+                      {slotMeetings.map((m) => (
+                        <div
+                          key={m.id}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setSelectedMeeting(m);
+                            setMeetingNotes(m.description || '');
+                            setRescheduleDate(m.date);
+                            setRescheduleTime(m.startTime || '10:00');
+                          }}
+                          className="px-2.5 py-1 rounded border border-blue-200 bg-blue-50 text-xs font-semibold text-blue-900 hover:bg-blue-100"
+                        >
+                          {m.startTime}–{m.endTime} • {m.companyName} ({m.title})
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
           <div className="overflow-x-auto">
             <div className="min-w-[850px]">
               
@@ -1032,7 +1339,14 @@ export function CrmFollowupsWorkspace({
                       return (
                         <div
                           key={day.dateStr}
-                          className="col-span-2 p-1 border-r border-slate-200 last:border-r-0 relative hover:bg-slate-50/50 transition"
+                          onDoubleClick={() => {
+                            setNewMeetingDate(day.dateStr);
+                            setNewMeetingStartTime(`${String(hour24).padStart(2, '0')}:00`);
+                            setNewMeetingEndTime(`${String(hour24 + 1).padStart(2, '0')}:00`);
+                            setShowNewMeetingModal(true);
+                          }}
+                          title="Double-click to schedule a meeting"
+                          className="col-span-2 p-1 border-r border-slate-200 last:border-r-0 relative hover:bg-slate-50/50 transition cursor-pointer"
                         >
                           {daySlotMeetings.map((m) => (
                             <div
@@ -1089,6 +1403,135 @@ export function CrmFollowupsWorkspace({
               </div>
 
             </div>
+          </div>
+          )}
+        </div>
+      )}
+
+      {/* ========================================================================= */}
+      {/* MODAL: EDIT / RESCHEDULE TASK                                             */}
+      {/* ========================================================================= */}
+      {editingTask && (
+        <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-xl shadow-2xl border border-slate-200 w-full max-w-md overflow-hidden">
+            <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between">
+              <h3 className="text-sm font-bold text-slate-900">Edit / Reschedule Task</h3>
+              <button onClick={() => setEditingTask(null)} className="text-slate-400 hover:text-slate-600">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <form onSubmit={handleSaveEditTask} className="p-5 space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Task Title *</label>
+                <input
+                  type="text"
+                  required
+                  value={editTaskTitle}
+                  onChange={(e) => setEditTaskTitle(e.target.value)}
+                  className="w-full px-3 py-1.5 text-xs border border-slate-300 rounded focus:outline-blue-500"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">Task Description</label>
+                <textarea
+                  rows={2}
+                  value={editTaskDescription}
+                  onChange={(e) => setEditTaskDescription(e.target.value)}
+                  className="w-full px-3 py-1.5 text-xs border border-slate-300 rounded"
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Due Date *</label>
+                  <input
+                    type="date"
+                    required
+                    value={editTaskDate}
+                    onChange={(e) => setEditTaskDate(e.target.value)}
+                    className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Time</label>
+                  <input
+                    type="time"
+                    value={editTaskTime}
+                    onChange={(e) => setEditTaskTime(e.target.value)}
+                    className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded"
+                  />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Priority</label>
+                  <select
+                    value={editTaskPriority}
+                    onChange={(e) => setEditTaskPriority(e.target.value as any)}
+                    className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded bg-white"
+                  >
+                    <option value="low">Low</option>
+                    <option value="medium">Medium</option>
+                    <option value="high">High</option>
+                    <option value="urgent">Urgent</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Status</label>
+                  <select
+                    value={editTaskStatus}
+                    onChange={(e) => setEditTaskStatus(e.target.value as any)}
+                    className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded bg-white"
+                  >
+                    <option value="to_do">Open / To-Do</option>
+                    <option value="in_progress">In Progress</option>
+                    <option value="completed">Completed</option>
+                  </select>
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Assigned Salesperson</label>
+                  <select
+                    value={editTaskAssignedTo}
+                    onChange={(e) => setEditTaskAssignedTo(e.target.value)}
+                    className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded bg-white"
+                  >
+                    {salesMembers.map((m) => (
+                      <option key={m.id} value={m.id}>{m.name}</option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">Linked Customer</label>
+                  <select
+                    value={editTaskCustomerId}
+                    onChange={(e) => setEditTaskCustomerId(e.target.value)}
+                    className="w-full px-2.5 py-1.5 text-xs border border-slate-300 rounded bg-white"
+                  >
+                    <option value="">— None —</option>
+                    {customersList.map((c) => (
+                      <option key={c.id} value={c.id}>{c.company_name}</option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+              <div className="pt-3 border-t border-slate-200 flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setEditingTask(null)}
+                  className="px-3 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingEditTask}
+                  className="px-4 py-1.5 text-xs font-bold bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-50"
+                >
+                  {savingEditTask ? 'Saving...' : 'Save Changes'}
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

@@ -361,6 +361,7 @@ export function canAccessAppPage(
     return (
       hasEffectivePermission(effective, 'module.finance') ||
       hasEffectivePermission(effective, 'module.purchase-invoices') ||
+      hasEffectivePermission(effective, 'module.tax-compliance') ||
       FINANCE_TAB_PERMISSION_DEFS.some((d) => hasEffectivePermission(effective, d.key))
     );
   }

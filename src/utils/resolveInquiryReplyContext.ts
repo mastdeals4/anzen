@@ -46,6 +46,30 @@ export interface ResolvedInquiryReplyContext {
   candidates?: SmartReplyCandidate[];
 }
 
+const AUTOMATED_LOCAL_PART_RE = /^(mailer-daemon|postmaster|bounces?|noreply|no-reply|do-not-reply|donotreply|notifications?)$/i;
+const BOUNCE_SUBJECT_RE = /(delivery status notification|mail delivery subsystem|undeliverable|returned mail|failure notice)/i;
+
+export function isAutomatedSystemAddress(email: string | null | undefined): boolean {
+  const addr = extractEmailAddresses(email)[0]?.toLowerCase() || (email || '').trim().toLowerCase();
+  if (!addr || !addr.includes('@')) return false;
+  const local = addr.split('@')[0] || '';
+  return AUTOMATED_LOCAL_PART_RE.test(local) || local.startsWith('mailer-daemon') || local.startsWith('bounce+');
+}
+
+export function isBounceOrNotificationMessage(msg: {
+  from?: string | null;
+  replyTo?: string | null;
+  subject?: string | null;
+}): boolean {
+  const senders = [
+    ...extractEmailAddresses(msg.from),
+    ...extractEmailAddresses(msg.replyTo),
+  ];
+  if (senders.some((e) => isAutomatedSystemAddress(e))) return true;
+  if (msg.subject && BOUNCE_SUBJECT_RE.test(msg.subject)) return true;
+  return false;
+}
+
 const COMPANY_STOP_WORDS = new Set([
   'pt', 'cv', 'tbk', 'ltd', 'inc', 'co', 'corp', 'llc', 'gmbh', 'sa', 'pvt',
   'pharma', 'pharmaceutical', 'pharmaceuticals', 'indonesia', 'india', 'the', 'and',
@@ -78,6 +102,9 @@ export function scoreCustomerConversationCandidate(
     selfEmails?: readonly string[];
   }
 ): { score: number; reasons: string[] } {
+  if (isBounceOrNotificationMessage(candidate)) {
+    return { score: -9999, reasons: ['Excluded automated/bounce notification'] };
+  }
   let score = 0;
   const reasons: string[] = [];
 
@@ -188,17 +215,20 @@ export function scoreCustomerConversationCandidate(
  */
 function pickCustomerMessageFromThread(threadMessages: any[], selfList: string[]): any {
   const selfSet = new Set(selfList.map((e) => e.toLowerCase()));
-  const externalMessages = threadMessages.filter((m) => {
+  const nonBounceMessages = threadMessages.filter((m) => !isBounceOrNotificationMessage(m));
+  const pool = nonBounceMessages.length > 0 ? nonBounceMessages : threadMessages;
+
+  const externalMessages = pool.filter((m) => {
     const fromEmails = [
       ...extractEmailAddresses(m.from),
       ...extractEmailAddresses(m.replyTo),
     ].map((e) => e.toLowerCase());
-    return fromEmails.some((e) => !selfSet.has(e));
+    return fromEmails.some((e) => !selfSet.has(e) && !isAutomatedSystemAddress(e));
   });
   if (externalMessages.length > 0) {
     return externalMessages[externalMessages.length - 1];
   }
-  return threadMessages[threadMessages.length - 1];
+  return pool[pool.length - 1];
 }
 
 const LINK_TYPE_PRIORITY: Record<string, number> = {
@@ -569,4 +599,203 @@ export async function resolveInquiryReplyContext(params: {
     sourceEmailId: inboxRow?.id,
     gmailMessageId: liveMsg?.messageId || gmailMessageId || undefined,
   };
+}
+
+export interface SentEmailActivityRecord {
+  id: string;
+  from_email?: string | null;
+  to_email?: string[] | null;
+  cc_email?: string[] | null;
+  bcc_email?: string[] | null;
+  subject?: string | null;
+  sent_date?: string | null;
+  gmail_message_id?: string | null;
+  gmail_thread_id?: string | null;
+}
+
+export interface CustomerQuotationFollowUpContext {
+  found: boolean;
+  reason: 'found' | 'not_found' | 'unsafe_recipient';
+  to: string[];
+  cc: string[];
+  bcc: string[];
+  subject: string;
+  threadId?: string;
+  inReplyTo?: string;
+  references?: string;
+  gmailMessageId?: string;
+  errorMessage?: string;
+}
+
+/**
+ * Pure selector that picks the exact original customer-facing quotation email
+ * from crm_email_activities + customer_quote links, strictly excluding bounces,
+ * automated notifications, and supplier/internal sourcing emails.
+ */
+export function selectOriginalCustomerQuotationEmail(params: {
+  sentActivities: SentEmailActivityRecord[];
+  customerQuoteLinks?: Array<{ gmail_message_id?: string | null; gmail_thread_id?: string | null }>;
+  supplierThreadOrMsgIds?: ReadonlySet<string>;
+  selfEmails?: readonly string[];
+}): CustomerQuotationFollowUpContext {
+  const selfSet = new Set(
+    (params.selfEmails && params.selfEmails.length > 0
+      ? params.selfEmails
+      : DEFAULT_COMPANY_SELF_EMAILS
+    ).map((e) => e.trim().toLowerCase())
+  );
+  const supplierIds = params.supplierThreadOrMsgIds ?? new Set<string>();
+  const quoteLinkMsgIds = new Set(
+    (params.customerQuoteLinks || []).map((l) => l.gmail_message_id).filter(Boolean) as string[]
+  );
+  const quoteLinkThreadIds = new Set(
+    (params.customerQuoteLinks || []).map((l) => l.gmail_thread_id).filter(Boolean) as string[]
+  );
+
+  const sanitizeList = (list: string[] | null | undefined): string[] => {
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of list || []) {
+      for (const addr of extractEmailAddresses(raw)) {
+        const lower = addr.toLowerCase();
+        if (isAutomatedSystemAddress(lower) || selfSet.has(lower) || seen.has(lower)) continue;
+        seen.add(lower);
+        out.push(addr);
+      }
+    }
+    return out;
+  };
+
+  const validCandidates = (params.sentActivities || []).filter((act) => {
+    if (act.gmail_message_id && supplierIds.has(act.gmail_message_id)) return false;
+    if (act.gmail_thread_id && supplierIds.has(act.gmail_thread_id)) return false;
+    if (act.subject && BOUNCE_SUBJECT_RE.test(act.subject)) return false;
+    if (act.subject && /^(pricing request|india rfq|sourcing)/i.test(act.subject.trim())) return false;
+    const toClean = sanitizeList(act.to_email);
+    return toClean.length > 0;
+  });
+
+  // Prefer the exact activity linked as customer_quote
+  const exactQuoteActivity =
+    validCandidates.find((a) => a.gmail_message_id && quoteLinkMsgIds.has(a.gmail_message_id)) ||
+    validCandidates.find((a) => a.gmail_thread_id && quoteLinkThreadIds.has(a.gmail_thread_id)) ||
+    validCandidates[0];
+
+  if (!exactQuoteActivity) {
+    return {
+      found: false,
+      reason: 'not_found',
+      to: [],
+      cc: [],
+      bcc: [],
+      subject: '',
+      errorMessage:
+        'Original customer quotation email and thread could not be verified. Please verify the customer email manually before sending.',
+    };
+  }
+
+  const to = sanitizeList(exactQuoteActivity.to_email);
+  const toSet = new Set(to.map((e) => e.toLowerCase()));
+  const cc = sanitizeList(exactQuoteActivity.cc_email).filter((e) => !toSet.has(e.toLowerCase()));
+  const bcc = sanitizeList(exactQuoteActivity.bcc_email).filter((e) => !toSet.has(e.toLowerCase()));
+
+  if (to.length === 0 || !exactQuoteActivity.gmail_thread_id) {
+    return {
+      found: false,
+      reason: 'unsafe_recipient',
+      to: [],
+      cc: [],
+      bcc: [],
+      subject: exactQuoteActivity.subject || '',
+      errorMessage:
+        'Original customer quotation thread ID or customer recipient is missing. Stopped to prevent sending to the wrong thread.',
+    };
+  }
+
+  const subj = (exactQuoteActivity.subject || '').trim();
+  return {
+    found: true,
+    reason: 'found',
+    to,
+    cc,
+    bcc,
+    subject: subj.toLowerCase().startsWith('re:') ? subj : `Re: ${subj}`,
+    threadId: exactQuoteActivity.gmail_thread_id,
+    gmailMessageId: exactQuoteActivity.gmail_message_id || undefined,
+  };
+}
+
+/**
+ * Resolves the exact original customer quotation thread & recipients for mode="followup".
+ * Never falls back to bounce notifications, mailer-daemon, or supplier RFQ threads.
+ */
+export async function resolveCustomerQuotationFollowUpContext(params: {
+  inquiryId: string;
+  selfEmails?: readonly string[];
+}): Promise<CustomerQuotationFollowUpContext> {
+  const { inquiryId, selfEmails } = params;
+
+  const [{ data: activities }, { data: links }, { data: supplierLinks }] = await Promise.all([
+    supabase
+      .from('crm_email_activities')
+      .select('id, from_email, to_email, cc_email, bcc_email, subject, sent_date, gmail_message_id, gmail_thread_id')
+      .eq('inquiry_id', inquiryId)
+      .eq('email_type', 'sent')
+      .order('sent_date', { ascending: false })
+      .limit(20),
+    supabase
+      .from('email_inquiry_links')
+      .select('gmail_message_id, gmail_thread_id, link_type, created_at')
+      .eq('inquiry_id', inquiryId)
+      .eq('link_type', 'customer_quote')
+      .order('created_at', { ascending: false })
+      .limit(10),
+    supabase
+      .from('email_inquiry_links')
+      .select('gmail_message_id, gmail_thread_id')
+      .eq('inquiry_id', inquiryId)
+      .in('link_type', ['india_rfq', 'source_reply']),
+  ]);
+
+  const supplierIds = new Set<string>();
+  for (const s of supplierLinks || []) {
+    if (s.gmail_message_id) supplierIds.add(s.gmail_message_id);
+    if (s.gmail_thread_id) supplierIds.add(s.gmail_thread_id);
+  }
+
+  const resolved = selectOriginalCustomerQuotationEmail({
+    sentActivities: (activities || []) as SentEmailActivityRecord[],
+    customerQuoteLinks: links || [],
+    supplierThreadOrMsgIds: supplierIds,
+    selfEmails,
+  });
+
+  if (!resolved.found) return resolved;
+
+  // Optionally fetch RFC In-Reply-To / References headers for the original sent message,
+  // strictly keeping To, CC, BCC, Subject, and threadId from the original customer quotation.
+  if (resolved.gmailMessageId) {
+    try {
+      const { data: msgData } = await supabase.functions.invoke('gmail-inbox-message', {
+        body: {
+          account: 'crm',
+          emailAddress: 'sales@avira.co.id',
+          strictMailbox: true,
+          messageId: resolved.gmailMessageId,
+          includeThread: false,
+        },
+      });
+      const rfcMessageId = msgData?.message?.rfcMessageId;
+      const existingRefs = msgData?.message?.references;
+      if (rfcMessageId) {
+        const headers = buildReplyHeaders(rfcMessageId, existingRefs);
+        resolved.inReplyTo = headers.inReplyTo;
+        resolved.references = headers.references;
+      }
+    } catch {
+      // threadId is already sufficient for Gmail thread grouping
+    }
+  }
+
+  return resolved;
 }

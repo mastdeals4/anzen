@@ -107,6 +107,8 @@ export interface InquiryKpiCounts {
 
 export interface InquiryQueryParams {
   datePreset: InquiryDateRangePreset;
+  customStartDate?: string | null;
+  customEndDate?: string | null;
   page: number;
   pageSize: number;
   search: string;
@@ -117,7 +119,9 @@ export interface InquiryQueryParams {
 }
 
 export const DEFAULT_INQUIRY_QUERY_PARAMS: InquiryQueryParams = {
-  datePreset: 'last_7_days',
+  datePreset: 'last_1_month',
+  customStartDate: null,
+  customEndDate: null,
   page: 1,
   pageSize: INQUIRY_PAGE_SIZE,
   search: '',
@@ -157,6 +161,8 @@ const KPI_SELECT_FIELDS = `
 export function buildInquiryQueryKey(params: InquiryQueryParams): string {
   return JSON.stringify([
     params.datePreset,
+    params.customStartDate ?? null,
+    params.customEndDate ?? null,
     params.page,
     params.pageSize,
     params.search.trim().toLowerCase(),
@@ -186,6 +192,30 @@ export function normalizeCrmStatusFilter(raw: string | null | undefined): string
   return val;
 }
 
+export function isInquiryNeedsAttention(
+  row: Record<string, any>,
+  nowMs: number = Date.now()
+): boolean {
+  const stage = String(row.pipeline_status || row.status || 'new').toLowerCase();
+  const isClosed = stage === 'won' || stage === 'lost';
+  if (isClosed) return false;
+
+  const tomorrowMs = nowMs + 86400000;
+  const isReady = row.price_ready === true;
+  const hasSupplierSent =
+    Boolean(row.last_sourcing_sent_at) ||
+    row.source_status === 'sent' ||
+    row.source_status === 'waiting_reply';
+  const isNeedsReview = row.kunal_price_status === 'pending' && row.source_status === 'partial_received';
+
+  return (
+    isNeedsReview ||
+    isReady ||
+    (Boolean(row.next_follow_up) && new Date(row.next_follow_up).getTime() <= tomorrowMs) ||
+    (!row.supplier_name && !row.purchase_price && !hasSupplierSent)
+  );
+}
+
 export function computeKpiCounts(rows: Array<Record<string, any>>): InquiryKpiCounts {
   const now = Date.now();
   const tomorrow = now + 86400000;
@@ -213,13 +243,7 @@ export function computeKpiCounts(rows: Array<Record<string, any>>): InquiryKpiCo
       Boolean(row.last_sourcing_sent_at) ||
       row.source_status === 'sent' ||
       row.source_status === 'waiting_reply';
-    const isNeedsReview = row.kunal_price_status === 'pending' && row.source_status === 'partial_received';
-    const genuinelyNeedsAction =
-      !isClosed &&
-      (isNeedsReview ||
-        isReady ||
-        (Boolean(row.next_follow_up) && new Date(row.next_follow_up).getTime() <= tomorrow) ||
-        (!row.supplier_name && !row.purchase_price && !hasSupplierSent));
+    const genuinelyNeedsAction = isInquiryNeedsAttention(row, now);
 
     if (isClosed) {
       closed++;
@@ -249,7 +273,10 @@ export function computeKpiCounts(rows: Array<Record<string, any>>): InquiryKpiCo
 }
 
 function applyBaseFilters(query: any, params: InquiryQueryParams) {
-  const { startDate, endDate } = getJakartaDateBounds(params.datePreset);
+  const { startDate, endDate } = getJakartaDateBounds(params.datePreset, new Date(), {
+    startDate: params.customStartDate,
+    endDate: params.customEndDate,
+  });
   if (startDate) query = query.gte('inquiry_date', startDate);
   if (endDate) query = query.lte('inquiry_date', endDate);
 
@@ -312,7 +339,7 @@ function applyStatusFilter(query: any, statusFilter: string) {
     case 'needs_attention':
       return query
         .not('pipeline_status', 'in', '(won,lost)')
-        .or(`price_ready.eq.true,next_follow_up.lte.${tomorrowIso},and(supplier_name.is.null,purchase_price.is.null)`);
+        .or(`kunal_price_status.eq.pending,price_ready.eq.true,next_follow_up.lte.${tomorrowIso},and(supplier_name.is.null,purchase_price.is.null)`);
     case 'all':
     default:
       return query;
@@ -572,7 +599,16 @@ export function useCrmInquiries() {
   const setDatePreset = useCallback(async (datePreset: InquiryDateRangePreset) => {
     setLoading(true);
     try {
-      await fetchInquiries({ force: true, datePreset, page: 1 });
+      await fetchInquiries({ force: true, datePreset, customStartDate: null, customEndDate: null, page: 1 });
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  const setCustomDateRange = useCallback(async (customStartDate: string | null, customEndDate: string | null) => {
+    setLoading(true);
+    try {
+      await fetchInquiries({ force: true, datePreset: 'custom', customStartDate, customEndDate, page: 1 });
     } finally {
       setLoading(false);
     }
@@ -609,8 +645,11 @@ export function useCrmInquiries() {
     pageSize: activeParams.pageSize,
     totalPages,
     datePreset: activeParams.datePreset,
+    customStartDate: activeParams.customStartDate ?? null,
+    customEndDate: activeParams.customEndDate ?? null,
     queryParams: activeParams,
     setDatePreset,
+    setCustomDateRange,
     setPage,
     setQueryFilters,
     staffList: cachedStaffList || [],

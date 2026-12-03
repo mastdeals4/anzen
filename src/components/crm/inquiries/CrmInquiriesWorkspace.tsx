@@ -7,7 +7,8 @@ import { PipelineBoard } from '../PipelineBoard';
 import { InquiryTableExcel } from '../InquiryTableExcel';
 import { ProductDocumentsPanel } from '../ProductDocumentsPanel';
 import { CustomerFollowUpModal } from '../CustomerFollowUpModal';
-import { useCrmInquiries, normalizeCrmStatusFilter } from './useCrmInquiries';
+import { useCrmInquiries, normalizeCrmStatusFilter, isInquiryNeedsAttention } from './useCrmInquiries';
+import { getJakartaDateBounds } from './inquiryDateRange';
 import {
   Search,
   List,
@@ -169,7 +170,10 @@ export function CrmInquiriesWorkspace({
     pageSize,
     totalPages,
     datePreset,
+    customStartDate,
+    customEndDate,
     setDatePreset,
+    setCustomDateRange,
     setPage,
     setQueryFilters,
     staffList,
@@ -235,18 +239,8 @@ export function CrmInquiriesWorkspace({
         nextAction = `${isOverdue ? '⚠️ Overdue: ' : 'Due: '}${fuDate.toLocaleDateString()}`;
       }
 
-      // 4. CRITICAL RULE FOR "NEEDS ATTENTION":
-      // Ordinary Waiting Supplier without follow-up must NOT be in Needs Action
-      const isOrdinaryWaitingSupplier = waitingFor === 'Supplier' && !row.next_follow_up;
-      const hasOverdueFollowUp = Boolean(row.next_follow_up && new Date(row.next_follow_up).getTime() < now);
-      const needsImmediateQuote = isPriceReady && !hasQuoteSent;
-      const needsImmediateSourcing = (stage === 'new' || row.source_status === 'needs_sourcing') && !row.supplier_name;
-      const isUrgent = (row.priority || '').toLowerCase() === 'urgent';
-
-      const genuinelyNeedsAction =
-        !isClosed &&
-        !isOrdinaryWaitingSupplier &&
-        (hasOverdueFollowUp || needsImmediateQuote || needsImmediateSourcing || isNeedsReview || isUrgent || stage === 'needs_action');
+      // 4. Needs Attention uses the exact same shared predicate as the KPI counter
+      const genuinelyNeedsAction = isInquiryNeedsAttention(row, now);
 
       return {
         ...row,
@@ -412,12 +406,14 @@ export function CrmInquiriesWorkspace({
     (operationalFilter !== 'all' ? 1 : 0) +
     (assignedStaffFilter !== 'all' ? 1 : 0);
 
-  const datePresetLabel =
-    datePreset === 'last_7_days'
-      ? 'Last 7 Days'
-      : datePreset === 'this_month'
-        ? 'This Month'
-        : 'All History';
+  const activeBounds = useMemo(
+    () =>
+      getJakartaDateBounds(datePreset, new Date(), {
+        startDate: customStartDate,
+        endDate: customEndDate,
+      }),
+    [datePreset, customStartDate, customEndDate]
+  );
 
   const kpiItems = [
     ['all', 'All Inquiries', kpis.total, 'text-slate-900', 'text-slate-500', Inbox, true],
@@ -507,18 +503,18 @@ export function CrmInquiriesWorkspace({
       )}
 
       {/* Primary Toolbar: Compact single-line controls */}
-      <div className="flex flex-wrap lg:flex-nowrap items-center justify-between gap-1.5 bg-white rounded-lg border border-slate-200 px-2 py-1 min-w-0">
+      <div className="flex flex-nowrap items-center justify-between gap-1 bg-white rounded-lg border border-slate-200 px-1.5 py-0.5 min-w-0 overflow-x-auto">
         {/* Search | Filters | Date Range | Refresh | Group by Customer */}
-        <div className="flex flex-wrap sm:flex-nowrap items-center gap-1.5 flex-1 min-w-0">
-          <div className="relative flex-1 min-w-[140px]">
-            <Search className="w-3 h-3 absolute left-2 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
+        <div className="flex flex-nowrap items-center gap-1 flex-1 min-w-0">
+          <div className="relative flex-1 min-w-[120px] max-w-[240px]">
+            <Search className="w-3 h-3 absolute left-1.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
             <input
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search inquiry #, customer, product, supplier..."
-              style={{ paddingLeft: '1.65rem' }}
-              className="w-full h-7 pl-7 pr-2 text-[11px] bg-white border border-slate-200 rounded-md focus:outline-none focus:ring-1 focus:ring-blue-600 transition"
+              placeholder="Search inquiry, customer, product..."
+              style={{ paddingLeft: '1.35rem' }}
+              className="w-full h-6 pl-5 pr-1.5 text-[10.5px] bg-white border border-slate-200 rounded focus:outline-none focus:ring-1 focus:ring-blue-600 transition"
             />
           </div>
 
@@ -526,7 +522,7 @@ export function CrmInquiriesWorkspace({
             <button
               type="button"
               onClick={() => setFiltersOpen((o) => !o)}
-              className={`inline-flex items-center gap-1 h-7 px-2 rounded-md border text-[11px] font-medium transition whitespace-nowrap ${
+              className={`inline-flex items-center gap-1 h-6 px-1.5 rounded border text-[10.5px] font-medium transition whitespace-nowrap ${
                 activeFilterCount > 0 || filtersOpen
                   ? 'bg-blue-50 border-blue-300 text-blue-700'
                   : 'bg-slate-50/70 border-slate-200 text-slate-700 hover:bg-slate-100'
@@ -535,11 +531,11 @@ export function CrmInquiriesWorkspace({
               <SlidersHorizontal className="w-3 h-3" />
               <span>Filters</span>
               {activeFilterCount > 0 && (
-                <span className="px-1 py-0 rounded-full bg-blue-600 text-white text-[10px] font-semibold leading-tight">
+                <span className="px-1 py-0 rounded-full bg-blue-600 text-white text-[9.5px] font-semibold leading-tight">
                   {activeFilterCount}
                 </span>
               )}
-              <ChevronDown className="w-3 h-3 opacity-60" />
+              <ChevronDown className="w-2.5 h-2.5 opacity-60" />
             </button>
             {filtersOpen && (
               <div className="absolute left-0 top-full mt-1 w-64 bg-white border border-slate-200 rounded-lg shadow-lg z-50 p-2.5 space-y-2 text-[11px]">
@@ -596,64 +592,50 @@ export function CrmInquiriesWorkspace({
             )}
           </div>
 
-          <div className="relative shrink-0" ref={dateMenuRef}>
-            <button
-              type="button"
-              onClick={() => setDateMenuOpen((o) => !o)}
-              className={`inline-flex items-center gap-1 h-7 px-2 rounded-md border text-[11px] font-medium transition whitespace-nowrap ${
-                datePreset !== 'last_7_days' || dateMenuOpen
-                  ? 'bg-blue-50 border-blue-300 text-blue-700'
-                  : 'bg-slate-50/70 border-slate-200 text-slate-700 hover:bg-slate-100'
-              }`}
-              title="Select inquiry date range"
-              aria-label="Select inquiry date range"
-            >
-              <Calendar className="w-3 h-3" />
-              <span>{datePresetLabel}</span>
-              <ChevronDown className="w-3 h-3 opacity-60" />
-            </button>
-            {dateMenuOpen && (
-              <div className="absolute left-0 top-full mt-1 w-40 bg-white border border-slate-200 rounded-lg shadow-lg z-50 py-1 text-[11px]">
-                {([
-                  { id: 'last_7_days', label: 'Last 7 Days' },
-                  { id: 'this_month', label: 'This Month' },
-                  { id: 'all_history', label: 'All History' },
-                ] as const).map((opt) => (
-                  <button
-                    key={opt.id}
-                    type="button"
-                    onClick={() => {
-                      setDatePreset(opt.id);
-                      setDateMenuOpen(false);
-                    }}
-                    className={`w-full text-left px-2.5 py-1.5 flex items-center justify-between hover:bg-slate-50 ${
-                      datePreset === opt.id ? 'bg-blue-50 text-blue-700 font-semibold' : 'text-slate-700'
-                    }`}
-                  >
-                    <span>{opt.label}</span>
-                    {datePreset === opt.id && <CheckCircle2 className="w-3 h-3 text-blue-600" />}
-                  </button>
-                ))}
-              </div>
-            )}
+          {/* Compact Date Range Picker (default: 1 calendar month before today through today) */}
+          <div className="flex items-center gap-1 h-6 text-[10.5px] bg-slate-50 border border-slate-200 px-1.5 rounded shrink-0">
+            <Calendar className="w-3 h-3 text-slate-400 shrink-0" />
+            <input
+              name="start_date"
+              aria-label="Start Date"
+              type="date"
+              value={activeBounds.startDate ?? ''}
+              onChange={(e) => {
+                const nextStart = e.target.value || null;
+                void setCustomDateRange(nextStart, activeBounds.endDate);
+              }}
+              className="bg-transparent border-0 p-0 text-[10.5px] text-slate-700 w-[88px] focus:ring-0 focus:outline-none"
+            />
+            <span className="text-slate-400 text-[10px]">—</span>
+            <input
+              name="end_date"
+              aria-label="End Date"
+              type="date"
+              value={activeBounds.endDate ?? ''}
+              onChange={(e) => {
+                const nextEnd = e.target.value || null;
+                void setCustomDateRange(activeBounds.startDate, nextEnd);
+              }}
+              className="bg-transparent border-0 p-0 text-[10.5px] text-slate-700 w-[88px] focus:ring-0 focus:outline-none"
+            />
           </div>
 
           <button
             type="button"
             onClick={loadInquiries}
             disabled={loading}
-            className="inline-flex items-center justify-center h-7 w-7 text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-md border border-slate-200 bg-slate-50/70 transition shrink-0"
+            className="inline-flex items-center justify-center h-6 w-6 text-slate-700 hover:text-slate-900 hover:bg-slate-100 rounded border border-slate-200 bg-slate-50/70 transition shrink-0"
             title="Refresh Inquiries"
             aria-label="Refresh Inquiries"
           >
-            <RefreshCw className={`w-3 h-3 ${loading ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${loading ? 'animate-spin' : ''}`} />
           </button>
 
           {viewMode === 'list' && (
             <button
               type="button"
               onClick={toggleGroupByCustomer}
-              className={`inline-flex items-center gap-1 h-7 px-2 rounded-md border text-[11px] font-medium transition whitespace-nowrap shrink-0 ${
+              className={`inline-flex items-center gap-1 h-6 px-1.5 rounded border text-[10.5px] font-medium transition whitespace-nowrap shrink-0 ${
                 groupByCustomer
                   ? 'bg-blue-50 border-blue-300 text-blue-700'
                   : 'bg-slate-50/70 border-slate-200 text-slate-700 hover:bg-slate-100'
@@ -667,37 +649,37 @@ export function CrmInquiriesWorkspace({
         </div>
 
         {/* Right Action Bar: Actions | Document Bank | List (Excel) | Pipeline */}
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex flex-nowrap items-center gap-1 shrink-0">
           {viewMode === 'list' && <div ref={setActionsPortalEl} className="shrink-0" />}
           <button
             type="button"
             onClick={() => setShowDocumentsModal(true)}
-            className="inline-flex items-center gap-1.5 h-7 px-2.5 bg-slate-50/70 hover:bg-slate-100 text-slate-700 border border-slate-200 rounded-md text-[11px] font-medium transition whitespace-nowrap"
+            className="inline-flex items-center gap-1 h-6 px-1.5 bg-slate-50/70 hover:bg-slate-100 text-slate-700 border border-slate-200 rounded text-[10.5px] font-medium transition whitespace-nowrap shrink-0"
             title="Open Document Bank (COA, MSDS, Specs)"
           >
             <FileText className="w-3 h-3 text-blue-600" />
             <span>Document Bank</span>
           </button>
 
-          <div className="inline-flex items-center h-7 rounded-md border border-slate-200 bg-slate-100 p-0.5 text-[11px] font-semibold">
+          <div className="inline-flex items-center h-6 rounded border border-slate-200 bg-slate-100 p-0.5 text-[10px] font-semibold shrink-0">
             <button
               type="button"
               onClick={() => setViewMode('list')}
-              className={`inline-flex items-center gap-1 h-6 px-2 rounded transition whitespace-nowrap ${
+              className={`inline-flex items-center gap-1 h-5 px-1.5 rounded transition whitespace-nowrap ${
                 viewMode === 'list'
-                  ? 'bg-white text-slate-900 shadow-xs'
+                  ? 'bg-white text-slate-900 shadow-2xs'
                   : 'text-slate-500 hover:text-slate-900'
               }`}
             >
               <List className="w-3 h-3" />
-              LIST (EXCEL)
+              LIST
             </button>
             <button
               type="button"
               onClick={() => setViewMode('pipeline')}
-              className={`inline-flex items-center gap-1 h-6 px-2 rounded transition whitespace-nowrap ${
+              className={`inline-flex items-center gap-1 h-5 px-1.5 rounded transition whitespace-nowrap ${
                 viewMode === 'pipeline'
-                  ? 'bg-white text-slate-900 shadow-xs'
+                  ? 'bg-white text-slate-900 shadow-2xs'
                   : 'text-slate-500 hover:text-slate-900'
               }`}
             >
@@ -724,27 +706,6 @@ export function CrmInquiriesWorkspace({
           <AlertTriangle className="w-6 h-6 mx-auto mb-2 text-red-600" />
           <p className="text-sm font-semibold text-red-800 mb-1">Failed to load inquiries</p>
           <p className="text-xs text-red-600 mb-3">{error}</p>
-          <div className="inline-flex rounded-md border border-slate-200 bg-slate-100 p-0.5 text-xs font-medium shrink-0" role="group" aria-label="Inquiry Date Range">
-            {([
-              { id: 'last_7_days', label: 'Last 7 Days' },
-              { id: 'this_month', label: 'This Month' },
-              { id: 'all_history', label: 'All History' },
-            ] as const).map((opt) => (
-              <button
-                key={opt.id}
-                type="button"
-                onClick={() => setDatePreset(opt.id)}
-                className={`px-2 py-1 rounded transition ${
-                  datePreset === opt.id
-                    ? 'bg-white text-blue-700 font-semibold shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-
           <button
             onClick={loadInquiries}
             className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-red-600 text-white rounded text-xs font-semibold hover:bg-red-700 transition"

@@ -314,7 +314,7 @@ export function InquiryTableExcel({
   const filterRef = useRef<HTMLDivElement>(null);
 
   const DEFAULT_COLUMN_WIDTHS: Record<string, number> = {
-    checkbox: 28,
+    checkbox: 22,
     inquiry_number: 112,
     inquiry_date: 88,
     company_name: 148,
@@ -337,7 +337,7 @@ export function InquiryTableExcel({
   };
 
   const MIN_COLUMN_WIDTHS: Record<string, number> = {
-    checkbox: 28,
+    checkbox: 20,
     inquiry_number: 108,
     inquiry_date: 84,
     company_name: 120,
@@ -1984,6 +1984,7 @@ return (
           for (const item of childItems) {
             expandedRows.push({
               ...inq,
+              inquiryItemId: item.id,
               product_name: item.product_name,
               specification: item.specification ?? inq.specification,
               quantity: item.quantity,
@@ -1991,7 +1992,7 @@ return (
               delivery_date: item.delivery_date ?? inq.delivery_date,
               aceerp_no: item.aceerp_no ?? inq.aceerp_no,
               remarks: item.remarks ?? inq.remarks,
-            });
+            } as Inquiry & { inquiryItemId?: string });
           }
         } else {
           expandedRows.push(inq);
@@ -2486,7 +2487,7 @@ return (
       <button
         type="button"
         onClick={() => setActionsMenuOpen((o) => !o)}
-        className="inline-flex items-center gap-1 h-7 px-2 text-[11px] font-medium text-slate-700 bg-slate-50/70 hover:bg-slate-100 border border-slate-200 rounded-md transition whitespace-nowrap"
+        className="inline-flex items-center gap-1 h-6 px-1.5 text-[10.5px] font-medium text-slate-700 bg-slate-50/70 hover:bg-slate-100 border border-slate-200 rounded transition whitespace-nowrap"
       >
         <FileSpreadsheet className="w-3 h-3 text-slate-500" />
         <span>{t('common.actions') === 'common.actions' ? 'Actions' : t('common.actions')}</span>
@@ -3003,7 +3004,7 @@ return (
 
       {/* Excel-like Table (md+ desktop/laptop/tablet) */}
       {/* Excel-Style Spreadsheet View (1024px+) */}
-      <div className="hidden lg:block bg-white rounded-lg shadow overflow-hidden border border-gray-200 min-w-0">
+      <div className="hidden lg:block relative z-0 isolate bg-white rounded-lg shadow overflow-hidden border border-gray-200 min-w-0">
         <div className="overflow-x-auto overflow-y-auto" style={{ maxHeight: 'calc(100vh - 185px)' }}>
           <table
             className="excel-inquiry-table text-xs border-collapse table-fixed"
@@ -3017,9 +3018,9 @@ return (
                 <col key={col} style={{ width: `${columnWidths[col] ?? 80}px` }} />
               ))}
             </colgroup>
-            <thead className="bg-gray-100 sticky top-0 z-20">
+            <thead className="bg-gray-100 sticky top-0 z-10">
               <tr className="border-b border-gray-300">
-                <th style={{ width: columnWidths.checkbox }} className="relative px-1 py-1.5 text-center border-r border-gray-300">
+                <th style={{ width: columnWidths.checkbox }} className="relative px-0.5 py-1 text-center border-r border-gray-300">
                   <input name="selected" aria-label="Select item"
                     type="checkbox"
                     checked={selectedRows.size === filteredData.length && filteredData.length > 0}

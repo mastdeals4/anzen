@@ -215,3 +215,48 @@ test('canAccessAppPage enforces consistent Sidebar, Direct URL, and Sub-page acc
   assert.equal(canAccessAppPage(accountsEff, true, 'pricing-worksheet'), false);
   assert.equal(FINANCE_TAB_PERMISSION_DEFS.length, 34);
 });
+
+test('Warehouse user (Chintia) can be granted Tax Compliance (Faktur Pajak) override without general Finance', async () => {
+  const { resolveEffectivePermissions, canAccessAppPage } = await loadPermissions();
+
+  // Baseline Warehouse without override: Tax Compliance restricted
+  const baseline = resolveEffectivePermissions({
+    role: 'warehouse',
+    isActive: true,
+    legacyModules: [
+      { module: 'finance', can_access: false },
+      { module: 'tax-compliance', can_access: false },
+    ],
+    overrides: [],
+  });
+  assert.equal(baseline.get('module.tax-compliance')?.allowed, false);
+  assert.equal(baseline.get('finance.tax')?.allowed, false);
+  assert.equal(baseline.get('module.finance')?.allowed, false);
+  assert.equal(canAccessAppPage(baseline, true, 'tax-compliance'), false);
+
+  // With per-user override for Tax Compliance only (e.g. Chintia handling Faktur Pajak)
+  const withOverride = resolveEffectivePermissions({
+    role: 'warehouse',
+    isActive: true,
+    legacyModules: [
+      { module: 'finance', can_access: false },
+      { module: 'tax-compliance', can_access: true },
+    ],
+    overrides: [
+      { permission_key: 'module.tax-compliance', effect: 'allow' },
+      { permission_key: 'finance.tax', effect: 'allow' },
+    ],
+  });
+
+  assert.equal(withOverride.get('module.tax-compliance')?.allowed, true);
+  assert.equal(withOverride.get('module.tax-compliance')?.source, 'custom_allow');
+  assert.equal(withOverride.get('finance.tax')?.allowed, true);
+  assert.equal(withOverride.get('finance.tax')?.source, 'custom_allow');
+  // General Finance & other Finance tabs remain denied
+  assert.equal(withOverride.get('module.finance')?.allowed, false);
+  assert.equal(withOverride.get('finance.expenses')?.allowed, false);
+  assert.equal(withOverride.get('finance.journal')?.allowed, false);
+  assert.equal(withOverride.get('finance.pnl')?.allowed, false);
+  assert.equal(withOverride.get('finance.balance_sheet')?.allowed, false);
+  assert.equal(canAccessAppPage(withOverride, true, 'finance'), true);
+});

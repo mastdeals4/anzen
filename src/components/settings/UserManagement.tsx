@@ -619,24 +619,81 @@ function InlinePermissionsPanel({ user, onClose, onSaved }: InlinePermissionsPan
   );
 
   const toggleModulePermission = (modId: ModuleId, nextAllowed: boolean) => {
-    setLegacyRows((prev) => {
-      const base = buildPermissionsFromRole(user.role);
-      const map = new Map<string, boolean>(ALL_MODULES.map((m) => [m.id, base[m.id] ?? false]));
-      for (const row of prev ?? []) map.set(row.module, row.can_access);
-      map.set(modId, nextAllowed);
-      return ALL_MODULES.map((m) => ({ module: m.id, can_access: map.get(m.id) ?? false }));
+    if (user.role === 'admin') return;
+    const base = buildPermissionsFromRole(user.role);
+    const map = new Map<string, boolean>(ALL_MODULES.map((m) => [m.id, base[m.id] ?? false]));
+    for (const row of legacyRows ?? []) map.set(row.module, row.can_access);
+    map.set(modId, nextAllowed);
+    const nextLegacyRows = ALL_MODULES.map((m) => ({ module: m.id, can_access: map.get(m.id) ?? false }));
+    setLegacyRows(nextLegacyRows);
+
+    const key = `module.${modId}`;
+    setOverrides((prev) => {
+      let next = prev.filter((o) => o.permission_key !== key);
+      const withoutOverride = resolveEffectivePermissions({
+        role: user.role,
+        isActive: true,
+        legacyModules: nextLegacyRows,
+        overrides: next,
+      });
+      if ((withoutOverride.get(key)?.allowed ?? false) !== nextAllowed) {
+        next = [...next, { permission_key: key, effect: nextAllowed ? 'allow' : 'deny' }];
+      }
+      // Keep finance.tax aligned when toggling module.tax-compliance for non-full-Finance users
+      if (modId === 'tax-compliance' && !map.get('finance')) {
+        next = next.filter((o) => o.permission_key !== 'finance.tax');
+        const taxBase = resolveEffectivePermissions({
+          role: user.role,
+          isActive: true,
+          legacyModules: nextLegacyRows,
+          overrides: next,
+        });
+        if ((taxBase.get('finance.tax')?.allowed ?? false) !== nextAllowed) {
+          next = [...next, { permission_key: 'finance.tax', effect: nextAllowed ? 'allow' : 'deny' }];
+        }
+      }
+      return next;
     });
   };
 
   const toggleGranularPermission = (key: string, nextAllowed: boolean) => {
     if (user.role === 'admin') return;
-    const baseAllowed = roleBaseline.get(key)?.allowed ?? false;
+    let nextLegacyRows = legacyRows;
+    // Keep user_permissions.tax-compliance aligned when granting/revoking finance.tax
+    // so database RLS on faktur_pajak / faktur_pajak_files matches the UI override.
+    if (key === 'finance.tax' && !(effective?.get('module.finance')?.allowed ?? false)) {
+      const base = buildPermissionsFromRole(user.role);
+      const map = new Map<string, boolean>(ALL_MODULES.map((m) => [m.id, base[m.id] ?? false]));
+      for (const row of legacyRows ?? []) map.set(row.module, row.can_access);
+      map.set('tax-compliance', nextAllowed);
+      nextLegacyRows = ALL_MODULES.map((m) => ({ module: m.id, can_access: map.get(m.id) ?? false }));
+      setLegacyRows(nextLegacyRows);
+    }
+
     setOverrides((prev) => {
-      const filtered = prev.filter((o) => o.permission_key !== key);
-      if (nextAllowed === baseAllowed) {
-        return filtered;
+      let next = prev.filter((o) => o.permission_key !== key);
+      const withoutOverride = resolveEffectivePermissions({
+        role: user.role,
+        isActive: true,
+        legacyModules: nextLegacyRows,
+        overrides: next,
+      });
+      if ((withoutOverride.get(key)?.allowed ?? false) !== nextAllowed) {
+        next = [...next, { permission_key: key, effect: nextAllowed ? 'allow' : 'deny' }];
       }
-      return [...filtered, { permission_key: key, effect: nextAllowed ? 'allow' : 'deny' }];
+      if (key === 'finance.tax' && !(effective?.get('module.finance')?.allowed ?? false)) {
+        next = next.filter((o) => o.permission_key !== 'module.tax-compliance');
+        const modBase = resolveEffectivePermissions({
+          role: user.role,
+          isActive: true,
+          legacyModules: nextLegacyRows,
+          overrides: next,
+        });
+        if ((modBase.get('module.tax-compliance')?.allowed ?? false) !== nextAllowed) {
+          next = [...next, { permission_key: 'module.tax-compliance', effect: nextAllowed ? 'allow' : 'deny' }];
+        }
+      }
+      return next;
     });
   };
 

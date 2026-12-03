@@ -50,6 +50,7 @@ export default function BankLedger({ selectedBank: propSelectedBank }: BankLedge
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
   const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [selectedEntry, setSelectedEntry] = useState<any | null>(null);
   const [showDetailModal, setShowDetailModal] = useState(false);
   const [, setExpenseDocuments] = useState<string[]>([]);
@@ -73,10 +74,10 @@ export default function BankLedger({ selectedBank: propSelectedBank }: BankLedge
   }, [propSelectedBank]);
 
   useEffect(() => {
-    if (selectedBank) {
+    if (selectedBank && banks.length > 0) {
       loadLedgerEntries();
     }
-  }, [selectedBank, globalDateRange.startDate, globalDateRange.endDate]);
+  }, [selectedBank, banks, globalDateRange.startDate, globalDateRange.endDate]);
 
   useErpSyncListener(
     ['bank_transactions', 'vouchers', 'expenses', 'petty_cash', 'sales_invoices'],
@@ -131,6 +132,7 @@ export default function BankLedger({ selectedBank: propSelectedBank }: BankLedge
     if (!selectedBank) return;
 
     setLoading(true);
+    setLoadError(null);
     try {
       const selectedBankData = banks.find(b => b.id === selectedBank);
       const storedOpeningBalance = selectedBankData?.opening_balance || 0;
@@ -141,12 +143,13 @@ export default function BankLedger({ selectedBank: propSelectedBank }: BankLedge
 
       // Get all bank statement lines before filter start date (from opening balance date onwards)
       if (globalDateRange.startDate > openingBalanceDate) {
-        const { data: priorLines } = await supabase
+        const { data: priorLines, error: priorError } = await supabase
           .from('bank_statement_lines')
           .select('debit_amount, credit_amount')
           .eq('bank_account_id', selectedBank)
           .gte('transaction_date', openingBalanceDate)
           .lt('transaction_date', globalDateRange.startDate);
+        if (priorError) throw priorError;
 
         if (priorLines) {
           priorLines.forEach(line => {
@@ -181,13 +184,14 @@ export default function BankLedger({ selectedBank: propSelectedBank }: BankLedge
       const endDateStr = endDatePlusOne.toISOString().split('T')[0];
 
       // Get bank statement lines (source of truth for Bank Ledger)
-      const { data: rawBankLines } = await supabase
+      const { data: rawBankLines, error: bankLinesError } = await supabase
         .from('bank_statement_lines')
         .select('id, transaction_hash, transaction_date, description, reference, debit_amount, credit_amount, matched_expense_id, matched_receipt_id, matched_payment_id, matched_entry_id, notes')
         .eq('bank_account_id', selectedBank)
         .gte('transaction_date', globalDateRange.startDate)
         .lt('transaction_date', endDateStr)
         .order('transaction_date');
+      if (bankLinesError) throw bankLinesError;
 
       // bank_statement_lines has primary key id. Ensure distinct lines by id so legitimate
       // repeated transactions (e.g. identical salary payments or fees) are never collapsed.
@@ -233,12 +237,12 @@ export default function BankLedger({ selectedBank: propSelectedBank }: BankLedge
         : [];
       const allocationRows = allocations || [];
       const allocationJournalIds = Array.from(new Set(allocationRows.map((a: any) => a.journal_entry_id).filter(Boolean)));
-      const linkedBankLines = allocationJournalIds.length
+      const linkedBankLines = allocationJournalIds.length && selectedBankData?.coa_id
         ? await fetchInBatches<any>(
             allocationJournalIds,
             batch => supabase.from('journal_entry_lines')
               .select('journal_entry_id, debit, credit, transaction_debit, transaction_credit')
-              .eq('account_id', selectedBankData?.coa_id || '')
+              .eq('account_id', selectedBankData.coa_id!)
               .in('journal_entry_id', batch)
           )
         : [];
@@ -265,18 +269,18 @@ export default function BankLedger({ selectedBank: propSelectedBank }: BankLedge
               .then(rows => Object.fromEntries(rows.map((x: any) => [x.id, { ref: x.voucher_number, remark: x.description }])))
           : Promise.resolve({} as Record<string, { ref: string; remark?: string }>),
         allocationReceiptIds.length
-          ? fetchInBatches<any>(allocationReceiptIds, b => supabase.from('receipt_vouchers').select('id, voucher_number, notes, customers(company_name)').in('id', b))
+          ? fetchInBatches<any>(allocationReceiptIds, b => supabase.from('receipt_vouchers').select('id, voucher_number, description, customers(company_name)').in('id', b))
               .then(rows => Object.fromEntries(rows.map((x: any) => {
                 const cust = Array.isArray(x.customers) ? x.customers[0]?.company_name : x.customers?.company_name;
-                const remark = x.notes?.trim() || (cust ? `Customer payment – ${cust}` : '');
+                const remark = x.description?.trim() || (cust ? `Customer payment – ${cust}` : '');
                 return [x.id, { ref: x.voucher_number, remark }];
               })))
           : Promise.resolve({} as Record<string, { ref: string; remark?: string }>),
         allocationPaymentIds.length
-          ? fetchInBatches<any>(allocationPaymentIds, b => supabase.from('payment_vouchers').select('id, voucher_number, notes, suppliers(company_name)').in('id', b))
+          ? fetchInBatches<any>(allocationPaymentIds, b => supabase.from('payment_vouchers').select('id, voucher_number, description, suppliers(company_name)').in('id', b))
               .then(rows => Object.fromEntries(rows.map((x: any) => {
                 const sup = Array.isArray(x.suppliers) ? x.suppliers[0]?.company_name : x.suppliers?.company_name;
-                const remark = x.notes?.trim() || (sup ? `Supplier payment – ${sup}` : '');
+                const remark = x.description?.trim() || (sup ? `Supplier payment – ${sup}` : '');
                 return [x.id, { ref: x.voucher_number, remark }];
               })))
           : Promise.resolve({} as Record<string, { ref: string; remark?: string }>),
@@ -285,8 +289,8 @@ export default function BankLedger({ selectedBank: propSelectedBank }: BankLedge
               .then(rows => Object.fromEntries(rows.map((x: any) => [x.id, { ref: x.reference_number || x.entry_number, remark: x.description }])))
           : Promise.resolve({} as Record<string, { ref: string; remark?: string }>),
         allocationFundIds.length
-          ? fetchInBatches<any>(allocationFundIds, b => supabase.from('fund_transfers').select('id, transfer_number, notes').in('id', b))
-              .then(rows => Object.fromEntries(rows.map((x: any) => [x.id, { ref: x.transfer_number, remark: x.notes?.trim() || 'Fund transfer' }])))
+          ? fetchInBatches<any>(allocationFundIds, b => supabase.from('fund_transfers').select('id, transfer_number, description').in('id', b))
+              .then(rows => Object.fromEntries(rows.map((x: any) => [x.id, { ref: x.transfer_number, remark: x.description?.trim() || 'Fund transfer' }])))
           : Promise.resolve({} as Record<string, { ref: string; remark?: string }>),
         allocationPettyIds.length
           ? fetchInBatches<any>(allocationPettyIds, b => supabase.from('petty_cash_transactions').select('id, transaction_number, description').in('id', b))
@@ -352,17 +356,17 @@ export default function BankLedger({ selectedBank: propSelectedBank }: BankLedge
               .then(r => Object.fromEntries((r.data || []).map((x: any) => [x.id, { ref: x.voucher_number, remark: x.description }])))
           : Promise.resolve({} as Record<string, { ref: string; remark?: string }>),
         receiptIds.length
-          ? supabase.from('receipt_vouchers').select('id, voucher_number, notes, customers(company_name)').in('id', receiptIds)
+          ? supabase.from('receipt_vouchers').select('id, voucher_number, description, customers(company_name)').in('id', receiptIds)
               .then(r => Object.fromEntries((r.data || []).map((x: any) => {
                 const cust = Array.isArray(x.customers) ? x.customers[0]?.company_name : x.customers?.company_name;
-                return [x.id, { ref: x.voucher_number, remark: x.notes?.trim() || (cust ? `Customer payment – ${cust}` : '') }];
+                return [x.id, { ref: x.voucher_number, remark: x.description?.trim() || (cust ? `Customer payment – ${cust}` : '') }];
               })))
           : Promise.resolve({} as Record<string, { ref: string; remark?: string }>),
         paymentIds.length
-          ? supabase.from('payment_vouchers').select('id, voucher_number, notes, suppliers(company_name)').in('id', paymentIds)
+          ? supabase.from('payment_vouchers').select('id, voucher_number, description, suppliers(company_name)').in('id', paymentIds)
               .then(r => Object.fromEntries((r.data || []).map((x: any) => {
                 const sup = Array.isArray(x.suppliers) ? x.suppliers[0]?.company_name : x.suppliers?.company_name;
-                return [x.id, { ref: x.voucher_number, remark: x.notes?.trim() || (sup ? `Supplier payment – ${sup}` : '') }];
+                return [x.id, { ref: x.voucher_number, remark: x.description?.trim() || (sup ? `Supplier payment – ${sup}` : '') }];
               })))
           : Promise.resolve({} as Record<string, { ref: string; remark?: string }>),
         entryIds.length
@@ -422,8 +426,10 @@ export default function BankLedger({ selectedBank: propSelectedBank }: BankLedge
       });
 
       setLedgerEntries(ledger);
-    } catch (err) {
+    } catch (err: any) {
       console.error('Error loading ledger:', err);
+      setLoadError(err?.message || 'Failed to load bank ledger transactions');
+      setLedgerEntries([]);
     } finally {
       setLoading(false);
     }
@@ -738,6 +744,12 @@ export default function BankLedger({ selectedBank: propSelectedBank }: BankLedge
                 {loading ? (
                   <tr>
                     <td colSpan={6} className="px-3 py-8 text-center text-xs text-gray-500">Loading entries...</td>
+                  </tr>
+                ) : loadError ? (
+                  <tr>
+                    <td colSpan={6} className="px-3 py-8 text-center text-xs text-red-600 font-medium">
+                      Failed to load bank transactions: {loadError}
+                    </td>
                   </tr>
                 ) : visibleLedgerEntries.length === 0 ? (
                   <tr>

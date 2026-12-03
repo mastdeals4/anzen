@@ -46,6 +46,8 @@ interface OrderItem {
   item_delivery_date?: string;
   notes?: string;
   quoted_usd_unit_price?: number | null;
+  crm_inquiry_id?: string | null;
+  crm_inquiry_item_id?: string | null;
 }
 
 interface SalesOrder {
@@ -97,6 +99,19 @@ interface SalesOrderFormProps {
     commercial_usd_to_idr_rate?: number | null;
     customer_po_number?: string;
     inquiry_id?: string;
+    inquiry_item_id?: string;
+    inquiry_items?: Array<{
+      inquiry_id: string;
+      inquiry_item_id?: string | null;
+      product_id?: string;
+      product_name?: string;
+      make_name?: string | null;
+      make_id?: string | null;
+      quantity?: number;
+      unit_price?: number;
+      quoted_usd_unit_price?: number | null;
+      expected_delivery_date?: string;
+    }>;
   };
   onSuccess: () => void;
   onCancel: () => void;
@@ -203,35 +218,71 @@ export default function SalesOrderForm({ existingOrder, prefill, onSuccess, onCa
         currency: prefill.currency || 'IDR',
         commercial_usd_to_idr_rate: prefill.commercial_usd_to_idr_rate ?? null,
       }));
-      const resolvedProductId = prefill.product_id || products.find(product => product.product_name.toLowerCase() === (prefill.product_name || '').toLowerCase())?.id;
-      if (resolvedProductId) {
-        const quantity = Number(prefill.quantity) || 1;
-        const unitPrice = Number(prefill.unit_price) || 0;
-        fetchProductMakes(resolvedProductId).then(makes => {
-          let resolvedMakeId = prefill.make_id || null;
-          if (!resolvedMakeId && prefill.make_name) {
-            const matched = makes.find(m => (m.supplier_name || '').toLowerCase() === prefill.make_name!.toLowerCase());
-            if (matched) resolvedMakeId = matched.id;
-          }
-          if (!resolvedMakeId && makes.length === 1) {
-            resolvedMakeId = makes[0].id;
-          }
-          setItems([{
-            product_id: resolvedProductId,
-            make_id: resolvedMakeId,
-            quantity,
-            unit_price: unitPrice,
+      if (Array.isArray(prefill.inquiry_items) && prefill.inquiry_items.length > 0) {
+        const mappedPrefillItems: OrderItem[] = prefill.inquiry_items.map((pi) => {
+          const pid =
+            pi.product_id ||
+            products.find((p) => p.product_name.toLowerCase() === (pi.product_name || '').toLowerCase())?.id ||
+            '';
+          const qty = Number(pi.quantity) || 1;
+          const up = Number(pi.unit_price) || 0;
+          return {
+            product_id: pid,
+            make_id: pi.make_id || null,
+            quantity: qty,
+            unit_price: up,
             discount_percent: 0,
             discount_amount: 0,
             tax_percent: 0,
             tax_amount: 0,
-            line_total: quantity * unitPrice,
-            item_delivery_date: prefill.expected_delivery_date || '',
+            line_total: qty * up,
+            item_delivery_date: pi.expected_delivery_date || prefill.expected_delivery_date || '',
             notes: '',
-            quoted_usd_unit_price: prefill.quoted_usd_unit_price ?? null
-          }]);
+            quoted_usd_unit_price: pi.quoted_usd_unit_price ?? null,
+            crm_inquiry_id: pi.inquiry_id,
+            crm_inquiry_item_id: pi.inquiry_item_id ?? null,
+          };
         });
-        fetchStockInfo(resolvedProductId);
+        setItems(mappedPrefillItems);
+        mappedPrefillItems.forEach((it) => {
+          if (it.product_id) {
+            fetchStockInfo(it.product_id);
+            void fetchProductMakes(it.product_id);
+          }
+        });
+      } else {
+        const resolvedProductId = prefill.product_id || products.find(product => product.product_name.toLowerCase() === (prefill.product_name || '').toLowerCase())?.id;
+        if (resolvedProductId) {
+          const quantity = Number(prefill.quantity) || 1;
+          const unitPrice = Number(prefill.unit_price) || 0;
+          fetchProductMakes(resolvedProductId).then(makes => {
+            let resolvedMakeId = prefill.make_id || null;
+            if (!resolvedMakeId && prefill.make_name) {
+              const matched = makes.find(m => (m.supplier_name || '').toLowerCase() === prefill.make_name!.toLowerCase());
+              if (matched) resolvedMakeId = matched.id;
+            }
+            if (!resolvedMakeId && makes.length === 1) {
+              resolvedMakeId = makes[0].id;
+            }
+            setItems([{
+              product_id: resolvedProductId,
+              make_id: resolvedMakeId,
+              quantity,
+              unit_price: unitPrice,
+              discount_percent: 0,
+              discount_amount: 0,
+              tax_percent: 0,
+              tax_amount: 0,
+              line_total: quantity * unitPrice,
+              item_delivery_date: prefill.expected_delivery_date || '',
+              notes: '',
+              quoted_usd_unit_price: prefill.quoted_usd_unit_price ?? null,
+              crm_inquiry_id: prefill.inquiry_id ?? null,
+              crm_inquiry_item_id: prefill.inquiry_item_id ?? null,
+            }]);
+          });
+          fetchStockInfo(resolvedProductId);
+        }
       }
     }
   }, [existingOrder, prefill, products]);
@@ -718,7 +769,7 @@ export default function SalesOrderForm({ existingOrder, prefill, onSuccess, onCa
 
         if (soError) throw soError;
 
-        const itemsToInsert = items.map(item => ({
+        const baseItemsToInsert = items.map(item => ({
           sales_order_id: soData.id,
           product_id: item.product_id,
           make_id: item.make_id,
@@ -734,17 +785,83 @@ export default function SalesOrderForm({ existingOrder, prefill, onSuccess, onCa
           quoted_usd_unit_price: item.quoted_usd_unit_price || null,
         }));
 
+        const itemsWithCrmLinks = items.map((item, idx) => ({
+          ...baseItemsToInsert[idx],
+          crm_inquiry_id: item.crm_inquiry_id || prefill?.inquiry_id || null,
+          crm_inquiry_item_id: item.crm_inquiry_item_id || prefill?.inquiry_item_id || null,
+        }));
+
         const { error: itemsError } = await supabase
           .from('sales_order_items')
-          .insert(itemsToInsert);
+          .insert(itemsWithCrmLinks);
 
-        if (itemsError) throw itemsError;
+        if (itemsError) {
+          if (String(itemsError.message || '').includes('crm_inquiry')) {
+            const { error: fallbackItemsError } = await supabase
+              .from('sales_order_items')
+              .insert(baseItemsToInsert);
+            if (fallbackItemsError) throw fallbackItemsError;
+          } else {
+            throw itemsError;
+          }
+        }
 
-        if (prefill?.inquiry_id) {
+        // Product-level CRM Won tracking (supports partial & multiple orders per inquiry)
+        const nowIso = new Date().toISOString();
+        const linkedItemIds = Array.from(
+          new Set(
+            items
+              .map(i => i.crm_inquiry_item_id || prefill?.inquiry_item_id)
+              .filter((v): v is string => Boolean(v))
+          )
+        );
+        const linkedInquiryIds = Array.from(
+          new Set(
+            items
+              .map(i => i.crm_inquiry_id || prefill?.inquiry_id)
+              .filter((v): v is string => Boolean(v))
+          )
+        );
+
+        if (linkedItemIds.length > 0) {
+          const { error: itemWonErr } = await supabase
+            .from('crm_inquiry_items')
+            .update({
+              quote_status: 'won',
+              status: 'won',
+              won_at: nowIso,
+              converted_to_order_id: soData.id,
+            })
+            .in('id', linkedItemIds);
+          if (itemWonErr) {
+            console.warn('Sales order saved but CRM inquiry item link could not be updated:', itemWonErr.message);
+          }
+
+          // Keep parent inquiry open if any sibling child items are still pending
+          for (const parentInqId of linkedInquiryIds) {
+            const { data: siblingItems } = await supabase
+              .from('crm_inquiry_items')
+              .select('id, quote_status, status')
+              .eq('parent_inquiry_id', parentInqId);
+
+            const hasOpenSiblings = (siblingItems || []).some(
+              (s: any) => !['won', 'lost'].includes(String(s.quote_status || s.status || '').toLowerCase())
+            );
+            const { error: parentErr } = await supabase
+              .from('crm_inquiries')
+              .update(
+                hasOpenSiblings
+                  ? { pipeline_status: 'follow_up' }
+                  : { converted_to_order: soData.id, pipeline_status: 'won', quote_status: 'won', status: 'won' }
+              )
+              .eq('id', parentInqId);
+            if (parentErr) console.warn('Parent inquiry status sync warning:', parentErr.message);
+          }
+        } else if (linkedInquiryIds.length > 0) {
           const { error: inquiryLinkError } = await supabase
             .from('crm_inquiries')
-            .update({ converted_to_order: soData.id, pipeline_status: 'won' })
-            .eq('id', prefill.inquiry_id);
+            .update({ converted_to_order: soData.id, pipeline_status: 'won', quote_status: 'won', status: 'won' })
+            .in('id', linkedInquiryIds);
           if (inquiryLinkError) console.warn('Sales order saved but CRM inquiry link could not be updated:', inquiryLinkError.message);
         }
 

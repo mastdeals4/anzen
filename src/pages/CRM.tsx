@@ -920,8 +920,12 @@ export function CRM() {
             initialTab={
               location.pathname.includes('meetings') || searchParams.get('view') === 'meetings'
                 ? 'meetings'
-                : 'todo'
+                : location.pathname.includes('todo') || searchParams.get('view') === 'todo'
+                ? 'todo'
+                : 'quotations'
             }
+            initialAgeBucket={(searchParams.get('age') as any) || 'all'}
+            initialAssignedTo={searchParams.get('sales') || 'all'}
             onOpenInquiry={handleOpenInquiry}
             onOpenCustomer={handleOpenCustomer}
             onNavigateTab={(tab) => {

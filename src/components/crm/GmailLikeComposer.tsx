@@ -21,6 +21,8 @@ import { type CompanySnapshot, FALLBACK_COMPANY } from '../../types/company';
 import { uploadOptimizedFile } from '../../services/storage/uploadOptimizationService';
 import {
   resolveInquiryReplyContext,
+  resolveCustomerQuotationFollowUpContext,
+  isAutomatedSystemAddress,
   type ReplyContextLookupReason,
   type SmartReplyCandidate,
 } from '../../utils/resolveInquiryReplyContext';
@@ -38,6 +40,7 @@ import {
 
 interface Inquiry {
   id: string;
+  inquiryItemId?: string | null;
   inquiry_number: string;
   company_name: string;
   contact_person: string | null;
@@ -94,7 +97,7 @@ interface GmailLikeComposerProps {
   onClose: () => void;
   inquiry: Inquiry;
   inquiries?: Inquiry[]; // multiple for multi-product email
-  mode?: 'price' | 'coa' | 'general' | 'india' | 'china';
+  mode?: 'price' | 'followup' | 'coa' | 'general' | 'india' | 'china';
   defaultTo?: string;   // overrides inquiry.contact_email (used by india / china mode)
   defaultCc?: string;   // pre-fills CC field (used by india mode)
   defaultBcc?: string;  // pre-fills BCC field (used by india / china mode)
@@ -152,7 +155,7 @@ function isCoaDocument(doc: CrmDoc): boolean {
   return haystack.includes('coa');
 }
 
-function inferDocumentType(fileName: string, mode: 'price' | 'coa' | 'general' | 'india' | 'china'): 'COA' | 'MSDS' | 'MHD' | 'TDS' | 'SPEC' | 'OTHER' {
+function inferDocumentType(fileName: string, mode: 'price' | 'followup' | 'coa' | 'general' | 'india' | 'china'): 'COA' | 'MSDS' | 'MHD' | 'TDS' | 'SPEC' | 'OTHER' {
   const normalized = fileName.toLowerCase();
   if (normalized.includes('coa')) return 'COA';
   if (normalized.includes('msds') || normalized.includes('sds')) return 'MSDS';
@@ -177,7 +180,7 @@ const quillFormats = ['bold', 'italic', 'underline', 'list', 'bullet', 'link'];
 function logEmailHtmlEvidence(_label: string, _html: string, _extra?: Record<string, unknown>) {
 }
 
-function buildSubject(inquiry: Inquiry, _mode: 'price' | 'coa' | 'general', replyTo?: GmailLikeComposerProps['replyTo']): string {
+function buildSubject(inquiry: Inquiry, _mode: 'price' | 'followup' | 'coa' | 'general', replyTo?: GmailLikeComposerProps['replyTo']): string {
   if (replyTo?.subject) {
     return replyTo.subject.startsWith('Re:') ? replyTo.subject : `Re: ${replyTo.subject}`;
   }
@@ -285,6 +288,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
     references?: string;
   }>({});
   const [replyLookupReason, setReplyLookupReason] = useState<ReplyContextLookupReason | null>(null);
+  const [followupResolutionError, setFollowupResolutionError] = useState<string | null>(null);
   const [confirmUnthreadedSend, setConfirmUnthreadedSend] = useState(false);
   const [ambiguousCandidates, setAmbiguousCandidates] = useState<SmartReplyCandidate[]>([]);
   const [cachedDefaultCc, setCachedDefaultCc] = useState<string[]>([]);
@@ -378,6 +382,49 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
     };
 
     const initialiseComposer = async () => {
+      setFollowupResolutionError(null);
+      if (mode === 'followup' && !replyTo) {
+        setToEmail('');
+        setCcEmail('');
+        setBccEmail('');
+        const [userName, docs, quoteOptsMap, followUpResolved] = await Promise.all([
+          loadUserInfo(),
+          loadCrmDocs(),
+          loadApprovedQuoteOptions().catch(() => ({} as Record<string, CustomerQuoteOptionInput[]>)),
+          resolveCustomerQuotationFollowUpContext({
+            inquiryId: inquiry.id,
+            selfEmails: DEFAULT_COMPANY_SELF_EMAILS,
+          }).catch(() => null),
+        ]);
+
+        if (followUpResolved?.found) {
+          setToEmail(followUpResolved.to.join(', '));
+          if (followUpResolved.cc.length > 0) {
+            setCcEmail(followUpResolved.cc.join(', '));
+            setShowCc(true);
+          }
+          if (followUpResolved.bcc.length > 0) {
+            setBccEmail(followUpResolved.bcc.join(', '));
+            setShowBcc(true);
+          }
+          setSubject(followUpResolved.subject);
+          setReplyThreadMeta({
+            threadId: followUpResolved.threadId,
+            inReplyTo: followUpResolved.inReplyTo,
+            references: followUpResolved.references,
+          });
+          setReplyLookupReason('found');
+        } else {
+          setFollowupResolutionError(
+            followUpResolved?.errorMessage ||
+              'Original customer quotation thread could not be identified confidently. Stopped — please verify recipients and original quotation before sending.'
+          );
+          setReplyLookupReason('not_found');
+        }
+        generateBody('followup', userName, docs, quoteOptsMap);
+        return;
+      }
+
       const [userName, docs, quoteOptsMap, resolvedReply, customerDefaultCc] = await Promise.all([
         loadUserInfo(),
         loadCrmDocs(),
@@ -396,7 +443,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
               selfEmails: DEFAULT_COMPANY_SELF_EMAILS,
             }).catch(() => null)
           : Promise.resolve(null),
-        !replyTo && (mode === 'price' || mode === 'coa')
+        !replyTo && (mode === 'price' || mode === 'followup' || mode === 'coa')
           ? loadCustomerDefaultCc().catch(() => [] as string[])
           : Promise.resolve([] as string[]),
       ]);
@@ -444,7 +491,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
             }).then(() => {}, () => {});
           }
         }
-      } else if (!replyTo && (mode === 'price' || mode === 'coa')) {
+      } else if (!replyTo && (mode === 'price' || mode === 'followup' || mode === 'coa')) {
         setReplyLookupReason(resolvedReply?.reason || 'not_found');
         setAmbiguousCandidates(resolvedReply?.candidates || []);
         if (customerDefaultCc.length > 0 && !defaultCc) {
@@ -483,7 +530,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
   useEffect(() => {
     if (!isOpen || !body) return;
     window.setTimeout(() => {
-      const isHtmlSurface = mode === 'price' || mode === 'india' || mode === 'china';
+      const isHtmlSurface = mode === 'price' || mode === 'followup' || mode === 'india' || mode === 'china';
       const insertedHtml = isHtmlSurface
         ? htmlPreviewRef.current?.innerHTML || ''
         : quillWrapRef.current?.querySelector('.ql-editor')?.innerHTML || '';
@@ -569,7 +616,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
       .order('created_at', { ascending: false });
     const docs = (data || []) as unknown as CrmDoc[];
     setCrmDocs(docs);
-    if (mode === 'price' || mode === 'coa' || mode === 'india' || mode === 'china') {
+    if (mode === 'price' || mode === 'followup' || mode === 'coa' || mode === 'india' || mode === 'china') {
       setSelectedCrmDocs(new Set(docs.map(doc => doc.id)));
     }
     setCrmDocsLoading(false);
@@ -586,7 +633,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
   };
 
   const generateBody = (
-    emailMode: 'price' | 'coa' | 'general' | 'india' | 'china',
+    emailMode: 'price' | 'followup' | 'coa' | 'general' | 'india' | 'china',
     userName = currentUserName,
     docs: CrmDoc[] = crmDocs,
     quoteOptsMap: Record<string, CustomerQuoteOptionInput[]> = {}
@@ -616,6 +663,20 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
       html += buildSupportingDocsHtml(docs);
       html += `<p>Please let us know if you require additional information.</p>`;
       html += signature;
+      logEmailHtmlEvidence('Generated HTML before inserting into editor', html, { mode: emailMode, inquiryIds: allInquiries.map(i => i.id) });
+      setBody(html);
+    } else if (emailMode === 'followup') {
+      const contactDisplay = escapeHtml(getDisplayContactName(inquiry.contact_person) || 'Customer');
+      let html = `<p>Yth. Bapak/Ibu ${contactDisplay},</p>`;
+      html += `<p>Semoga Bapak/Ibu dalam keadaan baik.</p>`;
+      html += `<p>Kami ingin menindaklanjuti penawaran harga yang sebelumnya telah kami kirimkan untuk produk-produk di bawah ini.</p>`;
+      html += `<p>Mohon informasinya apakah penawaran kami sudah sempat ditinjau.</p>`;
+      html += `<p>Apabila memungkinkan, kami juga ingin mengetahui perkiraan kebutuhan serta rencana waktu pembelian dari pihak Bapak/Ibu, sehingga kami dapat membantu mempersiapkan ketersediaan produk dan mendukung kebutuhan perusahaan.</p>`;
+      html += `<p>Apabila terdapat pertanyaan, klarifikasi atau penyesuaian yang diperlukan, silakan menghubungi kami.</p>`;
+      html += buildPriceTable(allInquiries, quoteOptsMap);
+      html += `<p>Kami menantikan kabar baik dari Bapak/Ibu.</p>`;
+      html += `<p>Terima kasih.</p>`;
+      html += `<p>Hormat kami,<br/><strong>SAPJ Sales Team</strong></p>`;
       logEmailHtmlEvidence('Generated HTML before inserting into editor', html, { mode: emailMode, inquiryIds: allInquiries.map(i => i.id) });
       setBody(html);
     } else if (emailMode === 'coa') {
@@ -727,7 +788,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
       const attachmentFolder = `email-attachments/${user.id}`;
       const { data: existingObjects } = await supabase.storage.from('crm-documents').list(attachmentFolder, { limit: 1000 });
       const existingStoragePaths = (existingObjects || []).map(obj => `${attachmentFolder}/${obj.name}`);
-      const normalizedDocType = mode === 'coa' ? 'coa' : mode === 'price' ? 'quotation' : mode === 'india' ? 'india_pricing' : 'attachment';
+      const normalizedDocType = mode === 'coa' ? 'coa' : (mode === 'price' || mode === 'followup') ? 'quotation' : mode === 'india' ? 'india_pricing' : 'attachment';
       const normalizedBaseKey = buildNormalizedBaseKey(inquiry.product_name || 'product', inquiry.supplier_name || inquiry.company_name || 'supplier', normalizedDocType);
 
       for (const att of attachments) {
@@ -834,7 +895,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
                 requiredSenderEmail: 'sales@avira.co.id',
                 senderEmail: 'sales@avira.co.id',
                 replyTo: 'sales@avira.co.id',
-                workflowType: mode === 'price' ? 'customer_quote' : 'crm_bulk_email',
+                workflowType: (mode === 'price' || mode === 'followup') ? 'customer_quote' : 'crm_bulk_email',
               }),
           toEmails: toList,
           cc: ccList,
@@ -964,8 +1025,8 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
         name: 'email_inquiry_links',
         run: async () => {
           if (!delivery.messageId && !delivery.threadId) return;
-          const linkType = mode === 'india' ? 'india_rfq' : mode === 'price' ? 'customer_quote' : 'generic';
-          const targets = mode === 'india' || mode === 'price' ? allInquiries : [inquiry];
+          const linkType = mode === 'india' ? 'india_rfq' : (mode === 'price' || mode === 'followup') ? 'customer_quote' : 'generic';
+          const targets = mode === 'india' || mode === 'price' || mode === 'followup' ? allInquiries : [inquiry];
           for (const inq of targets) {
             const { data: existingLinks } = await supabase
               .from('email_inquiry_links')
@@ -1023,7 +1084,10 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
       {
         name: 'crm_email_activities',
         run: async () => {
+          const seenInquiryIds = new Set<string>();
           for (const inq of allInquiries) {
+            if (seenInquiryIds.has(inq.id)) continue;
+            seenInquiryIds.add(inq.id);
             // Check if this sendAttemptId + inquiry already has a logged activity
             if (delivery.messageId) {
               const { data: existing } = await supabase
@@ -1104,7 +1168,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
           const timelineRows = allInquiries.map(inq => ({
             inquiry_id: inq.id,
             event_type: 'email_sent',
-            event_title: mode === 'price' ? 'Quotation email sent' : mode === 'coa' ? 'COA/MSDS email sent' : mode === 'india' ? 'Sent To India' : mode === 'china' ? 'Sent To China Team' : 'Email sent',
+            event_title: mode === 'price' ? 'Quotation email sent' : mode === 'followup' ? 'Follow-up reminder email sent' : mode === 'coa' ? 'COA/MSDS email sent' : mode === 'india' ? 'Sent To India' : mode === 'china' ? 'Sent To China Team' : 'Email sent',
             event_description: `Subject: ${ctx.subject}`,
             old_value: ctx.beforeWorkflowRows.find(row => row.id === inq.id)?.quote_status || 'not_sent',
             new_value: mode === 'price' ? 'sent' : null,
@@ -1122,7 +1186,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
           const activityLogRows = allInquiries.map(inq => ({
             inquiry_id: inq.id,
             activity_type: 'email_sent',
-            activity_title: mode === 'price' ? 'Quotation email sent' : mode === 'coa' ? 'COA/MSDS email sent' : mode === 'india' ? 'Sent To India' : mode === 'china' ? 'Sent To China Team' : 'Email sent',
+            activity_title: mode === 'price' ? 'Quotation email sent' : mode === 'followup' ? 'Follow-up reminder email sent' : mode === 'coa' ? 'COA/MSDS email sent' : mode === 'india' ? 'Sent To India' : mode === 'china' ? 'Sent To China Team' : 'Email sent',
             activity_description: `Subject: ${ctx.subject}`,
             activity_date: quoteSentAt,
             attachments: ctx.allAttachmentPaths.length > 0 ? ctx.allAttachmentPaths : null,
@@ -1135,7 +1199,52 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
       {
         name: 'crm_inquiries_status',
         run: async () => {
+          const seenParentIds = new Set<string>();
           for (const inq of allInquiries) {
+            // Product-level update when this row represents a specific crm_inquiry_items line
+            if (inq.inquiryItemId) {
+              if (mode === 'price') {
+                const { error: itemErr } = await supabase
+                  .from('crm_inquiry_items')
+                  .update({
+                    quote_status: 'sent',
+                    quote_sent_at: quoteSentAt,
+                    price_sent_at: quoteSentAt,
+                    status: 'price_quoted',
+                    last_contact_date: quoteSentAt,
+                  })
+                  .eq('id', inq.inquiryItemId);
+                if (itemErr) throw itemErr;
+              } else if (mode === 'followup') {
+                // Preserve original quote_sent_at / aging; record follow-up date separately
+                const { error: itemErr } = await supabase
+                  .from('crm_inquiry_items')
+                  .update({
+                    last_reminder_sent_at: quoteSentAt,
+                    last_contact_date: quoteSentAt,
+                  })
+                  .eq('id', inq.inquiryItemId);
+                if (itemErr) throw itemErr;
+              } else if (mode === 'coa' || ctx.shouldMarkCoaSent) {
+                const { error: itemErr } = await supabase
+                  .from('crm_inquiry_items')
+                  .update({ coa_sent_at: quoteSentAt })
+                  .eq('id', inq.inquiryItemId);
+                if (itemErr) throw itemErr;
+              }
+              if (!seenParentIds.has(inq.id)) {
+                seenParentIds.add(inq.id);
+                await supabase
+                  .from('crm_inquiries')
+                  .update({ last_contact_date: quoteSentAt })
+                  .eq('id', inq.id);
+              }
+              continue;
+            }
+
+            if (seenParentIds.has(inq.id)) continue;
+            seenParentIds.add(inq.id);
+
             const updateData: Record<string, unknown> = {};
             if (mode === 'price') {
               updateData.price_quoted = true;
@@ -1144,6 +1253,12 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
               updateData.price_sent_at = quoteSentAt;
               updateData.quote_status = 'sent';
               updateData.quote_sent_at = quoteSentAt;
+              updateData.last_contact_date = quoteSentAt;
+            } else if (mode === 'followup') {
+              // Preserve original quotation submission date & aging; record reminder separately
+              updateData.last_reminder_sent_at = quoteSentAt;
+              updateData.last_contact_date = quoteSentAt;
+              updateData.reminder_count = ((inq as any).reminder_count ?? 0) + 1;
             } else if (mode === 'coa') {
               updateData.coa_sent = true;
               updateData.coa_sent_date = new Date().toISOString().split('T')[0];
@@ -1307,6 +1422,8 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
   const modeLabel =
     mode === 'price'
       ? 'Send Price Quotation'
+      : mode === 'followup'
+      ? 'Send Follow-up (Quotation)'
       : mode === 'coa'
       ? 'Send COA / MSDS'
       : mode === 'india'
@@ -1341,7 +1458,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
                 {isMulti ? `${allInquiries.length} products` : inquiry.company_name}
               </span>
             )}
-            {!minimized && mode === 'price' && quoteOptionsSummary && (
+            {!minimized && (mode === 'price' || mode === 'followup') && quoteOptionsSummary && (
               <span className="shrink-0 text-[11px] px-2 py-0.5 rounded bg-indigo-600/80 text-white">
                 {quoteOptionsSummary.saved} saved / {quoteOptionsSummary.included} included in quotation
               </span>
@@ -1412,6 +1529,17 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
                 Sending from: {displaySender}
               </span>
             </div>
+
+            {/* Blocking error when original customer quotation thread cannot be verified for Follow-up */}
+            {mode === 'followup' && followupResolutionError && (
+              <div className="px-4 py-2.5 bg-red-50 border-b border-red-200 text-xs text-red-900 flex items-start gap-2">
+                <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+                <div>
+                  <div className="font-semibold">Follow-up stopped — manual review required</div>
+                  <div className="mt-0.5">{followupResolutionError}</div>
+                </div>
+              </div>
+            )}
 
             {/* Reply-All / Threading status notice & Ambiguous Conversation Picker */}
             {!replyTo && (mode === 'price' || mode === 'coa') && replyLookupReason && replyLookupReason !== 'found' && (
@@ -1659,7 +1787,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
 
             {/* Rich text body */}
             <div className="flex-1 overflow-y-auto" style={{ minHeight: fullscreen ? 300 : 220 }}>
-              {(mode === 'price' || mode === 'india') ? (
+              {(mode === 'price' || mode === 'followup' || mode === 'india') ? (
                 <div className="crm-html-composer">
                   <div
                     ref={htmlPreviewRef}
@@ -1724,6 +1852,9 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
                   isAttemptBlockedByUncertainty(sendAttempt) ||
                   !toEmail.trim() ||
                   !subject.trim() ||
+                  (mode === 'followup' && Boolean(followupResolutionError)) ||
+                  [...parseEmailRecipients(toEmail), ...parseEmailRecipients(ccEmail), ...parseEmailRecipients(bccEmail)]
+                    .some((addr) => isAutomatedSystemAddress(addr)) ||
                   (!replyTo &&
                     (mode === 'price' || mode === 'coa') &&
                     Boolean(replyLookupReason && replyLookupReason !== 'found') &&
