@@ -121,9 +121,11 @@ interface UnifiedLinkedItem {
 }
 
 export default function ImportContainers() {
-  const { user, profile } = useAuth();
+  const { user, hasPermission } = useAuth();
   const { t } = useLanguage();
-  const canViewCosting = canSeeInventoryCosting(profile?.role);
+  const canViewCosting =
+    hasPermission('sensitive.batches.purchase_price') ||
+    hasPermission('sensitive.batches.landed_cost');
   const [containers, setContainers] = useState<ImportContainer[]>([]);
   const [suppliers, setSuppliers] = useState<Supplier[]>([]);
   const [availablePIs, setAvailablePIs] = useState<SelectablePI[]>([]);
@@ -548,7 +550,21 @@ export default function ImportContainers() {
       const [{ data: expData, error: expError }, { data: pcData, error: pcError }, { data: batchData }] = await Promise.all([
         supabase.from('finance_expenses').select('id, expense_category, amount, expense_date, approval_status, description, voucher_number, invoice_number, ppn_amount, pph_amount, stamp_duty_amount, bank_charges_amount, broker_items, include_in_landed_cost, pib_bm_amount, pib_ppn_amount, pib_pph_amount').eq('import_container_id', containerId).order('expense_date', { ascending: false }),
         supabase.from('petty_cash_transactions').select('id, transaction_number, transaction_type, amount, description, transaction_date, created_at, approval_status, finance_expense_id, expense_category, include_in_landed_cost').eq('import_container_id', containerId).order('transaction_date', { ascending: false }),
-        supabase.from('batches').select('id, import_cost_allocated, cost_locked').eq('import_container_id', containerId),
+        Promise.all([
+          supabase.from('batches').select('id, cost_locked').eq('import_container_id', containerId),
+          canViewCosting ? supabase.rpc('get_batches_costing_list') : Promise.resolve({ data: null, error: null }),
+        ]).then(([bRes, cRes]) => {
+          const cMap = new Map<string, number>();
+          if (!cRes.error && Array.isArray(cRes.data)) {
+            for (const c of cRes.data as any[]) cMap.set(c.id, Number(c.import_cost_allocated) || 0);
+          }
+          return {
+            data: (bRes.data || []).map((b: any) => ({
+              ...b,
+              import_cost_allocated: canViewCosting ? (cMap.get(b.id) ?? 0) : 0,
+            })),
+          };
+        }),
       ]);
       if (expError) throw expError;
       if (pcError) throw pcError;

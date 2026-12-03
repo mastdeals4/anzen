@@ -108,7 +108,9 @@ type SortField = 'status' | 'date' | 'so_number' | 'customer' | 'amount';
 type SortDirection = 'asc' | 'desc';
 
 export default function SalesOrders() {
-  const { profile } = useAuth();
+  const { profile, hasPermission } = useAuth();
+  const canManageSO = hasPermission('action.sales_orders.manage');
+  const canCreateDC = hasPermission('action.delivery_challan.manage');
   const { navigationData, clearNavigationData, setNavigationData, setCurrentPage } = useNavigation();
   const { t } = useLanguage();
   const { dateRange } = useFinance();
@@ -1414,7 +1416,7 @@ export default function SalesOrders() {
                               <RefreshCw className="w-4 h-4" />
                             </button>
                           )}
-                          {((profile?.role === 'admin' && !['closed', 'cancelled'].includes(order.status)) ||
+                          {canManageSO && ((profile?.role === 'admin' && !['closed', 'cancelled'].includes(order.status)) ||
                             (!['delivered', 'closed', 'cancelled', 'partially_delivered', 'pending_delivery', 'approved', 'stock_reserved', 'shortage'].includes(order.status))) && (
                             <button
                               onClick={() => handleEditOrder(order)}
@@ -1424,7 +1426,7 @@ export default function SalesOrders() {
                               <Edit className="w-4 h-4" />
                             </button>
                           )}
-                          {order.status === 'draft' && (
+                          {canManageSO && order.status === 'draft' && (
                             <>
                               <button
                                 onClick={() => handleSubmitForApproval(order.id)}
@@ -1442,7 +1444,7 @@ export default function SalesOrders() {
                               </button>
                             </>
                           )}
-                          {!['cancelled', 'closed', 'delivered', 'rejected'].includes(order.status) &&
+                          {canManageSO && !['cancelled', 'closed', 'delivered', 'rejected'].includes(order.status) &&
                             activeTab === 'active' &&
                             (!['approved', 'stock_reserved', 'shortage', 'pending_delivery'].includes(order.status) || profile?.role === 'admin') && (
                             <button
@@ -1453,7 +1455,7 @@ export default function SalesOrders() {
                               <XCircle className="w-4 h-4" />
                             </button>
                           )}
-                          {['approved', 'stock_reserved', 'pending_delivery', 'partially_delivered'].includes(order.status)
+                          {canCreateDC && ['approved', 'stock_reserved', 'pending_delivery', 'partially_delivered'].includes(order.status)
                             && !approvedDeliverySoIds.has(order.id) && (
                             <button
                               onClick={() => {
@@ -1466,7 +1468,7 @@ export default function SalesOrders() {
                               <Truck className="w-4 h-4" />
                             </button>
                           )}
-                          {activeTab === 'active' && ['admin', 'sales'].includes(profile?.role || '') && ['delivered', 'cancelled'].includes(order.status) && (
+                          {canManageSO && activeTab === 'active' && ['admin', 'sales'].includes(profile?.role || '') && ['delivered', 'cancelled'].includes(order.status) && (
                             <button
                               onClick={() => {
                                 setOrderToArchive(order.id);
@@ -1478,7 +1480,7 @@ export default function SalesOrders() {
                               <FileText className="w-4 h-4" />
                             </button>
                           )}
-                          {activeTab === 'archived' && ['admin', 'sales'].includes(profile?.role || '') && (
+                          {canManageSO && activeTab === 'archived' && ['admin', 'sales'].includes(profile?.role || '') && (
                             <button
                               onClick={() => handleUnarchiveOrder(order.id)}
                               className="text-green-600 hover:text-green-800"

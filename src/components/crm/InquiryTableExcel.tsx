@@ -188,18 +188,17 @@ export function InquiryTableExcel({
   onOperationalFilterChange,
   actionsPortalContainer,
 }: InquiryTableProps) {
-  const { profile } = useAuth();
+  const { profile, hasPermission } = useAuth();
   const { t } = useLanguage();
-  // Role-based pricing masks: P.Price is admin/manager only; O.Price is
-  // admin/manager always, sales only when price_ready=true; warehouse / auditor
-  // never see either.
-  const canSeePPrice = canSeeInternalPricing(profile?.role, profile?.id);
-  const canViewAltSources = canViewAlternativeSources(profile?.role, profile?.id);
+  // Role-based + individual permission masks: P.Price is admin/manager or explicit override;
+  // O.Price is visible when final_quote is granted; warehouse / auditor restricted unless overridden.
+  const canSeePPrice = hasPermission('sensitive.crm.internal_pricing');
+  const canViewAltSources = hasPermission('sensitive.crm.alternative_sources');
   const isSalesRole = profile?.role === 'sales';
-  const isInternalRestrictedRole = profile?.role === 'warehouse' || profile?.role === 'auditor_ca';
-  // Header visibility of O.Price column. Sales sees the column (cells masked per-row);
-  // warehouse / auditor never see it.
-  const canSeeQuoteColumn = !isInternalRestrictedRole;
+  const canSeeFinalQuoteCol = hasPermission('sensitive.crm.final_quote');
+  const isInternalRestrictedRole = !canSeeFinalQuoteCol && (profile?.role === 'warehouse' || profile?.role === 'auditor_ca');
+  // Header visibility of O.Price column.
+  const canSeeQuoteColumn = canSeeFinalQuoteCol || !isInternalRestrictedRole;
   const [selectedRows, setSelectedRows] = useState<Set<string>>(new Set());
   const [filters, setFilters] = useState<ColumnFilter[]>([]);
   const [productSearch, setProductSearch] = useState('');

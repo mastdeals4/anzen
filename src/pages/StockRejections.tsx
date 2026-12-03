@@ -122,13 +122,20 @@ export default function StockRejections() {
   };
 
   const fetchBatchesForProduct = async (productId: string) => {
-    const { data } = await supabase
-      .from('batches')
-      .select('id, batch_number, current_stock, import_price')
-      .eq('product_id', productId)
-      .gt('current_stock', 0)
-      .order('batch_number');
-    setBatches(data || []);
+    const [{ data }, costingRes] = await Promise.all([
+      supabase
+        .from('batches')
+        .select('id, batch_number, current_stock')
+        .eq('product_id', productId)
+        .gt('current_stock', 0)
+        .order('batch_number'),
+      supabase.rpc('get_batches_costing_list'),
+    ]);
+    const costingMap = new Map<string, number>();
+    if (!costingRes.error && Array.isArray(costingRes.data)) {
+      for (const c of costingRes.data as any[]) costingMap.set(c.id, Number(c.import_price) || 0);
+    }
+    setBatches((data || []).map((b: any) => ({ ...b, import_price: costingMap.get(b.id) ?? 0 })));
   };
 
   const filterRejections = () => {

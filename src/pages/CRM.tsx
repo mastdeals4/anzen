@@ -96,7 +96,7 @@ class CrmErrorBoundary extends Component<
 }
 
 export function CRM() {
-  const { profile } = useAuth();
+  const { profile, hasPermission, canAccessPage } = useAuth();
   const { t } = useLanguage();
   const { navigationData, clearNavigationData } = useNavigation();
   const location = useLocation();
@@ -777,7 +777,21 @@ export function CRM() {
     }
   };
 
-  const canManage = profile?.role === 'admin' || profile?.role === 'sales';
+  const canManage =
+    hasPermission('action.crm.create_inquiry') ||
+    hasPermission('action.crm.edit_inquiry') ||
+    profile?.role === 'admin' ||
+    profile?.role === 'sales';
+
+  if (!canAccessPage('crm')) {
+    return (
+      <Layout>
+        <div className="p-8 text-center text-gray-600">
+          You do not have permission to access CRM.
+        </div>
+      </Layout>
+    );
+  }
 
   return (
     <Layout>

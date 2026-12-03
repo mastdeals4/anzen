@@ -1,6 +1,7 @@
 import { lazy, Suspense } from 'react';
 import { BrowserRouter, useLocation, Navigate } from 'react-router-dom';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
+import { INTERNAL_PRICING_PAGES } from './utils/permissions';
 import { LanguageProvider } from './contexts/LanguageContext';
 import { NavigationProvider, useNavigation } from './contexts/NavigationContext';
 import { FinanceProvider } from './contexts/FinanceContext';
@@ -53,7 +54,7 @@ function LoadingFallback() {
 }
 
 function AppContent() {
-  const { user, profile, loading, accessibleModules } = useAuth();
+  const { user, profile, loading, canAccessPage } = useAuth();
   const { currentPage } = useNavigation();
   const location = useLocation();
 
@@ -85,15 +86,32 @@ function AppContent() {
     return <Navigate to="/dashboard" replace />;
   }
 
-  const pricingPages = new Set(['price-requests', 'pricing-desk', 'pricing-ledger', 'pricing-parser-review', 'pricing-dashboard', 'pricing-worksheet', 'sourcing-outbox']);
-  if (pricingPages.has(currentPage)) {
-    const hasModuleAccess = accessibleModules.has(currentPage);
-    // Internal-only pricing pages — admin/manager only. Sales must never see these.
-    const internalPages = new Set(['pricing-desk', 'pricing-worksheet', 'sourcing-outbox', 'pricing-ledger', 'price-requests', 'pricing-parser-review']);
-    const hasInternalRole = !internalPages.has(currentPage) || profile.role === 'admin' || profile.role === 'manager';
-    if (!hasModuleAccess || !hasInternalRole) {
-      return <Navigate to="/dashboard" replace />;
-    }
+  if (INTERNAL_PRICING_PAGES.has(currentPage) && !canAccessPage(currentPage)) {
+    return <Navigate to="/dashboard" replace />;
+  }
+
+  const hasRouteAccess = canAccessPage(currentPage);
+
+  if (!hasRouteAccess) {
+    return (
+      <div className="min-h-screen bg-gray-50 flex items-center justify-center p-6">
+        <div className="max-w-md w-full bg-white border border-gray-200 rounded-xl shadow-sm p-6 text-center space-y-3">
+          <div className="w-12 h-12 rounded-full bg-rose-50 text-rose-600 flex items-center justify-center mx-auto text-lg font-bold">
+            !
+          </div>
+          <h1 className="text-lg font-semibold text-gray-900">Access Restricted</h1>
+          <p className="text-sm text-gray-600">
+            You do not have permission to access <span className="font-mono text-xs bg-gray-100 px-1.5 py-0.5 rounded">{currentPage}</span>. Contact an administrator if you need access.
+          </p>
+          <a
+            href="/dashboard"
+            className="inline-block px-4 py-2 bg-blue-600 text-white text-sm font-medium rounded-lg hover:bg-blue-700 transition"
+          >
+            Return to Dashboard
+          </a>
+        </div>
+      </div>
+    );
   }
 
   const renderPage = () => {

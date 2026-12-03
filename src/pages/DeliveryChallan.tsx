@@ -148,7 +148,7 @@ const isExpired = (expiryDate: string | null): boolean => {
 };
 
 export function DeliveryChallan() {
-  const { profile } = useAuth();
+  const { profile, hasPermission } = useAuth();
   const { t } = useLanguage();
   const { navigationData, clearNavigationData, setCurrentPage, setNavigationData } = useNavigation();
   const { dateRange } = useFinance();
@@ -1763,7 +1763,7 @@ export function DeliveryChallan() {
     },
   ];
 
-  const canManage = profile?.role === 'admin' || profile?.role === 'accounts' || profile?.role === 'sales' || profile?.role === 'warehouse';
+  const canManage = hasPermission('action.delivery_challan.manage');
 
   const stats = {
     total: challans.length,

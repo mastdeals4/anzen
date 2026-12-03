@@ -1,12 +1,22 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
 import { User } from '@supabase/supabase-js';
 import { supabase, UserProfile } from '../lib/supabase';
-import { resolveAccessibleModules } from '../utils/permissions';
+import {
+  resolveAccessibleModules,
+  resolveEffectivePermissions,
+  hasEffectivePermission,
+  canAccessAppPage,
+  type PermissionOverrideRow,
+  type ResolvedPermissionEntry,
+} from '../utils/permissions';
 
 interface AuthContextType {
   user: User | null;
   profile: UserProfile | null;
   accessibleModules: Set<string>;
+  effectivePermissions: Map<string, ResolvedPermissionEntry>;
+  hasPermission: (permissionKey: string) => boolean;
+  canAccessPage: (pageId: string) => boolean;
   loading: boolean;
   signIn: (email: string, password: string) => Promise<void>;
   signUp: (email: string, password: string, fullName: string, role: string) => Promise<void>;
@@ -71,6 +81,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<UserProfile | null>(null);
   const [accessibleModules, setAccessibleModules] = useState<Set<string>>(new Set());
+  const [effectivePermissions, setEffectivePermissions] = useState<Map<string, ResolvedPermissionEntry>>(new Map());
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -90,6 +101,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       } else {
         setProfile(null);
         setAccessibleModules(new Set());
+        setEffectivePermissions(new Map());
         setLoading(false);
       }
     });
@@ -121,22 +133,47 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const loadProfileAndPermissions = async (userId: string) => {
     try {
-      const [profileResult, permissionsResult] = await Promise.all([
+      const [profileResult, permissionsResult, overridesResult] = await Promise.all([
         supabase.from('user_profiles').select('*').eq('id', userId).maybeSingle(),
         supabase.from('user_permissions').select('module, can_access').eq('user_id', userId),
+        supabase.from('user_permission_overrides').select('permission_key, effect').eq('user_id', userId),
       ]);
 
       if (profileResult.error) throw profileResult.error;
 
       const profileData = profileResult.data as UserProfile | null;
+      if (profileData && profileData.is_active === false) {
+        setProfile(null);
+        setAccessibleModules(new Set());
+        setEffectivePermissions(new Map());
+        await supabase.auth.signOut();
+        return;
+      }
       setProfile(profileData);
 
       if (profileData) {
-        const modules = resolveAccessibleModules(
-          profileData.role,
-          permissionsResult.data ?? null
-        );
-        setAccessibleModules(modules);
+        const legacyRows = permissionsResult.data ?? null;
+        const overrideRows = !overridesResult.error
+          ? ((overridesResult.data ?? []) as PermissionOverrideRow[])
+          : null;
+        const resolved = resolveEffectivePermissions({
+          role: profileData.role,
+          isActive: profileData.is_active,
+          legacyModules: legacyRows,
+          overrides: overrideRows,
+        });
+        setEffectivePermissions(resolved);
+
+        // Compute accessibleModules from resolved map (honoring explicit overrides + legacy rows)
+        const mods = resolveAccessibleModules(profileData.role, legacyRows);
+        for (const [k, entry] of resolved.entries()) {
+          if (k.startsWith('module.')) {
+            const modId = k.slice('module.'.length);
+            if (entry.allowed) mods.add(modId);
+            else mods.delete(modId);
+          }
+        }
+        setAccessibleModules(mods);
       }
     } catch (error) {
       console.error('Error loading profile:', error);
@@ -144,6 +181,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setLoading(false);
     }
   };
+
+  const hasPermission = (permissionKey: string) =>
+    hasEffectivePermission(effectivePermissions, permissionKey, false);
 
   const refreshPermissions = async () => {
     if (!user) return;
@@ -250,8 +290,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     }
   };
 
+  const canAccessPage = (pageId: string): boolean => {
+    if (!profile || profile.is_active === false) return false;
+    return canAccessAppPage(effectivePermissions, true, pageId);
+  };
+
   return (
-    <AuthContext.Provider value={{ user, profile, accessibleModules, loading, signIn, signUp, signOut, refreshPermissions }}>
+    <AuthContext.Provider value={{ user, profile, accessibleModules, effectivePermissions, hasPermission, canAccessPage, loading, signIn, signUp, signOut, refreshPermissions }}>
       {children}
     </AuthContext.Provider>
   );

@@ -147,13 +147,22 @@ export function FXBusinessDashboard({
             .order('id', { ascending: true })
             .range(from, to)
         ),
-        fetchAllPages<any>((from, to) =>
-          supabase
-            .from('batches')
-            .select('id, batch_number, import_quantity, import_price_usd, purchase_invoice_id')
-            .order('id', { ascending: true })
-            .range(from, to)
-        ),
+        Promise.all([
+          fetchAllPages<any>((from, to) =>
+            supabase
+              .from('batches')
+              .select('id, batch_number, import_quantity, purchase_invoice_id')
+              .order('id', { ascending: true })
+              .range(from, to)
+          ),
+          supabase.rpc('get_batches_costing_list'),
+        ]).then(([rows, costingRes]) => {
+          const map = new Map<string, number | null>();
+          if (!costingRes.error && Array.isArray(costingRes.data)) {
+            for (const c of costingRes.data as any[]) map.set(c.id, c.import_price_usd ?? null);
+          }
+          return rows.map((r: any) => ({ ...r, import_price_usd: map.get(r.id) ?? null }));
+        }),
         fetchAllPages<any>((from, to) =>
           supabase
             .from('purchase_invoices')

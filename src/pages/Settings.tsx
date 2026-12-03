@@ -66,13 +66,14 @@ interface UserProfile {
 
 export function Settings() {
   const { t } = useLanguage();
-  const { profile } = useAuth();
+  const { profile, hasPermission, canAccessPage } = useAuth();
 
   const getDefaultTab = () => {
     if (profile?.role === 'sales') return 'gmail';
     if (profile?.role === 'warehouse') return 'suppliers';
     if (profile?.role === 'accounts') return 'company';
-    return 'company';
+    if (profile?.role === 'admin') return 'company';
+    return 'about';
   };
 
   const [activeTab, setActiveTab] = useState<'company' | 'users' | 'suppliers' | 'system' | 'financial' | 'gmail' | 'crm' | 'templates' | 'extract' | 'about'>(getDefaultTab());
@@ -605,12 +606,12 @@ export function Settings() {
     setConfirmStep(0);
   };
 
-  const isAdmin = profile?.role === 'admin';
+  const isAdmin = profile?.role === 'admin' || hasPermission('action.settings.users');
   const isSales = profile?.role === 'sales';
   const isAccountant = profile?.role === 'accounts';
   const isWarehouse = profile?.role === 'warehouse';
 
-  if (!isAdmin && !isSales && !isAccountant && !isWarehouse) {
+  if (!canAccessPage('settings')) {
     return (
       <Layout>
         <div className="text-center py-12">
@@ -814,22 +815,22 @@ export function Settings() {
           </div>
 
           <div className="p-6">
-            {activeTab === 'gmail' && (
+            {activeTab === 'gmail' && (isAdmin || isSales) && (
               <div className="space-y-6">
                 <GmailSettings />
                 <GmailVisibilityPanel />
               </div>
             )}
 
-            {activeTab === 'crm' && (
+            {activeTab === 'crm' && (isAdmin || isSales) && (
               <CrmEmailRecipientSettings />
             )}
 
-            {activeTab === 'templates' && (
+            {activeTab === 'templates' && (isAdmin || isSales) && (
               <EmailTemplates />
             )}
 
-            {activeTab === 'extract' && (
+            {activeTab === 'extract' && (isAdmin || isSales) && (
               <ExtractData />
             )}
 
@@ -837,11 +838,11 @@ export function Settings() {
               <AboutSystem />
             )}
 
-            {activeTab === 'suppliers' && (
+            {activeTab === 'suppliers' && (isAdmin || isAccountant || isSales || isWarehouse) && (
               <SuppliersManager />
             )}
 
-            {activeTab === 'company' && (<>
+            {activeTab === 'company' && (isAdmin || isAccountant) && (<>
               <form onSubmit={handleSaveCompany} className="space-y-6">
                 <div>
                   <h3 className="text-lg font-semibold mb-4 flex items-center gap-2">
@@ -1115,11 +1116,11 @@ export function Settings() {
               )}
             </>)}
 
-            {activeTab === 'users' && (
+            {activeTab === 'users' && isAdmin && (
               <UserManagement users={users} onRefresh={loadUsers} />
             )}
 
-            {activeTab === 'financial' && (
+            {activeTab === 'financial' && isAdmin && (
               <form onSubmit={handleSaveFinancial} className="space-y-6">
                 <div>
                   <h3 className="text-lg font-semibold mb-4 flex items-center gap-2">
@@ -1198,7 +1199,7 @@ export function Settings() {
               </form>
             )}
 
-            {activeTab === 'system' && (
+            {activeTab === 'system' && isAdmin && (
               <form onSubmit={handleSaveSystem} className="space-y-6">
                 <div>
                   <h3 className="text-lg font-semibold mb-4 flex items-center gap-2">

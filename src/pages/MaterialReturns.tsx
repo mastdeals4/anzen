@@ -100,7 +100,7 @@ interface SalesInvoice {
 
 export default function MaterialReturns() {
   const navigate = useNavigate();
-  const { user, profile } = useAuth();
+  const { user, profile, hasPermission } = useAuth();
   const { t } = useLanguage();
   const { setCurrentPage } = useNavigation();
   const [returns, setReturns] = useState<MaterialReturn[]>([]);
@@ -649,7 +649,7 @@ export default function MaterialReturns() {
     setEditingReturnId(null);
   };
 
-  const canManage = profile?.role === 'admin' || profile?.role === 'sales' || profile?.role === 'manager';
+  const canManage = hasPermission('action.sales.manage') || hasPermission('action.delivery_challan.manage');
   const isManager = profile?.role === 'admin' || profile?.role === 'manager';
 
   const columns = [

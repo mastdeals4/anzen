@@ -67,7 +67,8 @@ interface ProductDocument extends SourceDocument {
 
 export function Products() {
   const { t } = useLanguage();
-  const { profile } = useAuth();
+  const { profile, hasPermission } = useAuth();
+  const canManageProducts = hasPermission('action.products.manage');
   const [products, setProducts] = useState<Product[]>([]);
   const [loading, setLoading] = useState(true);
   const [modalOpen, setModalOpen] = useState(false);
@@ -715,23 +716,25 @@ export function Products() {
             <h1 className="text-lg sm:text-xl font-bold text-gray-900 tracking-tight">{t('products.title')}</h1>
             <p className="text-xs text-gray-500 mt-0.5">Manage your product catalog with packaging details</p>
           </div>
-          <button
-            onClick={() => {
-              resetForm();
-              setModalOpen(true);
-            }}
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 text-white rounded-lg text-xs font-semibold hover:bg-blue-700 shadow-xs transition"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            {t('products.addProduct')}
-          </button>
+          {canManageProducts && (
+            <button
+              onClick={() => {
+                resetForm();
+                setModalOpen(true);
+              }}
+              className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 text-white rounded-lg text-xs font-semibold hover:bg-blue-700 shadow-xs transition"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              {t('products.addProduct')}
+            </button>
+          )}
         </div>
 
         <DataTable
           data={products}
           columns={columns}
           loading={loading}
-          actions={(product) => (
+          actions={canManageProducts ? (product) => (
             <div className="flex items-center gap-2">
               <button
                 onClick={() => handleEdit(product)}
@@ -746,7 +749,7 @@ export function Products() {
                 <Trash2 className="w-4 h-4" />
               </button>
             </div>
-          )}
+          ) : undefined}
         />
       </div>
 

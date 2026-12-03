@@ -118,8 +118,15 @@ interface PendingInward {
 
 export function Batches() {
   const { t } = useLanguage();
-  const { profile } = useAuth();
-  const canViewCosting = canSeeInventoryCosting(profile?.role);
+  const { profile, hasPermission } = useAuth();
+  const canViewPurchasePrice = hasPermission('sensitive.batches.purchase_price');
+  const canViewLandedCost = hasPermission('sensitive.batches.landed_cost');
+  const canViewCosting = canViewPurchasePrice || canViewLandedCost;
+  const canEditBmDuty = hasPermission('sensitive.batches.edit_bm_duty');
+  const canEditNdpbm = hasPermission('sensitive.batches.edit_ndpbm');
+  const canCreateBatch = hasPermission('action.batches.create');
+  const canEditBatch = hasPermission('action.batches.edit');
+  const canDeleteBatch = hasPermission('action.batches.delete');
   const [batches, setBatches] = useState<Batch[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [productMakes, setProductMakes] = useState<Array<{ id: string; supplier_name: string | null; grade: string | null }>>([]);
@@ -185,7 +192,7 @@ export function Batches() {
     loadImportContainers();
     loadCompanySettings();
     loadPendingInwards();
-  }, [canViewCosting]);
+  }, [canViewCosting, canEditBmDuty, canEditNdpbm]);
 
   useErpSyncListener(
     ['inventory', 'sales_orders', 'delivery_challans', 'material_returns', 'purchases'],
@@ -349,23 +356,24 @@ export function Batches() {
 
   const loadBatches = async () => {
     try {
-      const batchColumns = canViewCosting
-        ? '*'
-        : `
-          id,
-          batch_number,
-          product_id,
-          make_id,
-          import_date,
-          import_quantity,
-          current_stock,
-          reserved_stock,
-          packaging_details,
-          expiry_date,
-          is_active,
-          import_container_id,
-          cost_locked
-        `;
+      const batchColumns = `
+        id,
+        batch_number,
+        product_id,
+        make_id,
+        import_date,
+        import_quantity,
+        current_stock,
+        reserved_stock,
+        packaging_details,
+        per_pack_weight,
+        pack_type,
+        expiry_date,
+        is_active,
+        import_container_id,
+        purchase_invoice_id,
+        cost_locked${(canViewCosting || canEditBmDuty) ? ',\n        duty_percent' : ''}${(canViewCosting || canEditNdpbm) ? ',\n        customs_ndpbm_rate' : ''}
+      `;
       const query = supabase
         .from('batches')
         .select(`
@@ -377,14 +385,23 @@ export function Batches() {
         `)
         .order('import_date', { ascending: false });
 
-      const [batchRes, stockSummaryRes] = await Promise.all([
+      const [batchRes, stockSummaryRes, costingRes] = await Promise.all([
         query,
         supabase
           .from('inventory_v1_stock_summary')
-          .select('product_id, total_current_stock, reserved_stock, available_quantity, shortage_quantity')
+          .select('product_id, total_current_stock, reserved_stock, available_quantity, shortage_quantity'),
+        canViewCosting
+          ? supabase.rpc('get_batches_costing_list')
+          : Promise.resolve({ data: null, error: null }),
       ]);
 
       if (batchRes.error) throw batchRes.error;
+      const costingMap = new Map<string, Record<string, any>>();
+      if (canViewCosting && !costingRes.error && Array.isArray(costingRes.data)) {
+        for (const c of costingRes.data as Array<Record<string, any>>) {
+          costingMap.set(c.id, c);
+        }
+      }
 
       const pMap = new Map<string, number>();
       const atpMap = new Map<string, number>();
@@ -412,8 +429,9 @@ export function Batches() {
             .eq('batch_id', batch.id);
 
           const activeReservations = (batch.stock_reservations || []).filter((r: any) => r.status === 'active');
+          const costing = costingMap.get(batch.id) ?? {};
 
-          return { ...batch, document_count: count || 0, active_reservations: activeReservations };
+          return { ...batch, ...costing, document_count: count || 0, active_reservations: activeReservations };
         })
       );
 
@@ -567,7 +585,7 @@ export function Batches() {
         import_price: canViewCosting ? importPriceIDR : editingBatch?.import_price || 0,
         import_price_usd: canViewCosting ? formData.import_price_usd || null : editingBatch?.import_price_usd || null,
         exchange_rate_usd_to_idr: canViewCosting ? formData.exchange_rate_usd_to_idr || null : editingBatch?.exchange_rate_usd_to_idr || null,
-        duty_percent: canViewCosting ? formData.duty_percent || 0 : editingBatch?.duty_percent || 0,
+        duty_percent: (canViewCosting || canEditBmDuty) ? formData.duty_percent || 0 : editingBatch?.duty_percent || 0,
         duty_charges: canViewCosting ? dutyAmount : editingBatch?.duty_charges || 0,
         duty_charge_type: 'percentage',
         freight_charges: canViewCosting ? freightAmount : editingBatch?.freight_charges || 0,
@@ -616,6 +634,13 @@ export function Batches() {
         if (formData.import_container_id) {
           await supabase.rpc('reallocate_container_costs', { p_container_id: formData.import_container_id });
         }
+      } else if (canEditBmDuty || canEditNdpbm) {
+        const { error: customsRpcError } = await supabase.rpc('update_batch_customs_duty_and_ndpbm', {
+          p_batch_id: batchId,
+          p_duty_percent: canEditBmDuty ? Number(formData.duty_percent || 0) : null,
+          p_customs_ndpbm_rate: canEditNdpbm && formData.customs_ndpbm_rate ? Number(formData.customs_ndpbm_rate) : null,
+        });
+        if (customsRpcError) throw customsRpcError;
       }
 
       await uploadFilesToBatch(batchId);
@@ -980,7 +1005,7 @@ export function Batches() {
     return `Rp ${amount.toLocaleString('id-ID', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
   };
 
-  const canEdit = profile?.role === 'admin' || profile?.role === 'warehouse' || profile?.role === 'accounts';
+  const canEdit = canCreateBatch || canEditBatch;
 
   const modalProduct = products.find(p => p.id === formData.product_id);
   const rawModalUnit = modalProduct?.unit || (editingBatch as any)?.products?.unit;
@@ -997,7 +1022,7 @@ export function Batches() {
               {canViewCosting ? 'Manage import batches with USD pricing and document tracking' : 'Manage import batches and document tracking'}
             </p>
           </div>
-          {canEdit && (
+          {canCreateBatch && (
             <button
               onClick={() => {
                 resetForm();
@@ -1386,9 +1411,11 @@ export function Batches() {
                                                 <Eye className="w-3 h-3" />
                                               </button>
                                             )}
-                                            <button onClick={() => handleDelete(batch.id)} className="p-1 text-red-600 hover:bg-red-50 rounded" title="Delete">
-                                              <Trash2 className="w-3 h-3" />
-                                            </button>
+                                            {canDeleteBatch && (
+                                              <button onClick={() => handleDelete(batch.id)} className="p-1 text-red-600 hover:bg-red-50 rounded" title="Delete">
+                                                <Trash2 className="w-3 h-3" />
+                                              </button>
+                                            )}
                                           </div>
                                         </td>
                                       )}
@@ -1444,9 +1471,11 @@ export function Batches() {
                                             <Eye className="w-3.5 h-3.5" />
                                           </button>
                                         )}
-                                        <button onClick={() => handleDelete(batch.id)} className="p-1.5 text-red-600 hover:bg-red-50 rounded" title="Delete">
-                                          <Trash2 className="w-3.5 h-3.5" />
-                                        </button>
+                                        {canDeleteBatch && (
+                                          <button onClick={() => handleDelete(batch.id)} className="p-1.5 text-red-600 hover:bg-red-50 rounded" title="Delete">
+                                            <Trash2 className="w-3.5 h-3.5" />
+                                          </button>
+                                        )}
                                       </div>
                                     )}
                                   </div>
@@ -1828,8 +1857,7 @@ export function Batches() {
               )}
             </div>
 
-            {canViewCosting && (
-              <>
+            {canViewPurchasePrice && (
                 <div className="border-b pb-1.5">
                   <h3 className="text-xs font-semibold text-gray-900 mb-1 flex items-center gap-1.5">
                     <DollarSign className="w-3.5 h-3.5 text-green-600" />
@@ -1892,6 +1920,57 @@ export function Batches() {
                     </div>
                   )}
                 </div>
+            )}
+
+            {!canViewCosting && (canEditBmDuty || canEditNdpbm) && (
+              <div className="border-b pb-1.5">
+                <h3 className="text-xs font-semibold text-gray-900 mb-1">Customs Duty &amp; NDPBM</h3>
+                <SapRow>
+                  {canEditBmDuty && (
+                    <FloatingField label="Duty (Form A1 %)" filled={!!formData.duty_percent} span={6}
+                      right={<div className="text-xs text-gray-500 flex items-center px-1">%</div>}>
+                      <input name="duty_form_a1" aria-label="Duty (Form A1 %)"
+                        type="number"
+                        value={formData.duty_percent === 0 ? '' : formData.duty_percent}
+                        onChange={(e) => setFormData({ ...formData, duty_percent: e.target.value === '' ? 0 : Number(e.target.value) })}
+                        className={FLOAT_INPUT}
+                        min="0"
+                        max="100"
+                        step="0.01"
+                        placeholder="Auto from product"
+                      />
+                    </FloatingField>
+                  )}
+
+                  {canEditNdpbm && (
+                    <FloatingField
+                      label="Customs NDPBM (IDR per USD)"
+                      filled={formData.customs_ndpbm_rate !== null && formData.customs_ndpbm_rate !== undefined && formData.customs_ndpbm_rate > 0}
+                      span={6}
+                      hint={formData.import_container_id ? 'Auto from linked container' : 'PIB Customs Duty FX Rate'}
+                    >
+                      <input
+                        name="customs_ndpbm_rate"
+                        aria-label="Customs NDPBM (IDR per USD)"
+                        type="number"
+                        value={formData.customs_ndpbm_rate === 0 || !formData.customs_ndpbm_rate ? '' : formData.customs_ndpbm_rate}
+                        onChange={(e) => setFormData({ ...formData, customs_ndpbm_rate: e.target.value === '' ? null : Number(e.target.value) })}
+                        className={FLOAT_INPUT}
+                        min="0"
+                        step="0.0001"
+                        placeholder="e.g. 16813.00"
+                      />
+                    </FloatingField>
+                  )}
+                </SapRow>
+                <p className="text-[11px] text-gray-500 mt-1">
+                  Duty IDR &amp; landed cost are recalculated server-side without exposing purchase price.
+                </p>
+              </div>
+            )}
+
+            {canViewCosting && (
+              <>
 
                 <div className="border-b pb-1.5">
                   <h3 className="text-xs font-semibold text-gray-900 mb-1">Additional Charges</h3>

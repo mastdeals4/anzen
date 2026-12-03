@@ -1,6 +1,7 @@
 import { useState, useEffect } from 'react';
 import { supabase } from '../lib/supabase';
 import { Layout } from '../components/Layout';
+import { useAuth } from '../contexts/AuthContext';
 import { useLanguage } from '../contexts/LanguageContext';
 import { AlertTriangle, Package, Layers, List, Search, TruckIcon } from 'lucide-react';
 import { ImportRequirementsTable, type ImportRequirement, type ImportStatus, STATUS_OPTIONS } from '../components/ImportRequirementsTable';
@@ -43,7 +44,8 @@ export default function ImportRequirements() {
   const [customerFilter, setCustomerFilter] = useState<string>('');
   const [customers, setCustomers] = useState<{ id: string; company_name: string }[]>([]);
 
-  const canEdit = true;
+  const { hasPermission } = useAuth();
+  const canEdit = hasPermission('action.import_containers.manage') || hasPermission('action.purchase_orders.manage');
 
   // "active" is a virtual filter meaning all non-cancelled, non-received
   const ACTIVE_STATUSES: ImportStatus[] = [

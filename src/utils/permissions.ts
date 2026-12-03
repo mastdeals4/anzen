@@ -1,4 +1,32 @@
 import type { UserRole } from '../lib/supabase';
+import {
+  GRANULAR_PERMISSION_DEFS,
+  FINANCE_TAB_PERMISSION_DEFS,
+  ROLE_DEFAULT_GRANULAR_PERMISSIONS,
+  type PermissionDefinition,
+} from './permissionCatalog';
+
+export {
+  GRANULAR_PERMISSION_DEFS,
+  FINANCE_TAB_PERMISSION_DEFS,
+  ACTION_PERMISSION_DEFS,
+  SENSITIVE_PERMISSION_DEFS,
+  ROLE_DEFAULT_GRANULAR_PERMISSIONS,
+  type PermissionDefinition,
+} from './permissionCatalog';
+
+export interface PermissionOverrideRow {
+  permission_key: string;
+  effect: 'allow' | 'deny';
+}
+
+export type PermissionSource = 'admin' | 'custom_allow' | 'custom_deny' | 'inherited' | 'not_granted';
+
+export interface ResolvedPermissionEntry {
+  key: string;
+  allowed: boolean;
+  source: PermissionSource;
+}
 
 export interface ModulePermission {
   module: string;
@@ -48,6 +76,11 @@ export const ALL_MODULES = [
   { id: 'pricing-desk',          label: 'Advanced: Pricing Desk',    advanced: true },
   { id: 'pricing-parser-review', label: 'Advanced: Parser Review',   advanced: true },
 
+  // Additional application pages
+  { id: 'credit-notes',          label: 'Credit Notes' },
+  { id: 'material-returns',      label: 'Material Returns' },
+  { id: 'sales-team',            label: 'Sales Team' },
+
   { id: 'settings', label: 'Settings' },
 ] as const;
 
@@ -77,7 +110,7 @@ const ROLE_DEFAULT_MODULES: Record<UserRole, ModuleId[]> = {
   accounts: [
     'dashboard', 'batches', 'stock', 'customers', 'sales-orders',
     'delivery-challan', 'sales', 'purchase-orders', 'import-containers',
-    'finance', 'tasks', 'document-bank', 'settings',
+    'finance', 'crm', 'tasks', 'document-bank', 'settings',
   ],
 
   sales: [
@@ -91,11 +124,12 @@ const ROLE_DEFAULT_MODULES: Record<UserRole, ModuleId[]> = {
 
   warehouse: [
     'dashboard', 'products', 'batches', 'stock', 'customers', 'sales-orders',
-    'delivery-challan', 'sales', 'purchase-orders', 'import-containers',
-    'tasks', 'inventory', 'document-bank', 'settings',
+    'delivery-challan', 'sales', 'purchase-orders', 'purchase-invoices',
+    'import-requirements', 'import-containers', 'tasks', 'inventory',
+    'document-bank', 'settings',
   ],
 
-  auditor_ca: ['dashboard', 'sales', 'purchase-orders', 'finance'],
+  auditor_ca: ['dashboard', 'sales', 'purchase-orders', 'sales-orders', 'delivery-challan', 'finance'],
 };
 
 export function getDefaultModulesForRole(role: UserRole): ModuleId[] {
@@ -173,4 +207,278 @@ export function canViewAlternativeSources(
     role === 'sales' ||
     role === 'manager'
   );
+}
+
+/**
+ * Resolves the complete effective permission map (modules + granular Finance tabs +
+ * actions + sensitive fields) for a user, applying:
+ *   1. Inactive user -> all false
+ *   2. Admin -> all true
+ *   3. Explicit per-user overrides ('deny' overrides everything; 'allow' grants)
+ *   4. Legacy `user_permissions` module rows (if present for `module.*`)
+ *   5. Role template defaults
+ */
+export function resolveEffectivePermissions(params: {
+  role: UserRole | string | null | undefined;
+  isActive?: boolean | null;
+  legacyModules?: { module: string; can_access: boolean }[] | null;
+  overrides?: PermissionOverrideRow[] | null;
+}): Map<string, ResolvedPermissionEntry> {
+  const result = new Map<string, ResolvedPermissionEntry>();
+  const role = (params.role || 'sales') as UserRole;
+  const active = params.isActive !== false;
+
+  const allKeys = new Set<string>([
+    ...ALL_MODULES.map(m => `module.${m.id}`),
+    ...GRANULAR_PERMISSION_DEFS.map(d => d.key),
+  ]);
+
+  if (!active) {
+    for (const key of allKeys) {
+      result.set(key, { key, allowed: false, source: 'not_granted' });
+    }
+    return result;
+  }
+
+  if (role === 'admin') {
+    for (const key of allKeys) {
+      result.set(key, { key, allowed: true, source: 'admin' });
+    }
+    return result;
+  }
+
+  const overrideMap = new Map<string, 'allow' | 'deny'>();
+  for (const ov of params.overrides || []) {
+    overrideMap.set(ov.permission_key, ov.effect);
+  }
+
+  const legacyModuleMap = new Map<string, boolean>();
+  for (const row of params.legacyModules || []) {
+    legacyModuleMap.set(row.module, Boolean(row.can_access));
+  }
+
+  const roleModuleDefaults = new Set<string>(getDefaultModulesForRole(role));
+  const roleGranularDefaults = new Set<string>(ROLE_DEFAULT_GRANULAR_PERMISSIONS[role] ?? []);
+
+  // Preserve backward compatibility for users with legacy `finance` module access
+  // who do not yet have individual `finance.*` overrides.
+  // Warehouse never inherits Tax Compliance from legacy `tax-compliance` rows;
+  // it requires an explicit `user_permission_overrides` allow.
+  const hasLegacyFullFinance = legacyModuleMap.get('finance') === true && role !== 'warehouse';
+  const hasLegacyPurchaseInvoices = legacyModuleMap.get('purchase-invoices') === true;
+  const hasLegacyTax = legacyModuleMap.get('tax-compliance') === true && role !== 'warehouse';
+
+  for (const key of allKeys) {
+    const ov = overrideMap.get(key);
+    if (ov === 'deny') {
+      result.set(key, { key, allowed: false, source: 'custom_deny' });
+      continue;
+    }
+    if (ov === 'allow') {
+      result.set(key, { key, allowed: true, source: 'custom_allow' });
+      continue;
+    }
+
+    if (key.startsWith('module.')) {
+      const modId = key.slice('module.'.length);
+      if (modId === 'tax-compliance' && role === 'warehouse') {
+        result.set(key, { key, allowed: false, source: 'not_granted' });
+        continue;
+      }
+      // Every active user can view Purchase Orders, Sales Orders, and Delivery Challans
+      // unless explicitly denied by an individual override.
+      if (modId === 'purchase-orders' || modId === 'sales-orders' || modId === 'delivery-challan') {
+        result.set(key, { key, allowed: true, source: 'inherited' });
+        continue;
+      }
+      if (legacyModuleMap.size > 0) {
+        const allowed = legacyModuleMap.get(modId) === true;
+        result.set(key, {
+          key,
+          allowed,
+          source: allowed
+            ? roleModuleDefaults.has(modId) ? 'inherited' : 'custom_allow'
+            : roleModuleDefaults.has(modId) ? 'custom_deny' : 'not_granted',
+        });
+        continue;
+      }
+      const allowed = roleModuleDefaults.has(modId);
+      result.set(key, { key, allowed, source: allowed ? 'inherited' : 'not_granted' });
+      continue;
+    }
+
+    if (key.startsWith('finance.') && hasLegacyFullFinance) {
+      result.set(key, { key, allowed: true, source: 'inherited' });
+      continue;
+    }
+    if (key === 'finance.purchase' && hasLegacyPurchaseInvoices) {
+      result.set(key, { key, allowed: true, source: 'inherited' });
+      continue;
+    }
+    if (key === 'finance.tax' && hasLegacyTax) {
+      result.set(key, { key, allowed: true, source: 'inherited' });
+      continue;
+    }
+
+    const allowed = roleGranularDefaults.has(key);
+    result.set(key, { key, allowed, source: allowed ? 'inherited' : 'not_granted' });
+  }
+
+  return result;
+}
+
+export function hasEffectivePermission(
+  effective: ReadonlyMap<string, ResolvedPermissionEntry> | null | undefined,
+  permissionKey: string,
+  fallback = false
+): boolean {
+  if (!effective || effective.size === 0) return fallback;
+  const entry = effective.get(permissionKey);
+  return entry ? entry.allowed : fallback;
+}
+
+export const INTERNAL_PRICING_PAGES = new Set([
+  'pricing-desk',
+  'pricing-worksheet',
+  'sourcing-outbox',
+  'pricing-ledger',
+  'price-requests',
+  'pricing-parser-review',
+]);
+
+/**
+ * Single reusable page-access guard used consistently by Sidebar, Direct URL routing,
+ * and page rendering across the entire application.
+ */
+export function canAccessAppPage(
+  effective: ReadonlyMap<string, ResolvedPermissionEntry> | null | undefined,
+  isActive: boolean,
+  pageId: string
+): boolean {
+  if (!isActive || !effective || effective.size === 0) return false;
+  if (pageId === 'dashboard') return true;
+  if (pageId === 'finance') {
+    return (
+      hasEffectivePermission(effective, 'module.finance') ||
+      hasEffectivePermission(effective, 'module.purchase-invoices') ||
+      FINANCE_TAB_PERMISSION_DEFS.some((d) => hasEffectivePermission(effective, d.key))
+    );
+  }
+  if (INTERNAL_PRICING_PAGES.has(pageId)) {
+    return (
+      hasEffectivePermission(effective, `module.${pageId}`) &&
+      hasEffectivePermission(effective, 'sensitive.crm.internal_pricing')
+    );
+  }
+  return hasEffectivePermission(effective, `module.${pageId}`);
+}
+
+export function computeEffectiveAccessSummary(
+  effective: ReadonlyMap<string, ResolvedPermissionEntry>
+): Array<{ group: string; summary: string; tone: 'full' | 'partial' | 'readonly' | 'restricted' | 'none' }> {
+  const has = (k: string) => effective.get(k)?.allowed === true;
+
+  const summary: Array<{ group: string; summary: string; tone: 'full' | 'partial' | 'readonly' | 'restricted' | 'none' }> = [];
+
+  // Batches
+  if (has('module.batches')) {
+    const ops = [
+      has('action.batches.view') && 'View',
+      has('action.batches.create') && 'Create',
+      has('action.batches.edit') && 'Edit',
+      has('action.batches.delete') && 'Delete',
+    ].filter(Boolean);
+    summary.push({
+      group: 'Batches',
+      summary: ops.length ? ops.join(', ') : 'View Only',
+      tone: ops.length >= 3 ? 'full' : ops.length === 1 && ops[0] === 'View' ? 'readonly' : 'partial',
+    });
+  } else {
+    summary.push({ group: 'Batches', summary: 'No Access', tone: 'none' });
+  }
+
+  summary.push({
+    group: 'BM / Duty & NDPBM',
+    summary:
+      has('sensitive.batches.edit_bm_duty') || has('sensitive.batches.edit_ndpbm')
+        ? [has('sensitive.batches.edit_bm_duty') && 'BM Duty', has('sensitive.batches.edit_ndpbm') && 'NDPBM']
+            .filter(Boolean)
+            .join(' + ')
+        : 'Restricted',
+    tone: has('sensitive.batches.edit_bm_duty') || has('sensitive.batches.edit_ndpbm') ? 'partial' : 'restricted',
+  });
+
+  summary.push({
+    group: 'Batch Purchase Price / Landed Cost',
+    summary:
+      has('sensitive.batches.purchase_price') || has('sensitive.batches.landed_cost')
+        ? [
+            has('sensitive.batches.purchase_price') && 'Purchase Price',
+            has('sensitive.batches.landed_cost') && 'Landed Cost',
+          ]
+            .filter(Boolean)
+            .join(', ')
+        : 'Restricted',
+    tone: has('sensitive.batches.purchase_price') || has('sensitive.batches.landed_cost') ? 'full' : 'restricted',
+  });
+
+  // CRM
+  if (has('module.crm')) {
+    summary.push({
+      group: 'CRM',
+      summary: has('action.crm.send_quotation') ? 'Full operational access' : 'View / Limited',
+      tone: has('action.crm.send_quotation') ? 'full' : 'partial',
+    });
+  } else {
+    summary.push({ group: 'CRM', summary: 'No Access', tone: 'none' });
+  }
+
+  summary.push({
+    group: 'CRM Internal Pricing',
+    summary: has('sensitive.crm.internal_pricing') ? 'Full Access' : 'Restricted',
+    tone: has('sensitive.crm.internal_pricing') ? 'full' : 'restricted',
+  });
+
+  // Finance
+  const financeTabs = [
+    ['finance.purchase', 'Purchase Invoices'],
+    ['finance.expenses', 'Expenses'],
+    ['finance.payment', 'Payments'],
+    ['finance.receipt', 'Receipts'],
+    ['finance.journal', 'Journals'],
+    ['finance.bank_recon', 'Bank Recon'],
+    ['finance.tax', 'Tax'],
+  ].filter(([k]) => has(k)).map(([, label]) => label);
+
+  if (financeTabs.length === 0 && !has('module.finance')) {
+    summary.push({ group: 'Finance', summary: 'No Access', tone: 'none' });
+  } else {
+    summary.push({
+      group: 'Finance',
+      summary: financeTabs.length > 0 ? financeTabs.join(', ') : 'Limited Access',
+      tone: financeTabs.length >= 6 ? 'full' : 'partial',
+    });
+  }
+
+  return summary;
+}
+
+export function previewTemplateDiff(
+  current: ReadonlyMap<string, ResolvedPermissionEntry>,
+  templateRole: UserRole
+): Array<{ key: string; from: boolean; to: boolean }> {
+  const target = resolveEffectivePermissions({
+    role: templateRole,
+    isActive: true,
+    legacyModules: null,
+    overrides: null,
+  });
+  const diffs: Array<{ key: string; from: boolean; to: boolean }> = [];
+  for (const [key, nextEntry] of target.entries()) {
+    const prevAllowed = current.get(key)?.allowed ?? false;
+    if (prevAllowed !== nextEntry.allowed) {
+      diffs.push({ key, from: prevAllowed, to: nextEntry.allowed });
+    }
+  }
+  return diffs;
 }

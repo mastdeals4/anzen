@@ -97,7 +97,7 @@ export function Layout({ children }: LayoutProps) {
   const sidebarRef = useRef<HTMLDivElement>(null);
   const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const { profile, accessibleModules, signOut } = useAuth();
+  const { profile, canAccessPage, signOut } = useAuth();
   const { language, setLanguage, t } = useLanguage();
   const { currentPage, setCurrentPage, setNavigationData, sidebarCollapsed, setSidebarCollapsed } = useNavigation();
   const { dateRange, setDateRange, activePreset, applyPreset } = useFinance();
@@ -158,7 +158,7 @@ export function Layout({ children }: LayoutProps) {
         ...(customers.data || []).map((r: any) => ({ kind: 'Customer', id: r.id, label: r.company_name, detail: '', page: 'customers' })),
         ...(batches.data || []).map((r: any) => ({ kind: 'Batch', id: r.id, label: r.batch_number, detail: Array.isArray(r.products) ? r.products[0]?.product_name || '' : r.products?.product_name || '', page: 'batches' })),
         ...(purchases.data || []).map((r: any) => ({ kind: 'Purchase Invoice', id: r.id, label: r.invoice_number, detail: Array.isArray(r.suppliers) ? r.suppliers[0]?.company_name || '' : r.suppliers?.company_name || '', page: 'finance' })),
-      ].slice(0, 30));
+      ].filter((r) => isItemAccessible(r.page)).slice(0, 30));
       setSearching(false);
     }, 250);
     return () => window.clearTimeout(timer);
@@ -254,18 +254,8 @@ export function Layout({ children }: LayoutProps) {
     { label: t('nav.groupSystem', 'System'),       items: allItems.filter(i => ['tasks', 'command-center', 'settings'].includes(i.id)) },
   ];
 
-  // Helper: check if a module is accessible. For Finance, if user has finance OR granular purchase-invoices OR tax-compliance,
-  // expose parent Finance module in the global sidebar while keeping internal section access governed inside Finance.
-  const isItemAccessible = (itemId: string) => {
-    if (itemId === 'finance') {
-      return (
-        accessibleModules.has('finance') ||
-        accessibleModules.has('purchase-invoices') ||
-        accessibleModules.has('tax-compliance')
-      );
-    }
-    return accessibleModules.has(itemId);
-  };
+  // Helper: check if a module is accessible using the exact same reusable guard as App.tsx.
+  const isItemAccessible = (itemId: string) => canAccessPage(itemId);
 
   const currentItem = allItems.find(i => i.id === currentPage);
   const currentPageTitle = currentItem?.label || (currentPage ? currentPage.charAt(0).toUpperCase() + currentPage.slice(1).replace(/-/g, ' ') : 'Dashboard');

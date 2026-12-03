@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { supabase } from '../lib/supabase';
+import { useAuth } from '../contexts/AuthContext';
 import { formatDate } from '../utils/dateFormat';
 import { formatUnit, abbreviateUnit } from '../utils/unitDisplay';
 import { fetchCanonicalStockReservations, fetchProductStockAuditSummary, type ProductStockAuditSummary } from '../utils/stockReservations';
@@ -73,6 +74,10 @@ const isNearExpiry = (d: string | null) => {
 };
 
 export function StockDrillDownModal({ product, onClose }: Props) {
+  const { hasPermission } = useAuth();
+  const canViewCosting =
+    hasPermission('sensitive.batches.purchase_price') ||
+    hasPermission('sensitive.batches.landed_cost');
   const [batches, setBatches] = useState<BatchDetail[]>([]);
   const [reservations, setReservations] = useState<Reservation[]>([]);
   const [loading, setLoading] = useState(true);
@@ -93,21 +98,39 @@ export function StockDrillDownModal({ product, onClose }: Props) {
   };
 
   const loadBatches = async (auditSummary?: ProductStockAuditSummary | null) => {
-    const { data } = await supabase
-      .from('batches')
-      .select(`
-        id, batch_number, current_stock, reserved_stock, import_quantity,
-        import_date, expiry_date, import_price, import_price_usd,
-        cost_per_unit, landed_cost_per_unit, per_pack_weight, pack_type,
-        warehouse_location, is_active, make_id,
-        suppliers(company_name),
-        product_sources!batches_make_id_fkey(supplier_name)
-      `)
-      .eq('product_id', product.product_id)
-      .eq('is_active', true)
-      .order('expiry_date', { ascending: true, nullsFirst: false });
+    const [{ data }, costingRes] = await Promise.all([
+      supabase
+        .from('batches')
+        .select(`
+          id, batch_number, current_stock, reserved_stock, import_quantity,
+          import_date, expiry_date, per_pack_weight, pack_type,
+          warehouse_location, is_active, make_id,
+          suppliers(company_name),
+          product_sources!batches_make_id_fkey(supplier_name)
+        `)
+        .eq('product_id', product.product_id)
+        .eq('is_active', true)
+        .order('expiry_date', { ascending: true, nullsFirst: false }),
+      canViewCosting
+        ? supabase.rpc('get_batches_costing_list')
+        : Promise.resolve({ data: null, error: null }),
+    ]);
 
-    const batchRows = (data || []) as any[];
+    const costingMap = new Map<string, any>();
+    if (canViewCosting && !costingRes.error && Array.isArray(costingRes.data)) {
+      for (const c of costingRes.data as any[]) costingMap.set(c.id, c);
+    }
+
+    const batchRows = ((data || []) as any[]).map((b) => {
+      const c = costingMap.get(b.id) || {};
+      return {
+        ...b,
+        import_price: c.import_price ?? null,
+        import_price_usd: c.import_price_usd ?? null,
+        cost_per_unit: c.cost_per_unit ?? null,
+        landed_cost_per_unit: c.landed_cost_per_unit ?? null,
+      };
+    });
     const batchIds = batchRows.map(b => b.id);
     const { data: movements } = batchIds.length
       ? await supabase.from('inventory_operational_physical_ledger').select('batch_id,quantity').in('batch_id', batchIds)

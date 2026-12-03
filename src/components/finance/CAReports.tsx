@@ -401,17 +401,25 @@ export function CAReports({ onOpenJournal, onDrillDown }: CAReportsProps) {
   };
 
   const loadStockReport = async () => {
-    const { data, error } = await supabase
-      .from('batches')
-      .select('product_id, current_stock, landed_cost_per_unit, cost_per_unit, import_price, products(product_code, product_name, category, unit)')
-      .eq('is_active', true)
-      .gt('current_stock', 0);
+    const [{ data, error }, costingRes] = await Promise.all([
+      supabase
+        .from('batches')
+        .select('id, product_id, current_stock, products(product_code, product_name, category, unit)')
+        .eq('is_active', true)
+        .gt('current_stock', 0),
+      supabase.rpc('get_batches_costing_list'),
+    ]);
     if (error) throw error;
+    const costingMap = new Map<string, any>();
+    if (!costingRes.error && Array.isArray(costingRes.data)) {
+      for (const c of costingRes.data as any[]) costingMap.set(c.id, c);
+    }
     const grouped = new Map<string, any>();
     (data || []).forEach((batch: any) => {
       const p = Array.isArray(batch.products) ? batch.products[0] : batch.products;
+      const c = costingMap.get(batch.id) || {};
       const qty = Number(batch.current_stock || 0);
-      const cost = Number(batch.landed_cost_per_unit ?? batch.cost_per_unit ?? batch.import_price ?? 0);
+      const cost = Number(c.landed_cost_per_unit ?? c.cost_per_unit ?? c.import_price ?? 0);
       const row = grouped.get(batch.product_id) || { product_id: batch.product_id, product_code: p?.product_code || '', product_name: p?.product_name || '', category: p?.category || '', unit: p?.unit || '', quantity_on_hand: 0, stock_value: 0 };
       row.quantity_on_hand += qty; row.stock_value += qty * cost; grouped.set(batch.product_id, row);
     });

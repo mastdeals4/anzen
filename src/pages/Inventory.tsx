@@ -95,7 +95,7 @@ interface Customer {
 
 export function Inventory() {
   const { t } = useLanguage();
-  const { profile } = useAuth();
+  const { profile, hasPermission } = useAuth();
   const [activeTab, setActiveTab] = useState<TabType>('transactions');
   const [transactions, setTransactions] = useState<InventoryTransaction[]>([]);
   const [returns, setReturns] = useState<MaterialReturn[]>([]);
@@ -367,7 +367,7 @@ export function Inventory() {
     });
   };
 
-  const canManage = profile?.role === 'admin' || profile?.role === 'warehouse' || profile?.role === 'manager';
+  const canManage = hasPermission('action.inventory.adjust');
 
   const transactionColumns = [
     {

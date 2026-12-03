@@ -188,7 +188,7 @@ interface SalesInvoice {
 
 export function CreditNotes() {
   const { t } = useLanguage();
-  const { user, profile } = useAuth();
+  const { user, profile, hasPermission } = useAuth();
   const [creditNotes, setCreditNotes] = useState<CreditNote[]>([]);
   const [loading, setLoading] = useState(true);
   const [queryError, setQueryError] = useState<string | null>(null);
@@ -1218,7 +1218,7 @@ export function CreditNotes() {
     setModalOpen(true);
   }, [approvedReturns]);
 
-  const canManage = profile?.role === 'admin' || profile?.role === 'sales' || profile?.role === 'warehouse' || profile?.role === 'manager';
+  const canManage = hasPermission('action.sales.manage') || hasPermission('action.delivery_challan.manage');
   const isManager = profile?.role === 'admin' || profile?.role === 'manager';
 
   const columns = [

@@ -130,10 +130,20 @@ interface PurchaseInvoiceManagerProps {
 }
 
 export function PurchaseInvoiceManager({ canManage, canApprove, onPayInvoice, initialViewInvoiceId, onInitialViewHandled }: PurchaseInvoiceManagerProps) {
-  const { profile, accessibleModules } = useAuth();
-  const hasManageAccess = canManage || profile?.role === 'admin' || profile?.role === 'accounts' || profile?.role === 'manager' || accessibleModules.has('purchase-invoices') || accessibleModules.has('finance');
+  const { hasPermission } = useAuth();
+  const hasManageAccess =
+    canManage ||
+    hasPermission('action.finance.purchase.create') ||
+    hasPermission('action.finance.purchase.edit') ||
+    hasPermission('action.finance.purchase.submit') ||
+    hasPermission('action.finance.purchase.receive');
   const canOperatePI = hasManageAccess;
-  const canApproveOrDeletePI = canApprove ?? (profile?.role === 'admin' || profile?.role === 'accounts');
+  const canApproveOrDeletePI =
+    canApprove ?? (
+      hasPermission('action.finance.purchase.approve') ||
+      hasPermission('action.finance.purchase.pay') ||
+      hasPermission('action.finance.purchase.delete')
+    );
   const { dateRange } = useFinance();
   const { navigationData, clearNavigationData } = useNavigation();
   const { t, language } = useLanguage();

@@ -3,9 +3,20 @@ import assert from 'node:assert/strict';
 import ts from 'typescript';
 import fs from 'node:fs';
 import path from 'node:path';
+import { build } from 'esbuild';
 
 async function loadTsModule(relPath) {
   const abs = path.resolve(relPath);
+  if (relPath === 'src/utils/permissions.ts') {
+    const result = await build({
+      entryPoints: [abs],
+      bundle: true,
+      write: false,
+      format: 'esm',
+      platform: 'node',
+    });
+    return import(`data:text/javascript;base64,${Buffer.from(result.outputFiles[0].text).toString('base64')}`);
+  }
   const src = fs.readFileSync(abs, 'utf8');
   const transpiled = ts.transpileModule(src, {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },

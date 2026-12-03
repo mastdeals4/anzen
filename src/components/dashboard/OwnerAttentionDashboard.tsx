@@ -101,10 +101,22 @@ export const OwnerAttentionDashboard: React.FC<OwnerAttentionDashboardProps> = (
           .select('id, balance_amount, total_amount, paid_amount')
           .gt('balance_amount', 0)
           .neq('status', 'paid'),
-        supabase
-          .from('batches')
-          .select('current_stock, landed_cost_per_unit, cost_per_unit')
-          .gt('current_stock', 0),
+        Promise.all([
+          supabase
+            .from('batches')
+            .select('id, current_stock')
+            .gt('current_stock', 0),
+          supabase.rpc('get_batches_costing_list'),
+        ]).then(([bRes, cRes]) => {
+          const cMap = new Map<string, any>();
+          if (!cRes.error && Array.isArray(cRes.data)) {
+            for (const c of cRes.data as any[]) cMap.set(c.id, c);
+          }
+          return {
+            ...bRes,
+            data: (bRes.data || []).map((b: any) => ({ ...b, ...(cMap.get(b.id) || {}) })),
+          };
+        }),
         supabase
           .from('batches')
           .select('id', { count: 'exact', head: true })

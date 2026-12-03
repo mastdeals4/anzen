@@ -119,8 +119,8 @@ interface Props {
 type TabKey = 'overview' | 'pricing' | 'conversation' | 'documents' | 'activity';
 
 export function CrmInquiryDrawer({ isOpen, onClose, inquiry, onRefresh, onOpenCustomer }: Props) {
-  const { profile } = useAuth();
-  const canAccessInternalPricing = canSeeInternalPricing(profile?.role, profile?.id);
+  const { hasPermission } = useAuth();
+  const canAccessInternalPricing = hasPermission('sensitive.crm.internal_pricing');
   const { setCurrentPage, setNavigationData } = useNavigation();
   const [activeTab, setActiveTab] = useState<TabKey>('overview');
 

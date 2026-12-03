@@ -89,7 +89,9 @@ interface PurchaseOrder {
 }
 
 export default function PurchaseOrders() {
-  const { user, profile } = useAuth();
+  const { user, profile, hasPermission } = useAuth();
+  const canManagePO = hasPermission('action.purchase_orders.manage');
+  const canApprovePO = profile?.role === 'admin' || profile?.role === 'manager';
   const { t } = useLanguage();
   const { dateRange } = useFinance();
   const { setCurrentPage, setNavigationData } = useNavigation();
@@ -648,7 +650,7 @@ export default function PurchaseOrders() {
             <h1 className="text-xs font-bold text-gray-900">Purchase Orders</h1>
             <p className="text-[10px] text-gray-400">Manage procurement from suppliers</p>
           </div>
-          {profile?.role !== 'auditor_ca' && (
+          {canManagePO && (
             <button
               onClick={handleCreateNew}
             className="inline-flex items-center gap-1 h-7 px-2 bg-blue-600 text-white rounded text-xs font-semibold hover:bg-blue-700"
@@ -749,7 +751,7 @@ export default function PurchaseOrders() {
                         </button>
                         <div className="flex items-center gap-1.5">
                           <FinanceActionButton action="view" label="View" onClick={() => void handleView(po)} />
-                          {po.status !== 'cancelled' && profile?.role !== 'auditor_ca' && (
+                          {po.status !== 'cancelled' && canManagePO && (
                             <button
                               type="button"
                               onClick={() => handleCreateInvoice(po)}
@@ -759,13 +761,13 @@ export default function PurchaseOrders() {
                               <FileText className="h-4 w-4" />
                             </button>
                           )}
-                          {profile?.role !== 'auditor_ca' && (
+                          {canManagePO && (
                             <>
                               <FinanceActionButton action="edit" label="Edit" onClick={(event) => { event.stopPropagation(); void handleEdit(po); }} />
                               <FinanceActionButton action="delete" label="Delete" onClick={(event) => { event.stopPropagation(); void handleDelete(po.id); }} />
                             </>
                           )}
-                          {po.status === 'draft' && profile?.role === 'admin' && (
+                          {po.status === 'draft' && canApprovePO && (
                             <button
                               type="button"
                               onClick={() => handleApprove(po.id)}
@@ -841,7 +843,7 @@ export default function PurchaseOrders() {
                   <td className="px-2 py-1.5 whitespace-nowrap text-xs text-gray-500">
                     <div className="flex items-center gap-1.5">
                       <FinanceActionButton action="view" label="View" onClick={() => void handleView(po)} />
-                      {po.status !== 'cancelled' && profile?.role !== 'auditor_ca' && (
+                      {po.status !== 'cancelled' && canManagePO && (
                         <button
                           onClick={() => handleCreateInvoice(po)}
                           className="text-indigo-600 hover:text-indigo-800"
@@ -850,13 +852,13 @@ export default function PurchaseOrders() {
                           <FileText className="h-4 w-4" />
                         </button>
                       )}
-                      {profile?.role !== 'auditor_ca' && (
+                      {canManagePO && (
                         <>
                           <FinanceActionButton action="edit" label="Edit" onClick={(event) => { event.stopPropagation(); void handleEdit(po); }} />
                           <FinanceActionButton action="delete" label="Delete" onClick={(event) => { event.stopPropagation(); void handleDelete(po.id); }} />
                         </>
                       )}
-                      {po.status === 'draft' && profile?.role === 'admin' && (
+                      {po.status === 'draft' && canApprovePO && (
                         <button
                           onClick={() => handleApprove(po.id)}
                           className="text-purple-600 hover:text-purple-800"

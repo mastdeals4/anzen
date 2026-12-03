@@ -141,7 +141,7 @@ const getFinanceMenu = (t: TFunction): MenuGroup[] => [
 ];
 
 function FinanceContent() {
-  const { profile, accessibleModules } = useAuth();
+  const { profile, accessibleModules, hasPermission, canAccessPage } = useAuth();
   const { t } = useLanguage();
   const { navigationData, clearNavigationData, setNavigationData, setCurrentPage } = useNavigation();
   const location = useLocation();
@@ -232,17 +232,46 @@ function FinanceContent() {
   }, []);
   const [ledgerDrillCode, setLedgerDrillCode] = useState<string | null>(null);
   const hasFullFinance = accessibleModules.has('finance');
-  const hasPurchaseInvoices = hasFullFinance || accessibleModules.has('purchase-invoices');
-  const hasTaxCompliance = hasFullFinance || accessibleModules.has('tax-compliance');
+  const hasPurchaseInvoices = hasPermission('finance.purchase') || hasFullFinance || accessibleModules.has('purchase-invoices');
+  const hasTaxCompliance = hasPermission('finance.tax') || hasFullFinance || accessibleModules.has('tax-compliance');
   const allowedTabs = useMemo<Set<FinanceTab>>(() => {
-    if (hasFullFinance) return new Set(FINANCE_TABS);
     const tabs = new Set<FinanceTab>();
+    for (const tab of FINANCE_TABS) {
+      if (hasPermission(`finance.${tab}`)) {
+        tabs.add(tab);
+      }
+    }
+    if (tabs.size === 0 && hasFullFinance) {
+      return new Set(FINANCE_TABS);
+    }
     if (hasPurchaseInvoices) tabs.add('purchase');
     if (hasTaxCompliance) tabs.add('tax');
     return tabs;
-  }, [hasFullFinance, hasPurchaseInvoices, hasTaxCompliance]);
-  const canManage = profile?.role === 'admin' || profile?.role === 'accounts';
-  const canManagePurchaseInvoices = canManage || accessibleModules.has('purchase-invoices');
+  }, [hasPermission, hasFullFinance, hasPurchaseInvoices, hasTaxCompliance]);
+  const canApprovePurchase = hasPermission('action.finance.purchase.approve');
+  const canManagePurchaseInvoices =
+    hasPermission('action.finance.purchase.create') ||
+    hasPermission('action.finance.purchase.edit') ||
+    hasPermission('action.finance.purchase.submit') ||
+    hasPermission('action.finance.purchase.receive');
+  const canManageExpenses =
+    hasPermission('action.finance.expenses.create') ||
+    hasPermission('action.finance.expenses.edit') ||
+    hasPermission('action.finance.expenses.approve');
+  const canManageVouchers =
+    hasPermission('action.finance.vouchers.create') ||
+    hasPermission('action.finance.vouchers.post');
+  const canManageJournalRegister =
+    hasPermission('action.finance.vouchers.create') ||
+    hasPermission('action.finance.vouchers.reverse');
+  const canManagePayablesReceivables =
+    hasPermission('action.finance.purchase.pay') ||
+    hasPermission('action.finance.vouchers.create');
+  const canManageExceptions =
+    profile?.role === 'admin' ||
+    hasPermission('action.finance.vouchers.reverse');
+  const canManageBankRecon = hasPermission('action.finance.bank_recon.edit');
+  const canManageMasters = hasPermission('action.finance.masters.manage');
 
   // Deep links are intentionally URL-driven so refresh, right-click, middle
   // click and Cmd/Ctrl-click all restore the same Finance record in a new tab.
@@ -339,38 +368,38 @@ function FinanceContent() {
         if (input) input.focus();
       } else if (e.key === 'F4') {
         e.preventDefault();
-        setActiveTab('contra');
+        if (allowedTabs.has('contra')) setActiveTab('contra');
       } else if (e.key === 'F5') {
         e.preventDefault();
-        setActiveTab('payment');
+        if (allowedTabs.has('payment')) setActiveTab('payment');
       } else if (e.key === 'F6') {
         e.preventDefault();
-        setActiveTab('receipt');
+        if (allowedTabs.has('receipt')) setActiveTab('receipt');
       } else if (e.key === 'F7') {
         e.preventDefault();
-        setActiveTab('journal');
+        if (allowedTabs.has('journal')) setActiveTab('journal');
       } else if (e.key === 'F8') {
         e.preventDefault();
-        setActiveTab('expenses');
+        if (allowedTabs.has('expenses')) setActiveTab('expenses');
       } else if (e.key === 'F9') {
         e.preventDefault();
-        setActiveTab('purchase');
+        if (allowedTabs.has('purchase')) setActiveTab('purchase');
       } else if (e.key === 'F10') {
         e.preventDefault();
         // Navigate to Sales page instead
-        window.location.hash = 'sales';
+        if (accessibleModules.has('sales')) window.location.hash = 'sales';
       } else if (e.ctrlKey && e.key === 'l') {
         e.preventDefault();
-        setActiveTab('ledger');
+        if (allowedTabs.has('ledger')) setActiveTab('ledger');
       } else if (e.ctrlKey && e.key === 'j') {
         e.preventDefault();
-        setActiveTab('journal_register');
+        if (allowedTabs.has('journal_register')) setActiveTab('journal_register');
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [setActiveTab]);
+  }, [setActiveTab, allowedTabs, accessibleModules]);
 
   useEffect(() => {
     if (!navigationData?.sourceType || !navigationData?.sourceId) return;
@@ -392,17 +421,37 @@ function FinanceContent() {
   }, [navigationData, clearNavigationData, setActiveTab]);
 
   const renderContent = () => {
+    if (!canAccessPage('finance') || !allowedTabs.has(activeTab)) {
+      return (
+        <div className="p-8 text-center">
+          <div className="max-w-md mx-auto bg-white border border-gray-200 rounded-xl p-6 space-y-2">
+            <h2 className="text-base font-semibold text-gray-900">Access Restricted</h2>
+            <p className="text-sm text-gray-500">
+              You do not have permission to access this Finance page ({activeTab}).
+            </p>
+          </div>
+        </div>
+      );
+    }
+
     switch (activeTab) {
       case 'purchase':
         if (!hasPurchaseInvoices) return <div className="p-8 text-center text-gray-500">Access denied</div>;
-        return <PurchaseInvoiceManager canManage={canManagePurchaseInvoices} canApprove={canManage} initialViewInvoiceId={focusPurchaseInvoiceId} onInitialViewHandled={() => setFocusPurchaseInvoiceId(null)} />;
+        return (
+          <PurchaseInvoiceManager
+            canManage={canManagePurchaseInvoices}
+            canApprove={canApprovePurchase}
+            initialViewInvoiceId={focusPurchaseInvoiceId}
+            onInitialViewHandled={() => setFocusPurchaseInvoiceId(null)}
+          />
+        );
       case 'receipt':
-        return <ReceiptVoucherManager canManage={canManage} initialViewVoucherId={focusReceiptId} onInitialViewHandled={() => setFocusReceiptId(null)} prefillFromBankReconciliation={receiptReconPrefill} onBankReconciliationPrefillConsumed={() => setReceiptReconPrefill(null)} onOpenBankReconciliation={handleOpenBankReconciliation} />;
+        return <ReceiptVoucherManager canManage={canManageVouchers} initialViewVoucherId={focusReceiptId} onInitialViewHandled={() => setFocusReceiptId(null)} prefillFromBankReconciliation={receiptReconPrefill} onBankReconciliationPrefillConsumed={() => setReceiptReconPrefill(null)} onOpenBankReconciliation={handleOpenBankReconciliation} />;
       case 'payment':
-        return <PaymentVoucherManager canManage={canManage} initialViewVoucherId={focusPaymentId} onInitialViewHandled={() => setFocusPaymentId(null)} prefillInvoice={payInvoice} onPrefillConsumed={() => setPayInvoice(null)} prefillExpenseBill={payExpenseBill} onPrefillExpenseBillConsumed={() => setPayExpenseBill(null)} onViewInvoice={(invoiceId) => openFinanceTarget('purchase', 'document', invoiceId)} onViewExpense={(expenseId) => openFinanceTarget('expenses', 'document', expenseId)} prefillFromBankReconciliation={paymentReconPrefill} onBankReconciliationPrefillConsumed={() => setPaymentReconPrefill(null)} onOpenBankReconciliation={handleOpenBankReconciliation} />;
+        return <PaymentVoucherManager canManage={canManageVouchers} initialViewVoucherId={focusPaymentId} onInitialViewHandled={() => setFocusPaymentId(null)} prefillInvoice={payInvoice} onPrefillConsumed={() => setPayInvoice(null)} prefillExpenseBill={payExpenseBill} onPrefillExpenseBillConsumed={() => setPayExpenseBill(null)} onViewInvoice={(invoiceId) => openFinanceTarget('purchase', 'document', invoiceId)} onViewExpense={(expenseId) => openFinanceTarget('expenses', 'document', expenseId)} prefillFromBankReconciliation={paymentReconPrefill} onBankReconciliationPrefillConsumed={() => setPaymentReconPrefill(null)} onOpenBankReconciliation={handleOpenBankReconciliation} />;
       case 'journal':
         return <GeneralJournalEntry
-          canManage={canManage}
+          canManage={canManageVouchers}
           onNavigateToLedger={() => setActiveTab('ledger')}
           initialEditEntryId={editJournalEntryId}
           onEditComplete={() => setEditJournalEntryId(null)}
@@ -410,7 +459,7 @@ function FinanceContent() {
       case 'contra':
         return (
           <FundTransferManager
-            canManage={canManage}
+            canManage={canManageVouchers}
             initialViewTransferId={focusFundTransferId}
             onInitialViewHandled={() => setFocusFundTransferId(null)}
             onOpenBankReconciliation={handleOpenBankReconciliation}
@@ -421,7 +470,7 @@ function FinanceContent() {
       case 'expenses':
         return (
           <ExpenseManager
-            canManage={canManage}
+            canManage={canManageExpenses}
             initialViewExpenseId={focusExpenseId}
             onInitialViewHandled={() => setFocusExpenseId(null)}
             onSettleBill={handleSettleExpenseBill}
@@ -433,7 +482,7 @@ function FinanceContent() {
       case 'petty_cash':
         return (
           <PettyCashManager
-            canManage={canManage}
+            canManage={canManageVouchers}
             onNavigateToFundTransfer={(fundTransferId) => {
               if (fundTransferId) openFinanceTarget('contra', 'document', fundTransferId);
             }}
@@ -444,7 +493,7 @@ function FinanceContent() {
       case 'ledger':
         return <AccountLedger initialCode={ledgerDrillCode ?? undefined} onCodeConsumed={() => setLedgerDrillCode(null)} onOpenJournal={handleOpenJournal} />;
       case 'journal_register':
-        return <JournalEntryViewer canManage={canManage} onEditEntry={handleEditJournalEntry}
+        return <JournalEntryViewer canManage={canManageJournalRegister} onEditEntry={handleEditJournalEntry}
           initialViewEntryId={focusJournalId} onInitialViewHandled={() => setFocusJournalId(null)} onOpenSource={handleOpenJournalSource} />;
       case 'bank_ledger':
         return <BankLedger />;
@@ -453,7 +502,7 @@ function FinanceContent() {
       case 'bank_recon':
         return (
           <BankReconciliation
-            canManage={canManage}
+            canManage={canManageBankRecon}
             initialBankAccountId={focusBankAccountId}
             initialStatementLineId={focusBankStatementLineId}
             onInitialFocusHandled={handleBankReconciliationFocusHandled}
@@ -483,9 +532,9 @@ function FinanceContent() {
       case 'balance_sheet':
         return <FinancialReports initialReport="balance_sheet" onDrillDown={(code) => openFinanceTarget('ledger', 'account', code)} />;
       case 'receivables':
-        return <ReceivablesManager canManage={canManage} />;
+        return <ReceivablesManager canManage={canManagePayablesReceivables} />;
       case 'payables':
-        return <PayablesManager canManage={canManage} />;
+        return <PayablesManager canManage={canManagePayablesReceivables} />;
       case 'ageing':
         return <AgeingReport />;
       case 'tax':
@@ -517,23 +566,23 @@ function FinanceContent() {
       case 'integrity_monitor':
         return <IntegrityMonitor />;
       case 'exception_correction':
-        return <FinanceExceptionCorrectionDashboard canManage={canManage} />;
+        return <FinanceExceptionCorrectionDashboard canManage={canManageExceptions} />;
       case 'coa':
-        return <ChartOfAccountsManager canManage={canManage} />;
+        return <ChartOfAccountsManager canManage={canManageMasters} />;
       case 'expense_categories':
-        return <ExpenseCategoryManager canManage={canManage} />;
+        return <ExpenseCategoryManager canManage={canManageMasters} />;
       case 'suppliers':
-        return <SuppliersManager canManage={canManage} />;
+        return <SuppliersManager canManage={canManageMasters} />;
       case 'banks':
-        return <BankAccountsManager canManage={canManage} />;
+        return <BankAccountsManager canManage={canManageMasters} />;
       case 'bpjs_register':
-        return <BpjsRegisterManager canManage={canManage} />;
+        return <BpjsRegisterManager canManage={canManageMasters} />;
       case 'staff_master':
-        return <StaffMasterManager canManage={canManage} />;
+        return <StaffMasterManager canManage={canManageMasters} />;
       case 'payee_master':
-        return <PayeeMasterManager canManage={canManage} />;
+        return <PayeeMasterManager canManage={canManageMasters} />;
       case 'utility_master':
-        return <UtilityMasterManager canManage={canManage} />;
+        return <UtilityMasterManager canManage={canManageMasters} />;
       default:
         return <div className="text-center p-8 text-gray-500">{t?.common?.noData || 'No data available'}</div>;
     }

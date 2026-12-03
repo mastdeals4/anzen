@@ -38,7 +38,11 @@ interface Customer {
 
 export function Customers() {
   const { t } = useLanguage();
-  const { profile } = useAuth();
+  const { profile, hasPermission } = useAuth();
+  const canManageCustomers =
+    hasPermission('action.crm.create_inquiry') ||
+    hasPermission('action.crm.edit_inquiry') ||
+    hasPermission('action.sales_orders.manage');
   const [customers, setCustomers] = useState<Customer[]>([]);
   const [loading, setLoading] = useState(true);
   const [modalOpen, setModalOpen] = useState(false);
@@ -253,24 +257,26 @@ export function Customers() {
             <h1 className="text-lg sm:text-xl font-bold text-gray-900 tracking-tight">{t('customers.title')}</h1>
             <p className="text-xs text-gray-500 mt-0.5">Manage your customer relationships</p>
           </div>
-          <button
-            onClick={() => {
-              setEditingCustomer(null);
-              resetForm();
-              setModalOpen(true);
-            }}
-            className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 text-white rounded-lg text-xs font-semibold hover:bg-blue-700 shadow-xs transition"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            {t('customers.addCustomer')}
-          </button>
+          {canManageCustomers && (
+            <button
+              onClick={() => {
+                setEditingCustomer(null);
+                resetForm();
+                setModalOpen(true);
+              }}
+              className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 text-white rounded-lg text-xs font-semibold hover:bg-blue-700 shadow-xs transition"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              {t('customers.addCustomer')}
+            </button>
+          )}
         </div>
 
         <DataTable
           data={customers}
           columns={columns}
           loading={loading}
-          actions={(customer) => (
+          actions={canManageCustomers ? (customer) => (
             <div className="flex items-center gap-2">
               <button
                 onClick={() => handleEdit(customer)}
@@ -285,7 +291,7 @@ export function Customers() {
                 <Trash2 className="w-4 h-4" />
               </button>
             </div>
-          )}
+          ) : undefined}
         />
       </div>
 

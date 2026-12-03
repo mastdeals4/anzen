@@ -223,10 +223,10 @@ interface ChallanItem {
 
 export function Sales() {
   const { t } = useLanguage();
-  const { profile } = useAuth();
+  const { profile, hasPermission } = useAuth();
   const { navigationData, clearNavigationData, setCurrentPage } = useNavigation();
   const { dateRange } = useFinance();
-  const isFinancialEditor = profile?.role === 'admin' || profile?.role === 'accounts';
+  const isFinancialEditor = hasPermission('action.sales.manage');
   const [activeTab, setActiveTab] = useState<'active' | 'posted' | 'drafts' | 'cancelled'>('active');
   const [invoices, setInvoices] = useState<SalesInvoice[]>([]);
   const [customers, setCustomers] = useState<Customer[]>([]);
@@ -792,20 +792,36 @@ export function Sales() {
   const loadBatches = async () => {
     try {
       // Load ALL batches for reference (including 0 stock for delivery challan invoices)
-      const { data, error } = await supabase
-        .from('batches')
-        .select(
-          'id, batch_number, product_id, make_id, current_stock, import_price, duty_charges, freight_charges, other_charges, import_quantity, import_date, expiry_date, product_sources!batches_make_id_fkey(supplier_name, grade)'
-        )
-        .eq('is_active', true)
-        .order('import_date', { ascending: true });
+      const [{ data, error }, costingRes] = await Promise.all([
+        supabase
+          .from('batches')
+          .select(
+            'id, batch_number, product_id, make_id, current_stock, import_quantity, import_date, expiry_date, product_sources!batches_make_id_fkey(supplier_name, grade)'
+          )
+          .eq('is_active', true)
+          .order('import_date', { ascending: true }),
+        (hasPermission('sensitive.batches.purchase_price') || hasPermission('sensitive.batches.landed_cost'))
+          ? supabase.rpc('get_batches_costing_list')
+          : Promise.resolve({ data: null, error: null }),
+      ]);
 
       if (error) throw error;
+      const costingMap = new Map<string, any>();
+      if (!costingRes.error && Array.isArray(costingRes.data)) {
+        for (const c of costingRes.data) costingMap.set(c.id, c);
+      }
       setBatches(
-        (data || []).map((batch) => ({
-          ...batch,
-          product_sources: normalizeNestedRelation(batch.product_sources),
-        }))
+        (data || []).map((batch) => {
+          const c = costingMap.get(batch.id) || {};
+          return {
+            ...batch,
+            import_price: Number(c.import_price) || 0,
+            duty_charges: Number(c.duty_charges) || 0,
+            freight_charges: Number(c.freight_charges) || 0,
+            other_charges: Number(c.other_charges) || 0,
+            product_sources: normalizeNestedRelation(batch.product_sources),
+          };
+        })
       );
     } catch (error) {
       console.error('Error loading batches:', error);
@@ -1237,7 +1253,7 @@ export function Sales() {
       const { data: challanItems, error } = await supabase
         .from('delivery_challan_items')
         .select(
-          'id, product_id, batch_id, quantity, products(product_name, product_code), batches(batch_number, import_price, duty_charges, freight_charges, other_charges, import_quantity, make_id, product_sources!batches_make_id_fkey(supplier_name, grade))'
+          'id, product_id, batch_id, quantity, products(product_name, product_code), batches(batch_number, import_quantity, make_id, product_sources!batches_make_id_fkey(supplier_name, grade))'
         )
         .eq('challan_id', challanId);
 
@@ -2565,11 +2581,7 @@ export function Sales() {
     },
   ];
 
-  const canManage =
-    profile?.role === 'admin' ||
-    profile?.role === 'accounts' ||
-    profile?.role === 'sales' ||
-    profile?.role === 'warehouse';
+  const canManage = hasPermission('action.sales.manage');
 
   const isAdmin = profile?.role === 'admin';
 
