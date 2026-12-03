@@ -123,14 +123,17 @@ interface PurchaseInvoice {
 
 interface PurchaseInvoiceManagerProps {
   canManage: boolean;
+  canApprove?: boolean;
   onPayInvoice?: (invoice: { id: string; invoice_number: string; supplier_id: string; balance_amount: number }) => void;
   initialViewInvoiceId?: string | null;
   onInitialViewHandled?: () => void;
 }
 
-export function PurchaseInvoiceManager({ canManage, onPayInvoice, initialViewInvoiceId, onInitialViewHandled }: PurchaseInvoiceManagerProps) {
+export function PurchaseInvoiceManager({ canManage, canApprove, onPayInvoice, initialViewInvoiceId, onInitialViewHandled }: PurchaseInvoiceManagerProps) {
   const { profile, accessibleModules } = useAuth();
   const hasManageAccess = canManage || profile?.role === 'admin' || profile?.role === 'accounts' || profile?.role === 'manager' || accessibleModules.has('purchase-invoices') || accessibleModules.has('finance');
+  const canOperatePI = hasManageAccess;
+  const canApproveOrDeletePI = canApprove ?? (profile?.role === 'admin' || profile?.role === 'accounts');
   const { dateRange } = useFinance();
   const { navigationData, clearNavigationData } = useNavigation();
   const { t, language } = useLanguage();
@@ -745,6 +748,10 @@ export function PurchaseInvoiceManager({ canManage, onPayInvoice, initialViewInv
   };
 
   const updateReceivingApproval = async (invoice: PurchaseInvoice, action: 'submit' | 'approve') => {
+    if (!canApproveOrDeletePI) {
+      showToast({ type: 'error', title: 'Forbidden', message: 'Only Admin or Accounts can submit or approve inward receiving.' });
+      return;
+    }
     const rpc = action === 'submit' ? 'submit_purchase_invoice_for_receiving' : 'approve_purchase_invoice_for_receiving';
     const { error } = await supabase.rpc(rpc, { p_purchase_invoice_id: invoice.id });
     if (error) {
@@ -931,6 +938,10 @@ export function PurchaseInvoiceManager({ canManage, onPayInvoice, initialViewInv
   };
 
   const handleDelete = async (invoice: PurchaseInvoice) => {
+    if (!canApproveOrDeletePI) {
+      showToast({ type: 'error', title: 'Forbidden', message: 'Only Admin or Accounts can delete purchase invoices.' });
+      return;
+    }
     const confirmed = await showConfirm({
       title: 'Delete Purchase Invoice',
       message: `Are you sure you want to delete invoice "${invoice.invoice_number}"? This action cannot be undone.`,
@@ -957,7 +968,7 @@ export function PurchaseInvoiceManager({ canManage, onPayInvoice, initialViewInv
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
 
-    if (!canManage) {
+    if (!canOperatePI) {
       showToast({ type: 'error', title: 'Error', message: 'You do not have permission to manage purchase invoices' });
       return;
     }
@@ -1436,16 +1447,16 @@ export function PurchaseInvoiceManager({ canManage, onPayInvoice, initialViewInv
                   <td className="px-3 py-2 whitespace-nowrap text-center text-xs">
                     <div className="flex items-center justify-center gap-1.5 whitespace-nowrap">
                       <FinanceActionButton action="view" label="View Details" onClick={() => handleOpenView(invoice)} />
-                      {canManage && (
+                      {canOperatePI && (
                         <FinanceActionButton action="edit" onClick={() => handleOpenEdit(invoice)} />
                       )}
-                      {canManage && (!invoice.receiving_approval_status || invoice.receiving_approval_status === 'draft' || invoice.receiving_approval_status === 'rejected') && (
+                      {canApproveOrDeletePI && (!invoice.receiving_approval_status || invoice.receiving_approval_status === 'draft' || invoice.receiving_approval_status === 'rejected') && (
                         <button onClick={() => void updateReceivingApproval(invoice, 'submit')} className="text-blue-600 hover:text-blue-800 text-xs px-1.5 py-0.5 rounded bg-blue-50" title="Submit for inward approval">Submit</button>
                       )}
-                      {canManage && invoice.receiving_approval_status === 'pending_approval' && (
+                      {canApproveOrDeletePI && invoice.receiving_approval_status === 'pending_approval' && (
                         <button onClick={() => void updateReceivingApproval(invoice, 'approve')} className="text-green-600 hover:text-green-800 text-xs px-1.5 py-0.5 rounded bg-green-50" title="Approve for inward">Approve</button>
                       )}
-                      {canManage && onPayInvoice && invoice.status !== 'paid' && invoice.balance_amount > 0 && (
+                      {canApproveOrDeletePI && onPayInvoice && invoice.status !== 'paid' && invoice.balance_amount > 0 && (
                         <button
                           onClick={() => onPayInvoice({ id: invoice.id, invoice_number: invoice.invoice_number, supplier_id: invoice.supplier_id, balance_amount: invoice.balance_amount })}
                           className="text-green-600 hover:text-green-800 p-1 rounded hover:bg-green-50"
@@ -1454,7 +1465,7 @@ export function PurchaseInvoiceManager({ canManage, onPayInvoice, initialViewInv
                           <CreditCard className="w-4 h-4" />
                         </button>
                       )}
-                      {canManage && (
+                      {canApproveOrDeletePI && (
                         <FinanceActionButton action="delete" onClick={() => handleDelete(invoice)} disabled={deleting} />
                       )}
                     </div>
@@ -1569,7 +1580,7 @@ export function PurchaseInvoiceManager({ canManage, onPayInvoice, initialViewInv
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5 pt-1.5 border-t border-slate-200/80">
-                      {canManage && onPayInvoice && invoice.status !== 'paid' && invoice.balance_amount > 0 && (
+                      {canApproveOrDeletePI && onPayInvoice && invoice.status !== 'paid' && invoice.balance_amount > 0 && (
                         <button
                           type="button"
                           onClick={() => onPayInvoice({ id: invoice.id, invoice_number: invoice.invoice_number, supplier_id: invoice.supplier_id, balance_amount: invoice.balance_amount })}
@@ -1579,7 +1590,7 @@ export function PurchaseInvoiceManager({ canManage, onPayInvoice, initialViewInv
                           <span>{t('paymentVouchers.pay', 'Pay')}</span>
                         </button>
                       )}
-                      {canManage && (!invoice.receiving_approval_status || invoice.receiving_approval_status === 'draft' || invoice.receiving_approval_status === 'rejected') && (
+                      {canApproveOrDeletePI && (!invoice.receiving_approval_status || invoice.receiving_approval_status === 'draft' || invoice.receiving_approval_status === 'rejected') && (
                         <button
                           type="button"
                           onClick={() => void updateReceivingApproval(invoice, 'submit')}
@@ -1588,7 +1599,7 @@ export function PurchaseInvoiceManager({ canManage, onPayInvoice, initialViewInv
                           {t('purchaseInvoices.submitInward', 'Submit Inward')}
                         </button>
                       )}
-                      {canManage && invoice.receiving_approval_status === 'pending_approval' && (
+                      {canApproveOrDeletePI && invoice.receiving_approval_status === 'pending_approval' && (
                         <button
                           type="button"
                           onClick={() => void updateReceivingApproval(invoice, 'approve')}
@@ -1597,7 +1608,7 @@ export function PurchaseInvoiceManager({ canManage, onPayInvoice, initialViewInv
                           {t('purchaseInvoices.approveInward', 'Approve Inward')}
                         </button>
                       )}
-                      {canManage && (
+                      {canApproveOrDeletePI && (
                         <button
                           type="button"
                           onClick={() => handleDelete(invoice)}

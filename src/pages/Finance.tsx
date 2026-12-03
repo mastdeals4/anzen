@@ -395,7 +395,7 @@ function FinanceContent() {
     switch (activeTab) {
       case 'purchase':
         if (!hasPurchaseInvoices) return <div className="p-8 text-center text-gray-500">Access denied</div>;
-        return <PurchaseInvoiceManager canManage={canManagePurchaseInvoices} initialViewInvoiceId={focusPurchaseInvoiceId} onInitialViewHandled={() => setFocusPurchaseInvoiceId(null)} />;
+        return <PurchaseInvoiceManager canManage={canManagePurchaseInvoices} canApprove={canManage} initialViewInvoiceId={focusPurchaseInvoiceId} onInitialViewHandled={() => setFocusPurchaseInvoiceId(null)} />;
       case 'receipt':
         return <ReceiptVoucherManager canManage={canManage} initialViewVoucherId={focusReceiptId} onInitialViewHandled={() => setFocusReceiptId(null)} prefillFromBankReconciliation={receiptReconPrefill} onBankReconciliationPrefillConsumed={() => setReceiptReconPrefill(null)} onOpenBankReconciliation={handleOpenBankReconciliation} />;
       case 'payment':
