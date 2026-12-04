@@ -2644,6 +2644,14 @@ export function ExpenseManager({
         posting_lifecycle: lifecycle,
         effective_posting_state: lifecycle?.effective_posting_state || 'AMBIGUOUS',
       } : e));
+      setViewingExpense(prev => prev && prev.id === id ? {
+        ...prev,
+        approval_status: 'approved',
+        approved_by: profile?.id ?? null,
+        approved_at: new Date().toISOString(),
+        posting_lifecycle: lifecycle,
+        effective_posting_state: lifecycle?.effective_posting_state || 'AMBIGUOUS',
+      } : prev);
     } catch (err: any) {
       alert('Failed to approve: ' + err.message);
     } finally {
@@ -2681,6 +2689,7 @@ export function ExpenseManager({
         notifyFinanceReconciliationRefresh();
       }
 
+      emitErpSync('expenses', 'rejected', { entityId: rejectionTarget.id });
       const lifecycle = await getEffectiveExpensePostingState(rejectionTarget.id);
       setExpenses(prev => prev.map(e => e.id === rejectionTarget.id ? {
         ...e,
@@ -2689,6 +2698,13 @@ export function ExpenseManager({
         posting_lifecycle: lifecycle,
         effective_posting_state: lifecycle?.effective_posting_state || 'AMBIGUOUS',
       } : e));
+      setViewingExpense(prev => prev && prev.id === rejectionTarget.id ? {
+        ...prev,
+        approval_status: 'rejected',
+        rejection_reason: rejectionReason,
+        posting_lifecycle: lifecycle,
+        effective_posting_state: lifecycle?.effective_posting_state || 'AMBIGUOUS',
+      } : prev);
       setRejectionModalOpen(false);
       setRejectionTarget(null);
       setRejectionReason('');
@@ -6634,7 +6650,29 @@ export function ExpenseManager({
                 </div>
 
             {/* ── FOOTER ── */}
-            <div className="px-4 py-2 flex justify-end gap-2">
+            <div className="px-4 py-2 flex items-center justify-end gap-2">
+              {isAdmin && simplifiedViewingStatus.approval === 'Pending' && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void handleApproveExpense(viewingExpense.id)}
+                    disabled={approvalLoading === viewingExpense.id}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-white bg-green-600 rounded hover:bg-green-700 disabled:opacity-50"
+                  >
+                    <CheckCircle className="w-3.5 h-3.5" />
+                    {approvalLoading === viewingExpense.id ? 'Approving...' : 'Approve'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setRejectionTarget({ id: viewingExpense.id, type: 'expense' }); setRejectionModalOpen(true); }}
+                    disabled={approvalLoading === viewingExpense.id}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium text-white bg-red-600 rounded hover:bg-red-700 disabled:opacity-50"
+                  >
+                    <XCircle className="w-3.5 h-3.5" />
+                    Reject
+                  </button>
+                </>
+              )}
               {canManage && viewingExpense.approval_status !== 'cancelled' && (
                 <button
                   onClick={() => { handleEdit(viewingExpense); setViewModalOpen(false); setViewingExpense(null); }}
