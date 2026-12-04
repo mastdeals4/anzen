@@ -345,7 +345,7 @@ export function Dashboard() {
 
   const quickLinks: { label: string; page: string; icon: ElementType; color: string }[] = [];
   if (isAdmin || isSales) {
-    quickLinks.push({ label: 'Go to Command Center', page: 'command-center', icon: Zap, color: 'bg-blue-50 hover:bg-blue-100 text-blue-700' });
+    quickLinks.push({ label: 'Go to CRM Inbox', page: 'crm', icon: Zap, color: 'bg-blue-50 hover:bg-blue-100 text-blue-700' });
     quickLinks.push({ label: 'View All Inquiries', page: 'crm', icon: UserCircle, color: 'bg-gray-50 hover:bg-gray-100 text-gray-700' });
     quickLinks.push({ label: 'Sales Orders', page: 'sales-orders', icon: FileText, color: 'bg-gray-50 hover:bg-gray-100 text-gray-700' });
   }

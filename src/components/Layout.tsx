@@ -10,7 +10,7 @@ import { ApprovalNotifications } from './ApprovalNotifications';
 import {
   LayoutDashboard, UsersRound, UserRound, ClipboardCheck, Truck, ReceiptText,
   Package, Boxes, Warehouse, ClipboardList, FileInput, Container, Landmark,
-  Calculator, BadgeDollarSign, BarChart3, ListChecks, Zap, Settings,
+  Calculator, BadgeDollarSign, BarChart3, ListChecks, Settings,
   LogOut, Menu, X, Globe, Calendar, Search, MoreHorizontal, ChevronRight, FolderArchive,
 } from 'lucide-react';
 import logo from '../assets/Untitled-1.svg';
@@ -239,7 +239,6 @@ export function Layout({ children }: LayoutProps) {
     { id: 'pricing-dashboard',   label: t('nav.pricingOverview', 'Pricing Overview'),   icon: BadgeDollarSign },
     { id: 'reports',             label: t('nav.reports', 'Reports'),                    icon: BarChart3 },
     { id: 'tasks',               label: t('nav.tasks'),                icon: ListChecks },
-    { id: 'command-center',      label: t('nav.commandCenter'),        icon: Zap },
     { id: 'settings',            label: t('nav.settings'),             icon: Settings },
   ];
 
@@ -251,7 +250,7 @@ export function Layout({ children }: LayoutProps) {
     { label: t('nav.groupFinance', 'Finance'),     items: allItems.filter(i => ['finance', 'price-calculator'].includes(i.id)) },
     { label: t('nav.groupPricing', 'Pricing'),     items: allItems.filter(i => ['pricing-dashboard'].includes(i.id)) },
     { label: t('nav.groupReports', 'Reports'),     items: allItems.filter(i => ['reports'].includes(i.id)) },
-    { label: t('nav.groupSystem', 'System'),       items: allItems.filter(i => ['tasks', 'command-center', 'settings'].includes(i.id)) },
+    { label: t('nav.groupSystem', 'System'),       items: allItems.filter(i => ['tasks', 'settings'].includes(i.id)) },
   ];
 
   // Helper: check if a module is accessible using the exact same reusable guard as App.tsx.
@@ -264,7 +263,7 @@ export function Layout({ children }: LayoutProps) {
     setLanguage(language === 'en' ? 'id' : 'en');
   };
 
-  const showDateRange = !['dashboard', 'crm', 'command-center', 'settings', 'reports'].includes(currentPage);
+  const showDateRange = !['dashboard', 'crm', 'settings', 'reports'].includes(currentPage);
 
   const navigate = (id: string) => {
     setCurrentPage(id);

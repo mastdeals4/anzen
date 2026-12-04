@@ -120,8 +120,8 @@ interface CreditNote {
   } | null;
   nota_retur?: {
     id: string;
-    nomor_nota_retur: string;
-    tanggal_nota_retur: string;
+    nota_retur_number: string;
+    return_date: string;
     status: string;
   } | null;
 }
@@ -346,7 +346,7 @@ export function CreditNotes() {
           material_returns:material_return_id(id, return_number, return_date, status, restocked),
           sales_invoices:original_invoice_id(id, invoice_number),
           journal_entries:journal_entry_id(id, entry_number, entry_date),
-          nota_retur:nota_retur_id(id, nomor_nota_retur, tanggal_nota_retur, status)
+          nota_retur:nota_retur_id(id, nota_retur_number, return_date, status)
         `)
         .order('created_at', { ascending: false });
 
@@ -1124,8 +1124,8 @@ export function CreditNotes() {
 
   const handleOpenNotaReturModal = (cn: CreditNote) => {
     setTargetCreditNoteForNotaRetur(cn);
-    setNomorNotaRetur(cn.nota_retur?.nomor_nota_retur || '');
-    setTanggalNotaRetur(cn.nota_retur?.tanggal_nota_retur || cn.credit_note_date || new Date().toISOString().split('T')[0]);
+    setNomorNotaRetur(cn.nota_retur?.nota_retur_number || '');
+    setTanggalNotaRetur(cn.nota_retur?.return_date || cn.credit_note_date || new Date().toISOString().split('T')[0]);
     setNotaReturModalOpen(true);
   };
 
@@ -1370,7 +1370,7 @@ export function CreditNotes() {
       label: 'GL & Tax Nota Retur',
       render: (_value: any, cn: CreditNote) => {
         const glEntry = cn.journal_entries?.entry_number;
-        const notaReturNum = cn.nota_retur?.nomor_nota_retur;
+        const notaReturNum = cn.nota_retur?.nota_retur_number;
 
         return (
           <div className="flex flex-col gap-1 text-xs">

@@ -119,7 +119,7 @@ export function GmailBrowserInbox() {
       fromName: from.name,
       date: message.date || new Date().toISOString(),
     }));
-    setCurrentPage('command-center');
+    setCurrentPage('crm');
   };
 
   const linkToInquiry = async (message: InboxMessage) => {

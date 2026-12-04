@@ -7,6 +7,8 @@ import { extractInquiryFromEmail, isLikelySubjectOrCompanyHeading } from '../../
 import { resolveSourceEmailInquiry } from '../../../utils/uuid';
 import { showToast } from '../../ToastNotification';
 import { getSignedUrlCached } from '../../../utils/signedUrlCache';
+import { SourceReplyReviewModal } from '../SourceReplyReviewModal';
+import { detectSupplierSourceReplyEmail, type SourceType } from '../../../services/sourceReplyParser';
 import {
   Inbox,
   Mail,
@@ -250,6 +252,16 @@ export function CrmOmnichannelInbox({
   const [stockModalOpen, setStockModalOpen] = useState(false);
   const [followUpModalOpen, setFollowUpModalOpen] = useState(false);
   const [disambiguationModalOpen, setDisambiguationModalOpen] = useState(false);
+  const [sourceReplyEmail, setSourceReplyEmail] = useState<{
+    subject: string;
+    body: string;
+    fromEmail?: string;
+    fromName?: string;
+    receivedAt?: string;
+    gmailMessageId?: string | null;
+    gmailThreadId?: string | null;
+    sourceTypeHint?: SourceType;
+  } | null>(null);
 
   const handleExtractAndCreate = async (conv: InboxConversation) => {
     setIsExtractingAi(true);
@@ -2144,6 +2156,14 @@ export function CrmOmnichannelInbox({
                   latestMsg?.internalDateMs ?? latestMsg?.date ?? selectedConversation.timestamp
                 );
                 const headerMailbox = selectedConversation.mailboxAccount || activeMailbox;
+                const supplierCheck =
+                  selectedConversation.channel === 'email'
+                    ? detectSupplierSourceReplyEmail({
+                        fromEmail: selectedConversation.senderAddress || latestMsg?.from || '',
+                        subject: selectedConversation.subject || latestMsg?.subject || '',
+                        intent: selectedConversation.intent || null,
+                      })
+                    : { isSupplierSource: false, sourceTypeHint: 'india' as SourceType };
 
                 return (
                   <div className="p-3 border-b border-gray-200 bg-gray-50 flex items-start justify-between gap-3 flex-wrap">
@@ -2213,6 +2233,28 @@ export function CrmOmnichannelInbox({
                     </div>
 
                     <div className="flex items-center gap-2 flex-wrap shrink-0">
+                      {selectedConversation.channel === 'email' && supplierCheck.isSupplierSource && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSourceReplyEmail({
+                              subject: selectedConversation.subject || latestMsg?.subject || '',
+                              body: latestMsg?.body || selectedConversation.snippet || '',
+                              fromEmail: selectedConversation.senderAddress || latestMsg?.from || '',
+                              fromName: selectedConversation.senderName || latestMsg?.from || '',
+                              receivedAt: latestMsg?.date || selectedConversation.timestamp,
+                              gmailMessageId: latestMsg?.id || selectedConversation.gmailMessageId || null,
+                              gmailThreadId: selectedConversation.gmailThreadId || null,
+                              sourceTypeHint: supplierCheck.sourceTypeHint,
+                            });
+                          }}
+                          className="px-2.5 py-1 bg-purple-50 hover:bg-purple-100 text-purple-700 border border-purple-200 text-xs font-semibold rounded shadow-2xs flex items-center gap-1 cursor-pointer"
+                          title="Parse supplier India/China reply and save to inquiry pricing options"
+                        >
+                          <Sparkles className="w-3 h-3" />
+                          <span>Parse Source Reply</span>
+                        </button>
+                      )}
                       {selectedConversation.inquiryId ? (
                         <button
                           onClick={() =>
@@ -3183,6 +3225,18 @@ export function CrmOmnichannelInbox({
             </div>
           )}
         </>
+      )}
+      {sourceReplyEmail && (
+        <SourceReplyReviewModal
+          open={!!sourceReplyEmail}
+          onClose={() => setSourceReplyEmail(null)}
+          onSaved={() => {
+            setSourceReplyEmail(null);
+            void loadConversations();
+          }}
+          email={sourceReplyEmail}
+          sourceTypeHint={sourceReplyEmail.sourceTypeHint}
+        />
       )}
     </div>
   );

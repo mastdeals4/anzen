@@ -652,7 +652,7 @@ export function SalesDashboard() {
           </div>
           <div className="p-3 space-y-1.5">
             {([
-              { label: 'Command Center', sub: 'Email, inquiries, actions', icon: Zap, page: 'command-center', color: 'bg-blue-50 hover:bg-blue-100 text-blue-700' },
+              { label: 'CRM Inbox', sub: 'Email, WhatsApp, inquiries', icon: Zap, page: 'crm', color: 'bg-blue-50 hover:bg-blue-100 text-blue-700' },
               { label: 'Kunal Price Queue', sub: 'Pricing worksheet', icon: FileText, page: 'pricing-worksheet', color: 'bg-purple-50 hover:bg-purple-100 text-purple-700' },
               { label: 'Email Inbox', sub: 'Gmail-linked inbox', icon: Mail, page: 'crm', color: 'bg-gray-50 hover:bg-gray-100 text-gray-700' },
               { label: 'Delivery Log', sub: 'Track sent emails', icon: Inbox, page: 'crm', color: 'bg-gray-50 hover:bg-gray-100 text-gray-700' },

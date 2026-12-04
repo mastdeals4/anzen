@@ -41,8 +41,8 @@ test('Sidebar and Mobile Navigation Cleanup Verification', async (t) => {
     // REPORTS: reports
     assert.match(layoutContent, /\['reports'\]/);
 
-    // SYSTEM: tasks, command-center, settings
-    assert.match(layoutContent, /\['tasks',\s*'command-center',\s*'settings'\]/);
+    // SYSTEM: tasks, settings
+    assert.match(layoutContent, /\['tasks',\s*'settings'\]/);
   });
 
   await t.test('3. Semantic Lucide icon system is properly utilized', () => {
@@ -64,7 +64,6 @@ test('Sidebar and Mobile Navigation Cleanup Verification', async (t) => {
     assert.match(layoutContent, /{\s*id:\s*'pricing-dashboard',\s*label:\s*t\('nav\.pricingOverview',\s*'Pricing Overview'\),\s*icon:\s*BadgeDollarSign\s*}/);
     assert.match(layoutContent, /{\s*id:\s*'reports',\s*label:\s*t\('nav\.reports',\s*'Reports'\),\s*icon:\s*BarChart3\s*}/);
     assert.match(layoutContent, /{\s*id:\s*'tasks',\s*label:\s*t\('nav\.tasks'\),\s*icon:\s*ListChecks\s*}/);
-    assert.match(layoutContent, /{\s*id:\s*'command-center',\s*label:\s*t\('nav\.commandCenter'\),\s*icon:\s*Zap\s*}/);
     assert.match(layoutContent, /{\s*id:\s*'settings',\s*label:\s*t\('nav\.settings'\),\s*icon:\s*Settings\s*}/);
   });
 

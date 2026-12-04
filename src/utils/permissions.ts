@@ -59,7 +59,6 @@ export const ALL_MODULES = [
   { id: 'tax-compliance', label: 'Tax Compliance' },
   { id: 'price-calculator', label: 'Price Calculator' },
   { id: 'crm', label: 'CRM' },
-  { id: 'command-center', label: 'Command Center' },
   { id: 'tasks', label: 'Tasks' },
   { id: 'inventory', label: 'Inventory Adjustments' },
   { id: 'document-bank', label: 'Document Bank' },
@@ -101,7 +100,7 @@ const ROLE_DEFAULT_MODULES: Record<UserRole, ModuleId[]> = {
     'dashboard', 'products', 'batches', 'stock', 'customers',
     'sales-orders', 'delivery-challan', 'sales', 'purchase-orders',
     'import-requirements', 'import-containers', 'finance', 'price-calculator',
-    'crm', 'command-center', 'tasks', 'inventory', 'document-bank', 'reports',
+    'crm', 'tasks', 'inventory', 'document-bank', 'reports',
     'pricing-dashboard',
     // Internal pricing (Sourcing Outbox, Pricing Worksheet, Price History) is
     // strictly restricted to Owner & Admin.
@@ -116,7 +115,7 @@ const ROLE_DEFAULT_MODULES: Record<UserRole, ModuleId[]> = {
   sales: [
     'dashboard', 'products', 'stock', 'customers', 'sales-orders',
     'delivery-challan', 'sales', 'purchase-orders', 'import-requirements',
-    'price-calculator', 'crm', 'command-center', 'tasks', 'document-bank', 'settings',
+    'price-calculator', 'crm', 'tasks', 'document-bank', 'settings',
     // Pricing for sales = Pricing Overview only.
     // No Sourcing Outbox. No Pricing Worksheet. No Price History.
     'pricing-dashboard',

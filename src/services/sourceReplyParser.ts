@@ -583,3 +583,46 @@ export async function findInquiryCandidates(hint: {
 
 export { isProductMatch } from '../utils/productMatcher';
 
+/**
+ * Determines whether an inbox email is an India/China supplier source reply
+ * (and infers sourceTypeHint) so ordinary customer emails do not show
+ * the "Parse Source Reply" action.
+ */
+export function detectSupplierSourceReplyEmail(params: {
+  fromEmail?: string | null;
+  subject?: string | null;
+  intent?: string | null;
+}): { isSupplierSource: boolean; sourceTypeHint: SourceType } {
+  const from = (params.fromEmail || '').trim().toLowerCase();
+  const subject = (params.subject || '').trim().toLowerCase();
+  const intent = (params.intent || '').trim().toLowerCase();
+
+  const isChina = /\.cn\b|\.hk\b|\bchina\b|\bshanghai\b|\bbeijing\b|\bguangzhou\b|\bshenzhen\b/i.test(
+    `${from} ${subject}`
+  );
+  const sourceTypeHint: SourceType = isChina ? 'china' : 'india';
+
+  if (intent === 'supplier_offer' || intent === 'source_reply') {
+    return { isSupplierSource: true, sourceTypeHint };
+  }
+
+  // Known supplier / sourcing sender keywords or India/China sourcing domains
+  if (
+    /supplier|vendor|source|anzen\.co\.in|anzen\.in|shubham\.co\.in|lunkad\.com/i.test(from) ||
+    /@[^>\s]+\.(co\.in|in|cn|hk)\b/i.test(from)
+  ) {
+    return { isSupplierSource: true, sourceTypeHint };
+  }
+
+  // Explicit supplier RFQ / source reply subjects (exclude Indonesian customer domains unless explicit source reply)
+  const isIndonesianCustomerDomain = /@[^>\s]+\.(co\.id|id)\b/i.test(from) && !/avira\.co\.id|sapharmajaya\.co\.id/i.test(from);
+  if (
+    !isIndonesianCustomerDomain &&
+    /\b(pricing request|india rfq|china rfq|source reply|supplier quote|sent to india|sent to china)\b/i.test(subject)
+  ) {
+    return { isSupplierSource: true, sourceTypeHint };
+  }
+
+  return { isSupplierSource: false, sourceTypeHint };
+}
+

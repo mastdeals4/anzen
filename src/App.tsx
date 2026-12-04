@@ -16,7 +16,6 @@ const Stock = lazy(() => import('./pages/Stock').then(m => ({ default: m.Stock }
 const Batches = lazy(() => import('./pages/Batches').then(m => ({ default: m.Batches })));
 const Inventory = lazy(() => import('./pages/Inventory').then(m => ({ default: m.Inventory })));
 const CRM = lazy(() => import('./pages/CRM').then(m => ({ default: m.CRM })));
-const CRMCommandCenter = lazy(() => import('./pages/CRMCommandCenter').then(m => ({ default: m.CRMCommandCenter })));
 const Tasks = lazy(() => import('./pages/Tasks').then(m => ({ default: m.Tasks })));
 const DeliveryChallan = lazy(() => import('./pages/DeliveryChallan').then(m => ({ default: m.DeliveryChallan })));
 const Sales = lazy(() => import('./pages/Sales').then(m => ({ default: m.Sales })));
@@ -140,8 +139,6 @@ function AppContent() {
         return <CRM />;
       case 'document-bank':
         return <DocumentBankPage />;
-      case 'command-center':
-        return <CRMCommandCenter />;
       case 'sales-team':
         return <SalesTeam />;
       case 'tasks':

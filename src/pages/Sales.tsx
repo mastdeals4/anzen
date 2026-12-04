@@ -223,7 +223,7 @@ interface ChallanItem {
 
 export function Sales() {
   const { t } = useLanguage();
-  const { profile, hasPermission } = useAuth();
+  const { profile, hasPermission, canAccessPage } = useAuth();
   const { navigationData, clearNavigationData, setCurrentPage } = useNavigation();
   const { dateRange } = useFinance();
   const isFinancialEditor = hasPermission('action.sales.manage');
@@ -2642,29 +2642,33 @@ export function Sales() {
             </h1>
             <p className="text-xs text-gray-500 mt-0.5">{t('sales.invoices')}</p>
           </div>
-          {canManage && (
+          {(canManage || canAccessPage('credit-notes')) && (
             <div className="flex items-center gap-2">
-              <button
-                onClick={async () => {
-                  resetForm();
-                  const nextInvoiceNumber = await generateNextInvoiceNumber();
-                  setFormData((prev) => ({ ...prev, invoice_number: nextInvoiceNumber }));
-                  setModalOpen(true);
-                }}
-                className="flex items-center gap-1.5 bg-blue-600 text-white px-3 py-1.5 rounded-lg text-xs font-semibold hover:bg-blue-700 shadow-xs transition"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                {t('sales.createInvoice')}
-              </button>
-              <button
-                onClick={() => {
-                  setCurrentPage('credit-notes');
-                }}
-                className="flex items-center gap-1.5 bg-red-600 text-white px-3 py-1.5 rounded-lg text-xs font-semibold hover:bg-red-700 shadow-xs transition"
-              >
-                <FileX className="w-3.5 h-3.5" />
-                {t('nav.creditNotes')}
-              </button>
+              {canManage && (
+                <button
+                  onClick={async () => {
+                    resetForm();
+                    const nextInvoiceNumber = await generateNextInvoiceNumber();
+                    setFormData((prev) => ({ ...prev, invoice_number: nextInvoiceNumber }));
+                    setModalOpen(true);
+                  }}
+                  className="flex items-center gap-1.5 bg-blue-600 text-white px-3 py-1.5 rounded-lg text-xs font-semibold hover:bg-blue-700 shadow-xs transition"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  {t('sales.createInvoice')}
+                </button>
+              )}
+              {canAccessPage('credit-notes') && (
+                <button
+                  onClick={() => {
+                    setCurrentPage('credit-notes');
+                  }}
+                  className="flex items-center gap-1.5 bg-red-600 text-white px-3 py-1.5 rounded-lg text-xs font-semibold hover:bg-red-700 shadow-xs transition"
+                >
+                  <FileX className="w-3.5 h-3.5" />
+                  {t('nav.creditNotes')}
+                </button>
+              )}
             </div>
           )}
         </div>
