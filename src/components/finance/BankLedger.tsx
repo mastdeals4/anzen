@@ -715,12 +715,12 @@ export default function BankLedger({ selectedBank: propSelectedBank }: BankLedge
             <table className="min-w-full divide-y divide-gray-200">
               <thead className="bg-gray-50 sticky top-0 z-10 shadow-[0_1px_0_0_rgba(229,231,235,1)]">
                 <tr>
-                  <th className="px-3 py-2 text-left text-[11px] font-semibold text-gray-700 uppercase tracking-wider whitespace-nowrap">Date</th>
-                  <th className="px-3 py-2 text-left text-[11px] font-semibold text-gray-700 uppercase tracking-wider">Description / Remarks</th>
-                  <th className="px-3 py-2 text-left text-[11px] font-semibold text-gray-700 uppercase tracking-wider whitespace-nowrap">Reference No.</th>
-                  <th className="px-3 py-2 text-right text-[11px] font-semibold text-gray-700 uppercase tracking-wider whitespace-nowrap">Debit (Dr)</th>
-                  <th className="px-3 py-2 text-right text-[11px] font-semibold text-gray-700 uppercase tracking-wider whitespace-nowrap">Credit (Cr)</th>
-                  <th className="px-3 py-2 text-right text-[11px] font-semibold text-gray-700 uppercase tracking-wider whitespace-nowrap">Balance</th>
+                  <th className="px-3 py-2 text-left text-[11px] font-semibold text-gray-700 uppercase tracking-wider whitespace-nowrap w-24">Date</th>
+                  <th className="px-3 py-2 text-left text-[11px] font-semibold text-gray-700 uppercase tracking-wider min-w-[200px]">Description / Remarks</th>
+                  <th className="px-3 py-2 text-left text-[11px] font-semibold text-gray-700 uppercase tracking-wider min-w-[140px] max-w-[220px]">Reference No.</th>
+                  <th className="px-3 py-2 text-right text-[11px] font-semibold text-gray-700 uppercase tracking-wider whitespace-nowrap w-28">Debit (Dr)</th>
+                  <th className="px-3 py-2 text-right text-[11px] font-semibold text-gray-700 uppercase tracking-wider whitespace-nowrap w-28">Credit (Cr)</th>
+                  <th className="px-3 py-2 text-right text-[11px] font-semibold text-gray-700 uppercase tracking-wider whitespace-nowrap w-32">Balance</th>
                 </tr>
               </thead>
               <tbody className="bg-white divide-y divide-gray-100">
@@ -771,7 +771,7 @@ export default function BankLedger({ selectedBank: propSelectedBank }: BankLedge
                         {new Date(entry.entry_date).toLocaleDateString('id-ID')}
                       </td>
                       <td
-                        className="px-3 py-2 text-xs text-gray-900 break-words whitespace-normal max-w-md"
+                        className="px-3 py-2 text-xs text-gray-900 break-words whitespace-normal max-w-sm"
                         title={entry.bank_narration && entry.bank_narration !== entry.particulars ? `Bank narration: ${entry.bank_narration}` : undefined}
                       >
                         <div>{entry.particulars}</div>
@@ -782,7 +782,7 @@ export default function BankLedger({ selectedBank: propSelectedBank }: BankLedge
                         )}
                       </td>
                       <td
-                        className="px-3 py-2 text-xs text-gray-600 font-mono whitespace-nowrap"
+                        className="px-3 py-2 text-xs text-gray-600 font-mono break-words whitespace-normal max-w-[220px]"
                         title={entry.canonical_reference && entry.canonical_reference !== entry.reference ? `Bank statement ref: ${entry.reference}` : undefined}
                       >
                         {entry.canonical_reference || entry.reference}

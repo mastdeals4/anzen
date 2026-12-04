@@ -4,10 +4,12 @@ import { useNavigation } from '../../../contexts/NavigationContext';
 import { showToast } from '../../ToastNotification';
 import { GmailLikeComposer } from '../GmailLikeComposer';
 import {
+  buildFollowUpHistoryByInquiry,
   buildProductOpportunities,
   getPendingQuotationsRegister,
   matchesAgeBucket,
   toJakartaDateStr,
+  type FollowUpHistoryEntry,
   type PendingQuoteAgeBucket,
   type ProductOpportunity,
 } from '../../../utils/crmFollowupEngine';
@@ -22,6 +24,9 @@ import {
   FileText,
   ShoppingCart,
   Send,
+  AlertTriangle,
+  History,
+  Mail,
 } from 'lucide-react';
 
 interface Props {
@@ -53,6 +58,16 @@ export function PendingQuotationsRegister({
   const [opportunities, setOpportunities] = useState<ProductOpportunity[]>([]);
   const [salesMembers, setSalesMembers] = useState<Array<{ id: string; name: string }>>([]);
   const [followUpEmailTargets, setFollowUpEmailTargets] = useState<any[] | null>(null);
+  const [followUpHistoryByInquiry, setFollowUpHistoryByInquiry] = useState<Map<string, FollowUpHistoryEntry[]>>(new Map());
+  const [historyModalTarget, setHistoryModalTarget] = useState<{
+    opp: ProductOpportunity;
+    entries: FollowUpHistoryEntry[];
+  } | null>(null);
+  const [followUpConfirmTarget, setFollowUpConfirmTarget] = useState<{
+    opp: ProductOpportunity;
+    composerRows: any[];
+    history: FollowUpHistoryEntry[];
+  } | null>(null);
 
   const [ageBucket, setAgeBucket] = useState<PendingQuoteAgeBucket>(initialAgeBucket);
   const [assignedTo, setAssignedTo] = useState<string>(initialAssignedTo);
@@ -76,7 +91,7 @@ export function PendingQuotationsRegister({
   const loadData = async () => {
     setLoading(true);
     try {
-      const [inqRes, itemsRes, salesRes, emailRes, logRes, linkRes] = await Promise.all([
+      const [inqRes, itemsRes, salesRes, emailRes, logRes, linkRes, timelineRes, profilesRes] = await Promise.all([
         supabase
           .from('crm_inquiries')
           .select('*')
@@ -91,14 +106,14 @@ export function PendingQuotationsRegister({
           .order('name'),
         supabase
           .from('crm_email_activities')
-          .select('inquiry_id, sent_date')
+          .select('id, inquiry_id, email_type, subject, to_email, sent_date, gmail_message_id, gmail_thread_id, created_by')
           .eq('email_type', 'sent')
           .not('inquiry_id', 'is', null)
           .order('sent_date', { ascending: false })
           .limit(1000),
         supabase
           .from('crm_activity_logs')
-          .select('inquiry_id')
+          .select('id, inquiry_id, activity_title, activity_description, activity_date, created_by, created_at')
           .in('activity_title', ['Quotation email sent', 'Follow-up reminder email sent'])
           .not('inquiry_id', 'is', null),
         supabase
@@ -106,6 +121,14 @@ export function PendingQuotationsRegister({
           .select('inquiry_id')
           .eq('link_type', 'customer_quote')
           .not('inquiry_id', 'is', null),
+        supabase
+          .from('crm_inquiry_timeline')
+          .select('id, inquiry_id, event_title, event_description, related_email_id, performed_by, event_timestamp, created_at')
+          .eq('event_title', 'Follow-up reminder email sent')
+          .not('inquiry_id', 'is', null),
+        supabase
+          .from('user_profiles')
+          .select('id, full_name'),
       ]);
 
       if (inqRes.error) throw inqRes.error;
@@ -132,6 +155,17 @@ export function PendingQuotationsRegister({
 
       setRawInquiries(inqRes.data || []);
       setRawItems(itemsRes.data || []);
+
+      const senderNameById = new Map<string, string>(
+        (profilesRes.data || []).map((p: any) => [p.id, p.full_name || 'Sales'])
+      );
+      const historyMap = buildFollowUpHistoryByInquiry({
+        timelineRows: timelineRes.data || [],
+        activityLogRows: logRes.data || [],
+        emailActivities: emailRes.data || [],
+        senderNameById,
+      });
+      setFollowUpHistoryByInquiry(historyMap);
 
       const opps = buildProductOpportunities({
         inquiries: inqRes.data || [],
@@ -289,6 +323,12 @@ export function PendingQuotationsRegister({
       return inqRow;
     });
 
+    const history = followUpHistoryByInquiry.get(opp.inquiryId) || [];
+    if (history.length > 0) {
+      setFollowUpConfirmTarget({ opp, composerRows, history });
+      return;
+    }
+
     setFollowUpEmailTargets(composerRows);
   };
 
@@ -414,6 +454,7 @@ export function PendingQuotationsRegister({
               <th className="py-2.5 px-3 text-center">Days Waiting</th>
               <th className="py-2.5 px-3 text-right">Quoted Price</th>
               <th className="py-2.5 px-3">Last Customer Comm.</th>
+              <th className="py-2.5 px-3">Follow-up History</th>
               <th className="py-2.5 px-3">Next Action</th>
               <th className="py-2.5 px-3">Salesperson</th>
               <th className="py-2.5 px-3">Status</th>
@@ -423,18 +464,21 @@ export function PendingQuotationsRegister({
           <tbody className="divide-y divide-slate-100 text-xs">
             {loading ? (
               <tr>
-                <td colSpan={11} className="py-10 text-center text-slate-400">
+                <td colSpan={12} className="py-10 text-center text-slate-400">
                   Loading pending quotations...
                 </td>
               </tr>
             ) : rows.length === 0 ? (
               <tr>
-                <td colSpan={11} className="py-10 text-center text-slate-500">
+                <td colSpan={12} className="py-10 text-center text-slate-500">
                   No pending quotations match the selected filter.
                 </td>
               </tr>
             ) : (
-              rows.map((opp) => (
+              rows.map((opp) => {
+                const reminderHistory = followUpHistoryByInquiry.get(opp.inquiryId) || [];
+                const latestReminder = reminderHistory.length > 0 ? reminderHistory[reminderHistory.length - 1] : null;
+                return (
                 <tr
                   key={opp.key}
                   onClick={() => onOpenInquiry?.(opp.inquiryId)}
@@ -480,6 +524,28 @@ export function PendingQuotationsRegister({
                   </td>
                   <td className="py-2.5 px-3 text-slate-600 whitespace-nowrap">
                     {opp.lastCustomerCommunication ? toJakartaDateStr(opp.lastCustomerCommunication) : '—'}
+                  </td>
+                  <td className="py-2.5 px-3 whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+                    {latestReminder ? (
+                      <button
+                        type="button"
+                        onClick={() => setHistoryModalTarget({ opp, entries: reminderHistory })}
+                        className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 transition-colors"
+                        title={`View all ${reminderHistory.length} sent follow-up reminder(s)`}
+                      >
+                        <History className="w-3 h-3 shrink-0" />
+                        <span>
+                          Follow-up {latestReminder.sequenceNumber} · {latestReminder.dateFormatted}
+                        </span>
+                      </button>
+                    ) : (
+                      <span
+                        className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-medium bg-slate-100 text-slate-500 border border-slate-200"
+                        title="No follow-up sent yet"
+                      >
+                        0 sent
+                      </span>
+                    )}
                   </td>
                   <td className="py-2.5 px-3 text-slate-700">{opp.nextAction}</td>
                   <td className="py-2.5 px-3 text-slate-700 whitespace-nowrap">
@@ -547,7 +613,8 @@ export function PendingQuotationsRegister({
                     </div>
                   </td>
                 </tr>
-              ))
+                );
+              })
             )}
           </tbody>
         </table>
@@ -620,6 +687,168 @@ export function PendingQuotationsRegister({
               >
                 {savingLost ? 'Saving...' : 'Confirm Lost'}
               </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Complete Follow-up History Modal */}
+      {historyModalTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+          <div className="bg-white rounded-xl shadow-xl border border-slate-200 w-full max-w-lg overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-100 flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-bold text-slate-900 flex items-center gap-2">
+                  <History className="w-4 h-4 text-indigo-600" />
+                  <span>Follow-up Sent History</span>
+                  <span className="px-2 py-0.5 text-[11px] font-semibold rounded-full bg-indigo-50 text-indigo-700 border border-indigo-200">
+                    {historyModalTarget.entries.length} sent
+                  </span>
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  {historyModalTarget.opp.companyName} — {historyModalTarget.opp.productName} ({historyModalTarget.opp.inquiryNumber})
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setHistoryModalTarget(null)}
+                className="p-1 text-slate-400 hover:text-slate-600 rounded"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-5 max-h-[60vh] overflow-y-auto space-y-2.5">
+              {historyModalTarget.entries.map((entry) => (
+                <div
+                  key={`${entry.sequenceNumber}-${entry.gmailMessageId || entry.emailActivityId || entry.sentAt}`}
+                  className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-1.5"
+                >
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-bold bg-indigo-100 text-indigo-800">
+                      Follow-up {entry.sequenceNumber}
+                    </span>
+                    <span className="text-[11px] font-semibold text-slate-700">
+                      {entry.dateTimeFormatted}
+                    </span>
+                  </div>
+                  <div className="text-xs font-medium text-slate-900 flex items-start gap-1.5">
+                    <Mail className="w-3.5 h-3.5 text-slate-400 shrink-0 mt-0.5" />
+                    <span>{entry.subject}</span>
+                  </div>
+                  {entry.toEmails.length > 0 && (
+                    <div className="text-[11px] text-slate-600">
+                      To: <span className="font-mono">{entry.toEmails.join(', ')}</span>
+                    </div>
+                  )}
+                  <div className="flex items-center justify-between gap-2 text-[10px] text-slate-500 pt-0.5">
+                    <span>{entry.sentByName ? `Sent by ${entry.sentByName}` : 'Sent via Gmail'}</span>
+                    {entry.gmailMessageId && (
+                      <span className="font-mono text-slate-400 truncate max-w-[180px]" title={`Gmail Msg ID: ${entry.gmailMessageId}`}>
+                        Gmail #{entry.gmailMessageId.slice(0, 10)}…
+                      </span>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="px-5 py-3 bg-slate-50 border-t border-slate-100 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setHistoryModalTarget(null)}
+                className="px-3 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-200/60 rounded-lg"
+              >
+                Close
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const targetOpp = historyModalTarget.opp;
+                  setHistoryModalTarget(null);
+                  handleOpenSendFollowUp(targetOpp);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-blue-600 text-white rounded-lg hover:bg-blue-700"
+              >
+                <Send className="w-3.5 h-3.5" />
+                <span>Send Another Follow-up</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Confirmation Warning Before Sending Another Follow-up */}
+      {followUpConfirmTarget && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+          <div className="bg-white rounded-xl shadow-xl border border-amber-200 w-full max-w-md p-5 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="p-2 rounded-lg bg-amber-100 text-amber-700 shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div className="flex-1">
+                <h3 className="text-sm font-bold text-slate-900">
+                  Follow-up Already Sent
+                </h3>
+                <p className="text-xs text-slate-600 mt-1">
+                  {followUpConfirmTarget.opp.companyName} ({followUpConfirmTarget.opp.inquiryNumber}) already has{' '}
+                  <strong className="text-slate-900">
+                    {followUpConfirmTarget.history.length} follow-up reminder
+                    {followUpConfirmTarget.history.length > 1 ? 's' : ''}
+                  </strong>{' '}
+                  sent.
+                </p>
+                <div className="mt-2.5 rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-900 space-y-0.5">
+                  <div>
+                    Latest sent:{' '}
+                    <strong>
+                      Follow-up{' '}
+                      {followUpConfirmTarget.history[followUpConfirmTarget.history.length - 1].sequenceNumber} ·{' '}
+                      {followUpConfirmTarget.history[followUpConfirmTarget.history.length - 1].dateTimeFormatted}
+                    </strong>
+                  </div>
+                  <div className="text-[11px] text-amber-800">
+                    Please confirm you genuinely need to send Follow-up{' '}
+                    {followUpConfirmTarget.history.length + 1} so we do not flood the customer.
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100">
+              <button
+                type="button"
+                onClick={() => {
+                  const target = followUpConfirmTarget;
+                  setFollowUpConfirmTarget(null);
+                  setHistoryModalTarget({ opp: target.opp, entries: target.history });
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-50 rounded-lg"
+              >
+                <History className="w-3.5 h-3.5" />
+                <span>View History</span>
+              </button>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setFollowUpConfirmTarget(null)}
+                  className="px-3 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-100 rounded-lg"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const rowsToSend = followUpConfirmTarget.composerRows;
+                    setFollowUpConfirmTarget(null);
+                    setFollowUpEmailTargets(rowsToSend);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-amber-600 text-white rounded-lg hover:bg-amber-700"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>Proceed &amp; Draft Follow-up</span>
+                </button>
+              </div>
             </div>
           </div>
         </div>

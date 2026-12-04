@@ -582,3 +582,211 @@ export function computeOwnerDashboardMetrics(params: {
     attentionItems: attentionItems.slice(0, 15),
   };
 }
+
+export interface FollowUpHistoryEntry {
+  sequenceNumber: number;
+  sentAt: string;
+  dateFormatted: string;
+  dateTimeFormatted: string;
+  subject: string;
+  toEmails: string[];
+  gmailMessageId: string | null;
+  gmailThreadId: string | null;
+  emailActivityId: string | null;
+  sentByName: string | null;
+}
+
+export function formatFollowUpDateJakarta(input: string | Date): string {
+  const d = input instanceof Date ? input : new Date(input);
+  if (Number.isNaN(d.getTime())) return '—';
+  return new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Jakarta',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+  }).format(d);
+}
+
+export function formatFollowUpDateTimeJakarta(input: string | Date): string {
+  const d = input instanceof Date ? input : new Date(input);
+  if (Number.isNaN(d.getTime())) return '—';
+  const datePart = formatFollowUpDateJakarta(d);
+  const timePart = new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Jakarta',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(d);
+  return `${datePart}, ${timePart} WIB`;
+}
+
+/**
+ * Builds deduplicated per-inquiry follow-up reminder history from existing
+ * crm_inquiry_timeline, crm_activity_logs, and crm_email_activities records.
+ * Never counts initial "Quotation email sent" emails or failed/draft sends,
+ * and prevents the same Gmail message from being counted more than once.
+ */
+export function buildFollowUpHistoryByInquiry(params: {
+  timelineRows?: Array<{
+    id?: string;
+    inquiry_id?: string | null;
+    event_title?: string | null;
+    event_description?: string | null;
+    related_email_id?: string | null;
+    performed_by?: string | null;
+    event_timestamp?: string | null;
+    created_at?: string | null;
+  }>;
+  activityLogRows?: Array<{
+    id?: string;
+    inquiry_id?: string | null;
+    activity_title?: string | null;
+    activity_description?: string | null;
+    activity_date?: string | null;
+    created_by?: string | null;
+    created_at?: string | null;
+  }>;
+  emailActivities?: Array<{
+    id: string;
+    inquiry_id?: string | null;
+    email_type?: string | null;
+    subject?: string | null;
+    to_email?: string[] | null;
+    sent_date?: string | null;
+    gmail_message_id?: string | null;
+    gmail_thread_id?: string | null;
+    created_by?: string | null;
+  }>;
+  senderNameById?: Map<string, string>;
+}): Map<string, FollowUpHistoryEntry[]> {
+  const {
+    timelineRows = [],
+    activityLogRows = [],
+    emailActivities = [],
+    senderNameById = new Map<string, string>(),
+  } = params;
+
+  const emailById = new Map(emailActivities.map((e) => [e.id, e]));
+  const rawByInquiry = new Map<
+    string,
+    Array<{
+      dedupeKey: string;
+      sentAt: string;
+      sentMs: number;
+      subject: string;
+      toEmails: string[];
+      gmailMessageId: string | null;
+      gmailThreadId: string | null;
+      emailActivityId: string | null;
+      sentByName: string | null;
+    }>
+  >();
+
+  const addCandidate = (
+    inquiryId: string,
+    cand: {
+      dedupeKey: string;
+      sentAt: string;
+      subject: string;
+      toEmails: string[];
+      gmailMessageId: string | null;
+      gmailThreadId: string | null;
+      emailActivityId: string | null;
+      sentByName: string | null;
+    }
+  ) => {
+    const sentMs = new Date(cand.sentAt).getTime();
+    if (Number.isNaN(sentMs)) return;
+    const list = rawByInquiry.get(inquiryId) || [];
+    const alreadyExists = list.some((existing) => {
+      if (existing.dedupeKey === cand.dedupeKey) return true;
+      if (cand.gmailMessageId && existing.gmailMessageId) {
+        return existing.gmailMessageId === cand.gmailMessageId;
+      }
+      if (cand.emailActivityId && existing.emailActivityId) {
+        return existing.emailActivityId === cand.emailActivityId;
+      }
+      // Fallback only when at least one record lacks a distinct Gmail/email ID
+      // (e.g. matching crm_activity_logs against crm_inquiry_timeline for the same send)
+      return Math.abs(existing.sentMs - sentMs) <= 60_000;
+    });
+    if (!alreadyExists) {
+      list.push({ ...cand, sentMs });
+      rawByInquiry.set(inquiryId, list);
+    }
+  };
+
+  for (const t of timelineRows) {
+    if (!t.inquiry_id || t.event_title !== 'Follow-up reminder email sent') continue;
+    const linkedEmail = t.related_email_id ? emailById.get(t.related_email_id) : undefined;
+    if (linkedEmail && linkedEmail.email_type && linkedEmail.email_type !== 'sent') {
+      continue;
+    }
+    const sentAt = linkedEmail?.sent_date || t.event_timestamp || t.created_at;
+    if (!sentAt) continue;
+
+    const gmailMsgId = linkedEmail?.gmail_message_id || null;
+    const emailId = t.related_email_id || null;
+    const subjectRaw =
+      linkedEmail?.subject ||
+      (t.event_description || '').replace(/^Subject:\s*/i, '').trim() ||
+      'Follow-up reminder';
+    const actorId = linkedEmail?.created_by || t.performed_by || null;
+    const dedupeKey = gmailMsgId
+      ? `gmail:${gmailMsgId}`
+      : emailId
+        ? `email:${emailId}`
+        : `ts:${Math.floor(new Date(sentAt).getTime() / 60_000)}`;
+
+    addCandidate(t.inquiry_id, {
+      dedupeKey,
+      sentAt,
+      subject: subjectRaw,
+      toEmails: Array.isArray(linkedEmail?.to_email) ? linkedEmail.to_email : [],
+      gmailMessageId: gmailMsgId,
+      gmailThreadId: linkedEmail?.gmail_thread_id || null,
+      emailActivityId: emailId,
+      sentByName: actorId ? senderNameById.get(actorId) || null : null,
+    });
+  }
+
+  for (const log of activityLogRows) {
+    if (!log.inquiry_id || log.activity_title !== 'Follow-up reminder email sent') continue;
+    const sentAt = log.activity_date || log.created_at;
+    if (!sentAt) continue;
+    const subjectRaw =
+      (log.activity_description || '').replace(/^Subject:\s*/i, '').trim() ||
+      'Follow-up reminder';
+    addCandidate(log.inquiry_id, {
+      dedupeKey: `ts:${Math.floor(new Date(sentAt).getTime() / 60_000)}`,
+      sentAt,
+      subject: subjectRaw,
+      toEmails: [],
+      gmailMessageId: null,
+      gmailThreadId: null,
+      emailActivityId: null,
+      sentByName: log.created_by ? senderNameById.get(log.created_by) || null : null,
+    });
+  }
+
+  const result = new Map<string, FollowUpHistoryEntry[]>();
+  for (const [inquiryId, items] of rawByInquiry.entries()) {
+    items.sort((a, b) => a.sentMs - b.sentMs);
+    result.set(
+      inquiryId,
+      items.map((item, idx) => ({
+        sequenceNumber: idx + 1,
+        sentAt: item.sentAt,
+        dateFormatted: formatFollowUpDateJakarta(item.sentAt),
+        dateTimeFormatted: formatFollowUpDateTimeJakarta(item.sentAt),
+        subject: item.subject,
+        toEmails: item.toEmails,
+        gmailMessageId: item.gmailMessageId,
+        gmailThreadId: item.gmailThreadId,
+        emailActivityId: item.emailActivityId,
+        sentByName: item.sentByName,
+      }))
+    );
+  }
+  return result;
+}

@@ -310,3 +310,176 @@ test('Scenario 10: Follow-up thread resolution excludes mailer-daemon / bounce a
   assert.equal(missing.found, false);
   assert.equal(missing.to.length, 0);
 });
+
+test('Scenario 11: Follow-up History counts only sent reminders, excludes initial quote/drafts, and deduplicates Gmail messages', () => {
+  const historyMap = engine.buildFollowUpHistoryByInquiry({
+    timelineRows: [
+      {
+        id: 't0',
+        inquiry_id: 'inq-h1',
+        event_title: 'Quotation email sent',
+        event_description: 'Subject: Quotation Oxomemazine',
+        related_email_id: 'email-quote',
+        event_timestamp: '2026-12-01T09:00:00.000Z',
+      },
+      {
+        id: 't1',
+        inquiry_id: 'inq-h1',
+        event_title: 'Follow-up reminder email sent',
+        event_description: 'Subject: Re: Oxomemazine',
+        related_email_id: 'email-fu1',
+        performed_by: 'u1',
+        event_timestamp: '2026-12-03T04:00:00.000Z',
+      },
+      {
+        id: 't1-dup',
+        inquiry_id: 'inq-h1',
+        event_title: 'Follow-up reminder email sent',
+        event_description: 'Subject: Re: Oxomemazine',
+        related_email_id: 'email-fu1-dup',
+        performed_by: 'u1',
+        event_timestamp: '2026-12-03T04:00:05.000Z',
+      },
+      {
+        id: 't2',
+        inquiry_id: 'inq-h1',
+        event_title: 'Follow-up reminder email sent',
+        event_description: 'Subject: Re: Oxomemazine (2nd reminder)',
+        related_email_id: 'email-fu2',
+        performed_by: 'u1',
+        event_timestamp: '2026-12-07T08:15:00.000Z',
+      },
+      {
+        id: 't-draft',
+        inquiry_id: 'inq-h1',
+        event_title: 'Follow-up reminder email sent',
+        event_description: 'Subject: Draft',
+        related_email_id: 'email-draft',
+        event_timestamp: '2026-12-08T08:00:00.000Z',
+      },
+    ],
+    activityLogRows: [
+      {
+        id: 'a1',
+        inquiry_id: 'inq-h1',
+        activity_title: 'Follow-up reminder email sent',
+        activity_description: 'Subject: Re: Oxomemazine',
+        activity_date: '2026-12-03T04:00:00.000Z',
+        created_by: 'u1',
+      },
+    ],
+    emailActivities: [
+      {
+        id: 'email-quote',
+        inquiry_id: 'inq-h1',
+        email_type: 'sent',
+        subject: 'Quotation Oxomemazine',
+        to_email: ['buyer@erela.id'],
+        sent_date: '2026-12-01T09:00:00.000Z',
+        gmail_message_id: 'msg-quote',
+        gmail_thread_id: 'thr-1',
+        created_by: 'u1',
+      },
+      {
+        id: 'email-fu1',
+        inquiry_id: 'inq-h1',
+        email_type: 'sent',
+        subject: 'Re: Oxomemazine',
+        to_email: ['buyer@erela.id'],
+        sent_date: '2026-12-03T04:00:00.000Z',
+        gmail_message_id: 'msg-fu1',
+        gmail_thread_id: 'thr-1',
+        created_by: 'u1',
+      },
+      {
+        id: 'email-fu1-dup',
+        inquiry_id: 'inq-h1',
+        email_type: 'sent',
+        subject: 'Re: Oxomemazine',
+        to_email: ['buyer@erela.id'],
+        sent_date: '2026-12-03T04:00:05.000Z',
+        gmail_message_id: 'msg-fu1',
+        gmail_thread_id: 'thr-1',
+        created_by: 'u1',
+      },
+      {
+        id: 'email-fu2',
+        inquiry_id: 'inq-h1',
+        email_type: 'sent',
+        subject: 'Re: Oxomemazine (2nd reminder)',
+        to_email: ['buyer@erela.id'],
+        sent_date: '2026-12-07T08:15:00.000Z',
+        gmail_message_id: 'msg-fu2',
+        gmail_thread_id: 'thr-1',
+        created_by: 'u1',
+      },
+      {
+        id: 'email-draft',
+        inquiry_id: 'inq-h1',
+        email_type: 'draft',
+        subject: 'Draft',
+        to_email: ['buyer@erela.id'],
+        sent_date: '2026-12-08T08:00:00.000Z',
+        gmail_message_id: null,
+        gmail_thread_id: 'thr-1',
+        created_by: 'u1',
+      },
+    ],
+    senderNameById: new Map([['u1', 'Zara']]),
+  });
+
+  const entries = historyMap.get('inq-h1') || [];
+  assert.equal(entries.length, 2);
+  assert.equal(entries[0].sequenceNumber, 1);
+  assert.equal(entries[0].dateFormatted, '03 Dec 2026');
+  assert.equal(entries[0].sentByName, 'Zara');
+  assert.equal(entries[1].sequenceNumber, 2);
+  assert.equal(entries[1].dateFormatted, '07 Dec 2026');
+  assert.equal(entries[1].gmailMessageId, 'msg-fu2');
+  assert.equal((historyMap.get('inq-none') || []).length, 0);
+
+  // Two genuine distinct Gmail messages sent 20 seconds apart must NOT be merged
+  const rapidMap = engine.buildFollowUpHistoryByInquiry({
+    timelineRows: [
+      {
+        id: 'tr1',
+        inquiry_id: 'inq-rapid',
+        event_title: 'Follow-up reminder email sent',
+        related_email_id: 'er1',
+        event_timestamp: '2026-12-03T04:00:00.000Z',
+      },
+      {
+        id: 'tr2',
+        inquiry_id: 'inq-rapid',
+        event_title: 'Follow-up reminder email sent',
+        related_email_id: 'er2',
+        event_timestamp: '2026-12-03T04:00:20.000Z',
+      },
+    ],
+    emailActivities: [
+      {
+        id: 'er1',
+        inquiry_id: 'inq-rapid',
+        email_type: 'sent',
+        subject: 'Follow-up A',
+        to_email: ['buyer@erela.id'],
+        sent_date: '2026-12-03T04:00:00.000Z',
+        gmail_message_id: 'msg-rapid-1',
+        gmail_thread_id: 'thr-rapid',
+        created_by: 'u1',
+      },
+      {
+        id: 'er2',
+        inquiry_id: 'inq-rapid',
+        email_type: 'sent',
+        subject: 'Follow-up B',
+        to_email: ['buyer@erela.id'],
+        sent_date: '2026-12-03T04:00:20.000Z',
+        gmail_message_id: 'msg-rapid-2',
+        gmail_thread_id: 'thr-rapid',
+        created_by: 'u1',
+      },
+    ],
+  });
+  assert.equal((rapidMap.get('inq-rapid') || []).length, 2);
+});

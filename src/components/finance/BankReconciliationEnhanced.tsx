@@ -1925,7 +1925,7 @@ export function BankReconciliationEnhanced({
           total_debits: validation.totalDebits || 0,
           total_credits: validation.totalCredits || 0,
           transaction_count: linesToImport.length,
-          status: 'completed',
+          status: 'processing',
         })
         .select()
         .single();
@@ -1970,8 +1970,25 @@ export function BankReconciliationEnhanced({
         .insert(insertData)
         .select();
 
-      if (insertError) throw insertError;
+      if (insertError) {
+        await supabase
+          .from('bank_statement_uploads')
+          .update({
+            status: 'error',
+            error_message: insertError.message || 'Failed to insert bank statement lines',
+          })
+          .eq('id', uploadRecord.id);
+        throw insertError;
+      }
       const insertedCount = inserted?.length || 0;
+
+      await supabase
+        .from('bank_statement_uploads')
+        .update({
+          status: 'completed',
+          transaction_count: insertedCount,
+        })
+        .eq('id', uploadRecord.id);
 
       // Close preview modal and show result
       setSmartImportPreview(null);
