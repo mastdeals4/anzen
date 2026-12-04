@@ -308,3 +308,20 @@ export function groupInquiriesByCustomer<
 
   return Array.from(groups.values());
 }
+
+/**
+ * TEMPORARY BYPASS: allow Email India / Email China without ACE ERP#.
+ * Set back to `true` to restore mandatory ACE ERP# validation.
+ */
+export const REQUIRE_ACE_ERP_FOR_SOURCING_EMAIL = false;
+
+/**
+ * Returns inquiries missing `aceerp_no` when `REQUIRE_ACE_ERP_FOR_SOURCING_EMAIL`
+ * is enabled, or an empty array while the temporary bypass is active.
+ */
+export function getMissingAceErpInquiries<
+  T extends { aceerp_no?: string | null }
+>(inquiries: T[]): T[] {
+  if (!REQUIRE_ACE_ERP_FOR_SOURCING_EMAIL) return [];
+  return inquiries.filter((i) => !i.aceerp_no);
+}

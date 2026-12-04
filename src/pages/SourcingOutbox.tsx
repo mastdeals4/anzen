@@ -791,7 +791,6 @@ export function SourcingOutbox() {
           subject: replyDraft.subject,
           body: replyDraft.body.replace(/\n/g, '<br/>'),
           isHtml: true,
-          senderName: profile?.full_name || '',
         }),
       });
       const result = await response.json().catch(() => ({}));
@@ -1077,7 +1076,6 @@ export function SourcingOutbox() {
         ? (bodyOverride[route] ?? buildEmailBody(rows, route))
         : (bodyOverride[route] ?? buildEmailBody(rows, route)).replace(/\n/g, '<br/>'),
       isHtml: true,
-      senderName: profile?.full_name || '',
       recordThread: false,
     });
 

@@ -20,6 +20,7 @@ import {
   parseClipboardGrid,
   buildPasteUpdates,
   groupInquiriesByCustomer,
+  getMissingAceErpInquiries,
 } from './inquiries/inquiryGridUtils';
 import { GmailLikeComposer } from './GmailLikeComposer';
 import { ManufacturerOptionsManagerModal } from '../pricing/ManufacturerOptionsManagerModal';
@@ -2019,7 +2020,7 @@ return (
       return;
     }
 
-    const missing = indiaSelected.filter(i => !i.aceerp_no);
+    const missing = getMissingAceErpInquiries(indiaSelected);
     if (missing.length > 0) {
       showToast({
         type: 'error',
@@ -2064,7 +2065,7 @@ return (
       return;
     }
 
-    const missing = chinaSelected.filter(i => !i.aceerp_no);
+    const missing = getMissingAceErpInquiries(chinaSelected);
     if (missing.length > 0) {
       showToast({
         type: 'error',
@@ -2689,7 +2690,8 @@ return (
 
       {/* Compact contextual selection toolbar */}
       {selectedRows.size > 0 && canManage && selectedInquiry && (() => {
-        const allHaveAceRef = filteredData.filter(i => selectedRows.has(i.id)).every(i => !!i.aceerp_no);
+        const selectedForToolbar = filteredData.filter(i => selectedRows.has(i.id));
+        const allHaveAceRef = getMissingAceErpInquiries(selectedForToolbar).length === 0;
         const btn = 'inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded border transition whitespace-nowrap';
 return (
           <div className="bg-blue-50/90 border border-blue-200 rounded-md px-2 py-1 flex items-center gap-2 flex-wrap">

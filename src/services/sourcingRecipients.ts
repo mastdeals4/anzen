@@ -124,3 +124,93 @@ export async function saveRouteRecipients(
     return { ok: false, error: err instanceof Error ? err.message : 'Save failed' };
   }
 }
+
+export interface SenderDisplayNames {
+  sales: string;
+  kunal: string;
+}
+
+export const DEFAULT_SENDER_DISPLAY_NAMES: SenderDisplayNames = {
+  sales: 'SAPJ Sales Team',
+  kunal: 'Kunal Lunkad',
+};
+
+export function normalizeSenderDisplayName(
+  value: string | null | undefined,
+  fallback: string
+): string {
+  const cleaned = String(value ?? '')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  return cleaned || fallback;
+}
+
+export async function loadSenderDisplayNames(): Promise<SenderDisplayNames> {
+  const defaults = { ...DEFAULT_SENDER_DISPLAY_NAMES };
+  try {
+    const { data, error } = await supabase
+      .from('sourcing_email_recipients')
+      .select('route, sender_display_name')
+      .in('route', ['sender_sales', 'sender_kunal']);
+    if (error || !data) return defaults;
+    for (const row of data as Array<{ route: string; sender_display_name: string | null }>) {
+      if (row.route === 'sender_sales') {
+        defaults.sales = normalizeSenderDisplayName(
+          row.sender_display_name,
+          DEFAULT_SENDER_DISPLAY_NAMES.sales
+        );
+      } else if (row.route === 'sender_kunal') {
+        defaults.kunal = normalizeSenderDisplayName(
+          row.sender_display_name,
+          DEFAULT_SENDER_DISPLAY_NAMES.kunal
+        );
+      }
+    }
+    return defaults;
+  } catch {
+    return defaults;
+  }
+}
+
+export async function saveSenderDisplayNames(
+  names: SenderDisplayNames,
+  actorId: string | null = null
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const now = new Date().toISOString();
+    const rows = [
+      {
+        route: 'sender_sales',
+        to_emails: [],
+        cc_emails: [],
+        bcc_emails: [],
+        sender_display_name: normalizeSenderDisplayName(
+          names.sales,
+          DEFAULT_SENDER_DISPLAY_NAMES.sales
+        ),
+        updated_by: actorId,
+        updated_at: now,
+      },
+      {
+        route: 'sender_kunal',
+        to_emails: [],
+        cc_emails: [],
+        bcc_emails: [],
+        sender_display_name: normalizeSenderDisplayName(
+          names.kunal,
+          DEFAULT_SENDER_DISPLAY_NAMES.kunal
+        ),
+        updated_by: actorId,
+        updated_at: now,
+      },
+    ];
+    const { error } = await supabase
+      .from('sourcing_email_recipients')
+      .upsert(rows, { onConflict: 'route' });
+    if (error) return { ok: false, error: error.message };
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Save failed' };
+  }
+}

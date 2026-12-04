@@ -2,6 +2,7 @@ import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "npm:@supabase/supabase-js@2.57.4";
 import { getGmailConnectionSecret } from "../_shared/gmailSecrets.ts";
 import { mirrorOutboundEmail, runOutboundReconciliationSweep } from "../_shared/enquiryIngestion.ts";
+import { buildSenderDisplayNameMapFromRows, resolveMailboxDisplayName } from "../_shared/senderIdentity.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -890,9 +891,18 @@ Deno.serve(async (req: Request) => {
       filenames: fileAttachments.map(att => att.filename),
     });
 
+    const { data: senderIdentityRows } = await supabase
+      .from("sourcing_email_recipients")
+      .select("route, sender_display_name")
+      .in("route", ["sender_sales", "sender_kunal"]);
+    const resolvedFromName = resolveMailboxDisplayName(
+      connection.email_address,
+      buildSenderDisplayNameMapFromRows(senderIdentityRows)
+    );
+
     const mimeEmail = buildEmailMime({
       fromEmail: connection.email_address,
-      fromName: senderName || "",
+      fromName: resolvedFromName,
       toEmail: toField,
       cc: ccRecipients,
       bcc: bccRecipients,

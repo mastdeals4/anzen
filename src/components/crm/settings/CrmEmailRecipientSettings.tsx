@@ -2,10 +2,15 @@ import { useEffect, useState } from 'react';
 import { Mail, Save, X, AlertCircle, CheckCircle2, Lock } from 'lucide-react';
 import { useAuth } from '../../../contexts/AuthContext';
 import {
+  DEFAULT_SENDER_DISPLAY_NAMES,
   isValidEmail,
   loadAllRouteRecipients,
+  loadSenderDisplayNames,
+  normalizeSenderDisplayName,
   saveRouteRecipients,
+  saveSenderDisplayNames,
   type RouteRecipients,
+  type SenderDisplayNames,
 } from '../../../services/sourcingRecipients';
 
 interface EmailChipInputProps {
@@ -138,16 +143,18 @@ export function CrmEmailRecipientSettings() {
   const [india, setIndia] = useState<RouteRecipients>({ route: 'india', to: [], cc: [], bcc: [] });
   const [china, setChina] = useState<RouteRecipients>({ route: 'china', to: [], cc: [], bcc: [] });
   const [customer, setCustomer] = useState<RouteRecipients>({ route: 'customer', to: [], cc: [], bcc: [] });
+  const [senderNames, setSenderNames] = useState<SenderDisplayNames>({ ...DEFAULT_SENDER_DISPLAY_NAMES });
 
   useEffect(() => {
     let active = true;
     setLoading(true);
-    loadAllRouteRecipients()
-      .then((all) => {
+    Promise.all([loadAllRouteRecipients(), loadSenderDisplayNames()])
+      .then(([all, loadedSenderNames]) => {
         if (!active) return;
         setIndia(all.india);
         setChina(all.china);
         setCustomer(all.customer);
+        setSenderNames(loadedSenderNames);
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -161,17 +168,23 @@ export function CrmEmailRecipientSettings() {
     if (!canEdit) return;
     setSaving(true);
     setStatusMessage(null);
+    const normalizedSenderNames: SenderDisplayNames = {
+      sales: normalizeSenderDisplayName(senderNames.sales, DEFAULT_SENDER_DISPLAY_NAMES.sales),
+      kunal: normalizeSenderDisplayName(senderNames.kunal, DEFAULT_SENDER_DISPLAY_NAMES.kunal),
+    };
     try {
       const results = await Promise.all([
         saveRouteRecipients(india, profile?.id || null),
         saveRouteRecipients(china, profile?.id || null),
         saveRouteRecipients({ ...customer, to: [], bcc: [] }, profile?.id || null),
+        saveSenderDisplayNames(normalizedSenderNames, profile?.id || null),
       ]);
       const failed = results.find((r) => !r.ok);
       if (failed) {
-        setStatusMessage({ type: 'error', text: failed.error || 'Failed to save CRM email recipient settings.' });
+        setStatusMessage({ type: 'error', text: failed.error || 'Failed to save CRM email settings.' });
       } else {
-        setStatusMessage({ type: 'success', text: 'CRM email recipient settings saved.' });
+        setSenderNames(normalizedSenderNames);
+        setStatusMessage({ type: 'success', text: 'CRM email settings saved.' });
       }
     } finally {
       setSaving(false);
@@ -308,6 +321,52 @@ export function CrmEmailRecipientSettings() {
             disabled={!canEdit}
             placeholder="e.g. manager@avira.co.id"
           />
+        </div>
+
+        {/* 4. Sender Display Names */}
+        <div className="p-4 border border-gray-200 rounded-lg bg-gray-50/50 space-y-3">
+          <div>
+            <h3 className="text-sm font-semibold text-gray-900">Sender Display Names</h3>
+            <p className="text-xs text-gray-500 mt-0.5">
+              Display names used on all ERP-generated emails for each mailbox (never overridden by the logged-in employee&apos;s personal name).
+            </p>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+            <div className="space-y-1">
+              <label htmlFor="crm-sender-sales-name" className="block text-xs font-medium text-gray-700">
+                Sales Mailbox Display Name
+              </label>
+              <input
+                id="crm-sender-sales-name"
+                type="text"
+                value={senderNames.sales}
+                onChange={(e) => setSenderNames((prev) => ({ ...prev, sales: e.target.value }))}
+                disabled={!canEdit}
+                placeholder={DEFAULT_SENDER_DISPLAY_NAMES.sales}
+                className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg bg-white focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 disabled:bg-gray-50 disabled:opacity-80"
+              />
+              <p className="text-[11px] text-gray-500">
+                Email: <span className="font-medium text-gray-700">sales@avira.co.id</span> · Default: {DEFAULT_SENDER_DISPLAY_NAMES.sales}
+              </p>
+            </div>
+            <div className="space-y-1">
+              <label htmlFor="crm-sender-kunal-name" className="block text-xs font-medium text-gray-700">
+                Kunal Mailbox Display Name
+              </label>
+              <input
+                id="crm-sender-kunal-name"
+                type="text"
+                value={senderNames.kunal}
+                onChange={(e) => setSenderNames((prev) => ({ ...prev, kunal: e.target.value }))}
+                disabled={!canEdit}
+                placeholder={DEFAULT_SENDER_DISPLAY_NAMES.kunal}
+                className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg bg-white focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 disabled:bg-gray-50 disabled:opacity-80"
+              />
+              <p className="text-[11px] text-gray-500">
+                Email: <span className="font-medium text-gray-700">kunal@avira.co.id</span> · Default: {DEFAULT_SENDER_DISPLAY_NAMES.kunal}
+              </p>
+            </div>
+          </div>
         </div>
       </div>
     </div>

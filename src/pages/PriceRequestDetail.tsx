@@ -381,7 +381,6 @@ function SourcingRequestModal({
         subject,
         body: body.replace(/\n/g, '<br/>'),
         isHtml: true,
-        senderName: profile?.full_name || '',
       });
 
       if (!result.success) {
@@ -838,7 +837,6 @@ Best regards`;
       subject,
       body: body.replace(/\n/g, '<br/>'),
       isHtml: true,
-      senderName: profile?.full_name || '',
     });
 
     if (!result.success) {
@@ -1080,7 +1078,6 @@ Thanks & regards`;
       subject,
       body: body.replace(/\n/g, '<br/>'),
       isHtml: true,
-      senderName: profile?.full_name || '',
     });
 
     if (!result.success) {

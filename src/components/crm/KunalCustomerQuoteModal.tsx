@@ -346,7 +346,6 @@ export function KunalCustomerQuoteModal({ isOpen, onClose, inquiry, option, opti
         subject,
         body,
         isHtml: true,
-        senderName: userName,
         attachmentUrls: attachments,
         inquiryId: inquiry.id,
         threadId: replyThreadMeta.threadId,

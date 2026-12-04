@@ -933,7 +933,6 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
           body: sanitizedBody,
           isHtml: true,
           inquiryId: inquiry.id,
-          senderName: currentUserName,
           attachmentUrls,
           sendAttemptId: attemptId,
           threadId: replyThreadMeta.threadId || replyTo?.threadId || undefined,

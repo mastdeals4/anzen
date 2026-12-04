@@ -200,7 +200,6 @@ export function KunalInternalReplyModal({ isOpen, onClose, inquiry, draft, sourc
           subject,
           body,
           isHtml: true,
-          senderName: userName,
           workflowType: 'crm_bulk_email',
         },
       });

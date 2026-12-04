@@ -7,6 +7,8 @@ import {
   parseClipboardGrid,
   buildPasteUpdates,
   groupInquiriesByCustomer,
+  REQUIRE_ACE_ERP_FOR_SOURCING_EMAIL,
+  getMissingAceErpInquiries,
 } from '../src/components/crm/inquiries/inquiryGridUtils.ts';
 
 test('CRM Inquiry Excel Grid — Navigation, Paste, Grouping & Autosave Architecture', async (t) => {
@@ -134,5 +136,30 @@ test('CRM Inquiry Excel Grid — Navigation, Paste, Grouping & Autosave Architec
     assert.ok(src.includes('SearchableSelect'), 'Must reuse existing SearchableSelect for customer editing');
     assert.ok(src.includes('onPaste={handleGridPaste}'), 'Must support multi-cell Excel paste');
     assert.ok(src.includes('Autosave active'), 'Must show subtle autosave status indicator');
+  });
+
+  await t.test('7. Temporary bypass allows India/China email eligibility with blank or populated ACE ERP# while keeping ACE ERP# editable', () => {
+    assert.equal(REQUIRE_ACE_ERP_FOR_SOURCING_EMAIL, false, 'Temporary ACE ERP# bypass must be active');
+    assert.ok(
+      editableFields.includes('aceerp_no'),
+      'ACE ERP# column must remain in INQUIRY_EDITABLE_COLUMNS so existing data stays visible and editable'
+    );
+
+    const blankAndPopulated = [
+      { id: '1', inquiry_number: 'INQ-001', aceerp_no: null },
+      { id: '2', inquiry_number: 'INQ-002', aceerp_no: '' },
+      { id: '3', inquiry_number: 'INQ-003', aceerp_no: undefined },
+      { id: '4', inquiry_number: 'INQ-004', aceerp_no: 'ACE-2026-001' },
+    ];
+    assert.deepEqual(getMissingAceErpInquiries(blankAndPopulated), []);
+
+    const src = readFileSync(
+      new URL('../src/components/crm/InquiryTableExcel.tsx', import.meta.url),
+      'utf8'
+    );
+    assert.ok(src.includes('getMissingAceErpInquiries(indiaSelected)'), 'Email India must use getMissingAceErpInquiries');
+    assert.ok(src.includes('getMissingAceErpInquiries(chinaSelected)'), 'Email China must use getMissingAceErpInquiries');
+    assert.ok(src.includes('getMissingAceErpInquiries(selectedForToolbar)'), 'Toolbar button state must use getMissingAceErpInquiries');
+    assert.ok(!src.includes('.every(i => !!i.aceerp_no)'), 'Toolbar must not hardcode !i.aceerp_no');
   });
 });
