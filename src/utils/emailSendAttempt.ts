@@ -53,6 +53,36 @@ export function isAttemptBlockedByUncertainty(
   return Boolean(current?.uncertain && !current?.delivered);
 }
 
+export function buildEmailPayloadFingerprint(params: {
+  to: string[];
+  cc?: string[];
+  bcc?: string[];
+  subject: string;
+  body: string;
+}): string {
+  const normList = (arr?: string[]) =>
+    (arr || []).map((s) => s.trim().toLowerCase()).filter(Boolean).sort().join(',');
+  return [
+    normList(params.to),
+    normList(params.cc),
+    normList(params.bcc),
+    params.subject.trim(),
+    params.body.trim(),
+  ].join('|');
+}
+
+export function shouldConfirmDuplicateResend(params: {
+  lastDelivery: Pick<SendAttemptState, 'delivered'> | null | undefined;
+  deliveredFingerprint: string | null;
+  currentFingerprint: string;
+}): boolean {
+  return Boolean(
+    params.lastDelivery?.delivered &&
+      params.deliveredFingerprint &&
+      params.deliveredFingerprint === params.currentFingerprint
+  );
+}
+
 export type GmailDispatchOutcome =
   | { action: 'accepted' }
   | { action: 'release_claim'; status: number }

@@ -130,3 +130,43 @@ export function mergePaginatedConversations<
     (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
   );
 }
+
+const RAW_HTML_TAG_RE = /<(?:html|body|div|table|thead|tbody|tr|td|th|p|br|span|style|blockquote|ul|ol|li|h[1-6]|a|img|font|center)\b[^>]*>/i;
+const ESCAPED_HTML_TAG_RE = /&lt;(?:html|body|div|table|p|br|span|style|blockquote)\b/i;
+
+/**
+ * Resolves renderable HTML for an email message even when `bodyHtml` is missing
+ * and the fallback `body` / `body_text` contains raw or entity-escaped HTML.
+ * Returns null for genuine plain-text messages.
+ */
+export function extractRenderableEmailHtml(
+  bodyHtml?: string | null,
+  body?: string | null
+): string | null {
+  const decodeEscaped = (input: string): string =>
+    input
+      .replace(/&lt;/gi, '<')
+      .replace(/&gt;/gi, '>')
+      .replace(/&quot;/gi, '"')
+      .replace(/&#39;/gi, "'")
+      .replace(/&amp;/gi, '&');
+
+  const html = (bodyHtml || '').trim();
+  if (html) {
+    if (!RAW_HTML_TAG_RE.test(html) && ESCAPED_HTML_TAG_RE.test(html)) {
+      return decodeEscaped(html);
+    }
+    return html;
+  }
+
+  const fallback = (body || '').trim();
+  if (!fallback) return null;
+
+  if (RAW_HTML_TAG_RE.test(fallback)) {
+    return fallback;
+  }
+  if (ESCAPED_HTML_TAG_RE.test(fallback)) {
+    return decodeEscaped(fallback);
+  }
+  return null;
+}

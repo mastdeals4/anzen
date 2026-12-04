@@ -58,10 +58,15 @@ import { PhoneMatchingService, PhoneMatchCandidate } from '../../../services/crm
 import { ProductDocumentItem } from '../../../services/crm/erpCommunicationsService';
 import {
   buildGmailSearchQuery,
+  extractRenderableEmailHtml,
   formatJakartaDateTime,
   mergePaginatedConversations,
   parseEmailParticipant,
 } from '../../../utils/gmailInboxFormatting';
+import {
+  buildEmailPayloadFingerprint,
+  createSendAttemptId,
+} from '../../../utils/emailSendAttempt';
 
 export type ChannelFilter = 'all' | 'email' | 'whatsapp' | 'unlinked';
 export type ActiveMailbox = 'sales@avira.co.id' | 'kunal@avira.co.id';
@@ -210,6 +215,8 @@ export function CrmOmnichannelInbox({
   const [replyText, setReplyText] = useState('');
   const [replySubject, setReplySubject] = useState('');
   const [sendingReply, setSendingReply] = useState(false);
+  const sendingReplyRef = useRef(false);
+  const replyAttemptRef = useRef<{ fingerprint: string; sendAttemptId: string } | null>(null);
 
   // Right column contextual details
   const [linkedInquiryDetail, setLinkedInquiryDetail] = useState<any>(null);
@@ -1264,7 +1271,7 @@ export function CrmOmnichannelInbox({
                   internalDateMs: m.internalDateMs ?? (m.date ? new Date(m.date).getTime() : null),
                   subject: m.subject,
                   body: m.bodyText || m.body || m.snippet || '(No body text)',
-                  bodyHtml: m.bodyHtml,
+                  bodyHtml: extractRenderableEmailHtml(m.bodyHtml, m.bodyText || m.body) || undefined,
                   snippet: m.snippet,
                   attachments: m.attachments || [],
                   direction: [
@@ -1306,7 +1313,7 @@ export function CrmOmnichannelInbox({
                 date: m.received_or_sent_at,
                 subject: m.subject || selectedConversation.subject,
                 body: m.body_text || m.body_html || '(No body text)',
-                bodyHtml: m.body_html,
+                bodyHtml: extractRenderableEmailHtml(m.body_html, m.body_text) || undefined,
                 direction: m.direction || 'inbound',
                 attachments: m.attachments || [],
               }));
@@ -1332,7 +1339,7 @@ export function CrmOmnichannelInbox({
                 date: r.received_date,
                 subject: r.subject,
                 body: r.body || r.body_html || '(No body text)',
-                bodyHtml: r.body_html,
+                bodyHtml: extractRenderableEmailHtml(r.body_html, r.body) || undefined,
                 direction: [
                   'sales@avira.co.id',
                   'sales@sapharmajaya.co.id',
@@ -1471,11 +1478,18 @@ export function CrmOmnichannelInbox({
   };
 
   const handleSendReply = async () => {
+    if (sendingReplyRef.current) return;
     if (!selectedConversation || !replyText.trim()) return;
     if (selectedConversation.channel === 'whatsapp') {
-      await handleSendWhatsApp(replyText.trim());
+      sendingReplyRef.current = true;
+      try {
+        await handleSendWhatsApp(replyText.trim());
+      } finally {
+        sendingReplyRef.current = false;
+      }
       return;
     }
+    sendingReplyRef.current = true;
     setSendingReply(true);
     try {
       const replyRecipient = getReplyRecipient();
@@ -1487,6 +1501,17 @@ export function CrmOmnichannelInbox({
           (selectedConversation.subject.startsWith('Re:')
             ? selectedConversation.subject
             : `Re: ${selectedConversation.subject}`);
+        const replyBodyHtml = replyText.trim().replace(/\n/g, '<br/>');
+        const replyFingerprint = buildEmailPayloadFingerprint({
+          to: [replyRecipient],
+          subject: replySubj,
+          body: `${selectedConversation.id}|${replyBodyHtml}`,
+        });
+        const sendAttemptId =
+          replyAttemptRef.current?.fingerprint === replyFingerprint
+            ? replyAttemptRef.current.sendAttemptId
+            : createSendAttemptId();
+        replyAttemptRef.current = { fingerprint: replyFingerprint, sendAttemptId };
         const replySender = (selectedConversation.mailboxAccount || activeMailbox).toLowerCase();
         const isPricingReply = replySender.includes('kunal@avira.co.id');
         const resolvedSender = isPricingReply ? 'kunal@avira.co.id' : 'sales@avira.co.id';
@@ -1502,8 +1527,9 @@ export function CrmOmnichannelInbox({
             workflowType: isPricingReply ? 'pricing_sourcing' : 'crm_bulk_email',
             toEmails: [replyRecipient],
             subject: replySubj,
-            body: replyText.trim().replace(/\n/g, '<br/>'),
+            body: replyBodyHtml,
             isHtml: true,
+            sendAttemptId,
             threadId:
               selectedConversation.gmailThreadId ||
               selectedConversation.gmailMessageId ||
@@ -1518,6 +1544,7 @@ export function CrmOmnichannelInbox({
           throw new Error(fnData?.error || fnErr?.message || 'Failed to dispatch email reply');
         }
 
+        replyAttemptRef.current = null;
         showToast({
           type: 'success',
           title: 'Email Sent',
@@ -1532,6 +1559,7 @@ export function CrmOmnichannelInbox({
         message: err.message || 'Could not send message',
       });
     } finally {
+      sendingReplyRef.current = false;
       setSendingReply(false);
     }
   };
@@ -2550,16 +2578,28 @@ export function CrmOmnichannelInbox({
                             </div>
                           )}
 
-                          {msg.bodyHtml ? (
-                            <div
-                              className="text-xs leading-relaxed text-gray-800 font-sans selection:bg-blue-100 overflow-x-auto"
-                              dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(msg.bodyHtml) }}
-                            />
-                          ) : (
-                            <div className="text-xs leading-relaxed text-gray-800 whitespace-pre-wrap font-sans selection:bg-blue-100">
-                              {msg.body}
-                            </div>
-                          )}
+                          {(() => {
+                            const renderHtml = extractRenderableEmailHtml(msg.bodyHtml, msg.body);
+                            if (renderHtml) {
+                              return (
+                                <div
+                                  className="text-xs leading-relaxed text-gray-800 font-sans selection:bg-blue-100 overflow-x-auto [&_table]:border-collapse [&_table]:max-w-full [&_td]:border [&_td]:border-gray-200 [&_td]:px-2 [&_td]:py-1 [&_th]:border [&_th]:border-gray-200 [&_th]:bg-gray-50 [&_th]:px-2 [&_th]:py-1 [&_blockquote]:border-l-2 [&_blockquote]:border-gray-300 [&_blockquote]:pl-3 [&_blockquote]:text-gray-600"
+                                  dangerouslySetInnerHTML={{
+                                    __html: DOMPurify.sanitize(renderHtml, {
+                                      ADD_ATTR: ['target', 'rel'],
+                                      FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form'],
+                                      FORBID_ATTR: ['onerror', 'onload', 'onclick', 'onmouseover'],
+                                    }),
+                                  }}
+                                />
+                              );
+                            }
+                            return (
+                              <div className="text-xs leading-relaxed text-gray-800 whitespace-pre-wrap font-sans selection:bg-blue-100">
+                                {msg.body}
+                              </div>
+                            );
+                          })()}
 
                           {msg.attachments && msg.attachments.length > 0 && (
                             <div className="pt-2 border-t border-gray-100 space-y-1.5">

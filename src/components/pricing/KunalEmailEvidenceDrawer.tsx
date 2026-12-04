@@ -3,6 +3,10 @@ import DOMPurify from 'dompurify';
 import { supabase } from '../../lib/supabase';
 import { showToast } from '../ToastNotification';
 import { isProductMatch, type UnifiedPricingRow } from '../../pages/PricingWorksheet';
+import {
+  evaluateProductMatchVerification,
+  evaluateQuotationFreshness,
+} from '../../utils/pricingVerificationHelpers';
 import { getSignedUrlCached } from '../../utils/signedUrlCache';
 import { FloatingField, FLOAT_INPUT } from '../finance/FloatingField';
 import { SapRow } from '../finance/SapLayout';
@@ -1091,6 +1095,26 @@ export function KunalEmailEvidenceDrawer({
                       </div>
                     )}
 
+                    {/* Supplier Quotation Freshness Warning */}
+                    {(() => {
+                      const freshness = evaluateQuotationFreshness({
+                        inquiryDate: row.inquiryReceivedDate,
+                        supplierEmailDate: row.evidence?.date || row.emailDate,
+                      });
+                      if (!freshness.isStale) return null;
+                      return (
+                        <div className="mt-2.5 p-2.5 rounded-md border border-orange-300 bg-orange-50 text-[11px] text-orange-900 flex items-start gap-2">
+                          <AlertTriangle className="w-4 h-4 text-orange-600 shrink-0 mt-0.5" />
+                          <div>
+                            <div className="font-bold">Supplier Quotation Predates CRM Inquiry ({freshness.daysBeforeInquiry} day{freshness.daysBeforeInquiry === 1 ? '' : 's'} older)</div>
+                            <div className="text-[10px] text-orange-800 mt-0.5">
+                              Supplier email: <strong>{freshness.supplierDateFormatted}</strong> · Inquiry received: <strong>{freshness.inquiryDateFormatted}</strong>. Historical price is preserved — please reconfirm current validity with supplier.
+                            </div>
+                          </div>
+                        </div>
+                      );
+                    })()}
+
                     {/* All Extracted Offers from Email (Preserving Atomic Product ↔ Offer Binding) */}
                     {row.rawExtractionRows && row.rawExtractionRows.length > 0 && (
                       <div className="mt-2.5 pt-2.5 border-t border-gray-200 space-y-2">
@@ -1099,11 +1123,24 @@ export function KunalEmailEvidenceDrawer({
                             <Sparkles className="w-3 h-3 text-indigo-600" />
                             Extracted Product Offers from Email ({row.rawExtractionRows.length})
                           </span>
-                          <span className="text-[9px] text-gray-400 font-medium">Atomic Product Binding</span>
+                          <span className="text-[9px] text-gray-400 font-medium">Side-by-Side Verification</span>
                         </div>
 
-                        <div className="space-y-1.5 max-h-[260px] overflow-y-auto">
+                        <div className="space-y-1.5 max-h-[300px] overflow-y-auto">
                           {row.rawExtractionRows.map((offer: any, oIdx: number) => {
+                            const offerCode = offer.product_code || offer.item_code || offer.sku || null;
+                            const offerSpec = offer.specification || offer.grade || null;
+                            const verif = evaluateProductMatchVerification({
+                              crmProductName: row.productName,
+                              crmSpecification: row.crmSpecification || row.specification,
+                              offerProductName: offer.product_name,
+                              offerProductCode: offerCode,
+                              offerSpecification: offerSpec,
+                              isLinkedInquiry: Boolean(row.inquiryId),
+                              aiNeedsManualLink: row.needsManualLink,
+                              rawConfidence: offer.match_confidence ?? offer.confidence ?? null,
+                              rawReason: offer.match_reason ?? null,
+                            });
                             const isMatch = isProductMatch(offer.product_name, row.productName);
                             const isActiveOffer = isMatch && (
                               (offer.source_price != null && offer.source_price === row.sourcePrice) ||
@@ -1114,31 +1151,43 @@ export function KunalEmailEvidenceDrawer({
                               <div
                                 key={oIdx}
                                 className={`p-2 rounded border text-[11px] transition-colors ${
-                                  isActiveOffer
+                                  verif.tier === 'possible_needs_review'
+                                    ? 'bg-amber-50/70 border-amber-300 ring-1 ring-amber-200'
+                                    : isActiveOffer
                                     ? 'bg-blue-50/70 border-blue-400 ring-1 ring-blue-300'
-                                    : isMatch
+                                    : verif.tier === 'confirmed'
                                     ? 'bg-emerald-50/40 border-emerald-300'
-                                    : 'bg-gray-50 border-gray-200 opacity-75'
+                                    : 'bg-gray-50 border-gray-200 opacity-85'
                                 }`}
                               >
-                                <div className="flex items-center justify-between gap-1 mb-1">
-                                  <div className="flex items-center gap-1.5 min-w-0">
+                                <div className="flex items-center justify-between gap-1 mb-1.5 flex-wrap">
+                                  <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+                                    {offerCode && (
+                                      <span className="font-mono text-[10px] px-1 py-0.2 rounded bg-slate-200 text-slate-800 font-semibold">
+                                        {offerCode}
+                                      </span>
+                                    )}
                                     <span className="font-bold text-gray-900 truncate">
                                       {offer.product_name || 'Product'}
                                     </span>
+                                    {verif.tier === 'confirmed' && (
+                                      <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-300 flex-shrink-0">
+                                        Confirmed Match{verif.confidencePct != null ? ` (${verif.confidencePct}%)` : ''}
+                                      </span>
+                                    )}
+                                    {verif.tier === 'possible_needs_review' && (
+                                      <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-amber-100 text-amber-900 border border-amber-300 flex-shrink-0">
+                                        Possible Match — Needs Review{verif.confidencePct != null ? ` (${verif.confidencePct}%)` : ''}
+                                      </span>
+                                    )}
+                                    {verif.tier === 'unmatched' && (
+                                      <span className="px-1.5 py-0.2 rounded text-[9px] font-medium bg-gray-200 text-gray-700 flex-shrink-0">
+                                        Unmatched Offer
+                                      </span>
+                                    )}
                                     {isActiveOffer && (
                                       <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-blue-600 text-white flex-shrink-0">
-                                        ACTIVE SOURCE
-                                      </span>
-                                    )}
-                                    {!isActiveOffer && isMatch && (
-                                      <span className="px-1.5 py-0.2 rounded text-[9px] font-semibold bg-emerald-100 text-emerald-800 border border-emerald-200 flex-shrink-0">
-                                        MATCHED PRODUCT
-                                      </span>
-                                    )}
-                                    {!isMatch && (
-                                      <span className="px-1.5 py-0.2 rounded text-[9px] font-medium bg-gray-200 text-gray-600 flex-shrink-0">
-                                        OTHER PRODUCT
+                                        ACTIVE
                                       </span>
                                     )}
                                   </div>
@@ -1149,14 +1198,40 @@ export function KunalEmailEvidenceDrawer({
                                   </span>
                                 </div>
 
+                                {/* Side-by-side CRM Request vs Supplier Offer */}
+                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 mb-1.5 bg-white/80 rounded border border-gray-200/80 p-1.5 text-[10px]">
+                                  <div>
+                                    <div className="text-[9px] uppercase font-semibold text-gray-400">Matched CRM Inquiry Product</div>
+                                    <div className="font-semibold text-gray-900">{row.productName || '—'}</div>
+                                    <div className="text-gray-600">Spec/Grade: {row.crmSpecification || row.specification || '—'}</div>
+                                  </div>
+                                  <div>
+                                    <div className="text-[9px] uppercase font-semibold text-gray-400">Extracted Supplier Offer</div>
+                                    <div className="font-semibold text-gray-900">
+                                      {offerCode ? `${offerCode} — ` : ''}{offer.product_name || '—'}
+                                    </div>
+                                    <div className="text-gray-600">Spec/Grade: {offerSpec || '—'}</div>
+                                  </div>
+                                </div>
+
+                                {verif.reason && (
+                                  <div className={`text-[10px] mb-1 px-1.5 py-0.5 rounded ${
+                                    verif.tier === 'possible_needs_review'
+                                      ? 'bg-amber-100/70 text-amber-900'
+                                      : 'text-gray-600'
+                                  }`}>
+                                    <span className="font-semibold">Match reason:</span> {verif.reason}
+                                  </div>
+                                )}
+
                                 <div className="grid grid-cols-2 sm:grid-cols-3 gap-x-2 gap-y-0.5 text-[10px] text-gray-600">
                                   <div>
-                                    <span className="text-gray-400">Make: </span>
-                                    <strong className="text-gray-800">{offer.offered_make || offer.make || '—'}</strong>
+                                    <span className="text-gray-400">Supplier/Make: </span>
+                                    <strong className="text-gray-800">{offer.supplier_name || offer.offered_make || offer.make || '—'}</strong>
                                   </div>
                                   <div>
                                     <span className="text-gray-400">Qty/MOQ: </span>
-                                    <span className="text-gray-800">{offer.quantity ? `${offer.quantity} ${offer.unit || 'kg'}` : '—'}</span>
+                                    <span className="text-gray-800">{offer.quantity ? `${offer.quantity} ${offer.unit || 'kg'}` : offer.moq || '—'}</span>
                                   </div>
                                   {offer.pack && (
                                     <div>

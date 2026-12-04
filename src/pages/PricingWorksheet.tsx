@@ -25,6 +25,11 @@ import { KunalEmailEvidenceDrawer } from '../components/pricing/KunalEmailEviden
 import { KunalPricingInbox } from '../components/pricing/KunalPricingInbox';
 import { ManufacturerOptionsManagerModal } from '../components/pricing/ManufacturerOptionsManagerModal';
 import {
+  evaluateProductMatchVerification,
+  evaluateQuotationFreshness,
+  formatPricingDateJakarta,
+} from '../utils/pricingVerificationHelpers';
+import {
   classifyOfferVsRequestedMake,
   extractRequestedMakeFromInquiry,
 } from '../utils/supplierMakeHelpers';
@@ -182,6 +187,8 @@ export interface UnifiedPricingRow {
   rowClassification: 'inquiry_enriched' | 'new_unmatched' | 'needs_review' | 'alt_make' | 'doc_only' | 'standard_inquiry' | 'no_action';
   actionStatus?: string;
   emailDate?: string | null;
+  inquiryReceivedDate?: string | null;
+  crmSpecification?: string | null;
   isAiPrepared: boolean;
   alternativeMakeDetected: boolean;
   needsManualLink: boolean;
@@ -250,6 +257,7 @@ interface CrmInquiryItem {
   offered_price_currency: string | null;
   remarks: string | null;
   kunal_pricing_requested_at: string | null;
+  inquiry_date: string | null;
   created_at: string;
 }
 
@@ -477,6 +485,7 @@ export function PricingWorksheet() {
 
   // Internal Email Evidence Drawer target
   const [evidenceDrawerRow, setEvidenceDrawerRow] = useState<UnifiedPricingRow | null>(null);
+  const [inquiryPreviewRow, setInquiryPreviewRow] = useState<UnifiedPricingRow | null>(null);
   const [optionsManagerRow, setOptionsManagerRow] = useState<UnifiedPricingRow | null>(null);
 
   // Document Upload State in Expanded Row
@@ -861,7 +870,7 @@ export function PricingWorksheet() {
           offered_price: effectiveQuotePrice,
           purchase_price_currency: 'USD',
           offered_price_currency: targetRow.quoteCurrency,
-          kunal_price_status: isQuoteReady ? 'entered' : 'requested',
+          kunal_price_status: isQuoteReady ? 'entered' : 'pending',
           price_ready: isQuoteReady,
           quote_status: 'not_sent',
           supplier_name: patch.offeredMake || targetRow.requestedMake,
@@ -919,7 +928,7 @@ export function PricingWorksheet() {
           id, inquiry_number, aceerp_no, company_name, product_name, specification,
           quantity, supplier_name, requested_make, source_status, document_status, kunal_price_status,
           quote_status, purchase_price, offered_price, purchase_price_currency,
-          offered_price_currency, remarks, kunal_pricing_requested_at, created_at
+          offered_price_currency, remarks, kunal_pricing_requested_at, inquiry_date, created_at
         `)
         .order('created_at', { ascending: false })
         .limit(300);
@@ -1232,6 +1241,8 @@ export function PricingWorksheet() {
           rowClassification: 'standard_inquiry',
           actionStatus: inq.kunal_price_status || 'requested',
           emailDate: inq.created_at,
+          inquiryReceivedDate: inq.inquiry_date || inq.created_at || null,
+          crmSpecification: inq.specification || '',
           isAiPrepared: false,
           alternativeMakeDetected: Boolean(
             requestedMake && offeredMake && !isGenericMake(requestedMake) && requestedMake.toLowerCase() !== offeredMake.toLowerCase(),
@@ -2960,7 +2971,7 @@ export function PricingWorksheet() {
           offered_price: row.quotePrice,
           purchase_price_currency: 'USD',
           offered_price_currency: row.quoteCurrency,
-          kunal_price_status: isQuoteEntered ? 'entered' : 'requested',
+          kunal_price_status: isQuoteEntered ? 'entered' : 'pending',
           price_ready: isQuoteEntered,
           quote_status: 'not_sent',
           supplier_name: row.offeredMake || row.requestedMake,
@@ -3635,8 +3646,8 @@ export function PricingWorksheet() {
                                 <button
                                   type="button"
                                   className="text-blue-700 hover:underline cursor-pointer text-left font-mono font-medium"
-                                  onClick={() => setEvidenceDrawerRow(row)}
-                                  title="Click to preview email & source evidence"
+                                  onClick={() => setInquiryPreviewRow(row)}
+                                  title="Click to view original CRM inquiry details"
                                 >
                                   {row.inquiryNumber}
                                 </button>
@@ -3668,7 +3679,10 @@ export function PricingWorksheet() {
                                 </select>
                               )}
                             </div>
-                            <div className="text-[10px] text-gray-500 font-mono">{row.aceerpNo}</div>
+                            <div className="text-[10px] text-gray-500 font-mono leading-tight mt-0.5">
+                              {row.inquiryReceivedDate ? formatPricingDateJakarta(row.inquiryReceivedDate) : '—'}
+                              {row.aceerpNo && row.aceerpNo !== '-' ? ` · ${row.aceerpNo}` : ''}
+                            </div>
                           </td>
 
                           {/* Customer */}
@@ -3690,6 +3704,48 @@ export function PricingWorksheet() {
                             onClick={() => setEvidenceDrawerRow(row)}
                           >
                             <div className="font-medium text-gray-900 truncate hover:text-blue-700">{row.productName}</div>
+                            {(() => {
+                              const primaryOffer = row.rawExtractionRows?.[0];
+                              const matchVerif =
+                                row.isAiPrepared && primaryOffer
+                                  ? evaluateProductMatchVerification({
+                                      crmProductName: row.productName,
+                                      crmSpecification: row.crmSpecification || row.specification,
+                                      offerProductName: primaryOffer.product_name,
+                                      offerProductCode: primaryOffer.product_code || primaryOffer.item_code || primaryOffer.sku,
+                                      offerSpecification: primaryOffer.specification || primaryOffer.grade,
+                                      isLinkedInquiry: Boolean(row.inquiryId),
+                                      aiNeedsManualLink: row.needsManualLink,
+                                    })
+                                  : null;
+                              const freshness =
+                                row.isAiPrepared && row.inquiryReceivedDate && (row.evidence?.date || row.emailDate)
+                                  ? evaluateQuotationFreshness({
+                                      inquiryDate: row.inquiryReceivedDate,
+                                      supplierEmailDate: row.evidence?.date || row.emailDate,
+                                    })
+                                  : null;
+                              return (
+                                <div className="flex items-center gap-1 flex-wrap mt-0.5">
+                                  {matchVerif?.tier === 'possible_needs_review' && (
+                                    <span
+                                      className="inline-flex items-center gap-0.5 text-[9px] font-semibold text-amber-800 bg-amber-100 border border-amber-300 px-1 py-0.2 rounded"
+                                      title={matchVerif.reason}
+                                    >
+                                      Possible Match — Review
+                                    </span>
+                                  )}
+                                  {freshness?.isStale && (
+                                    <span
+                                      className="inline-flex items-center gap-0.5 text-[9px] font-semibold text-orange-800 bg-orange-100 border border-orange-300 px-1 py-0.2 rounded"
+                                      title={freshness.warningText || undefined}
+                                    >
+                                      Quote {freshness.daysBeforeInquiry}d older
+                                    </span>
+                                  )}
+                                </div>
+                              );
+                            })()}
                             <div className="flex items-center gap-1 mt-0.5">
                               {row.rowClassification === 'inquiry_enriched' && (
                                 <span className="inline-flex items-center gap-0.5 text-[9px] font-semibold text-blue-700 bg-blue-100/70 border border-blue-200 px-1 py-0.2 rounded" title="Existing inquiry enriched by AI">
@@ -4872,6 +4928,106 @@ export function PricingWorksheet() {
       {/* ============================================================ */}
       {/* 6. INTERNAL EMAIL EVIDENCE PREVIEW DRAWER */}
       {/* ============================================================ */}
+      {/* Compact Original CRM Inquiry Details Modal */}
+      {inquiryPreviewRow && (() => {
+        const linkedInq = allInquiriesList.find((i) => i.id === inquiryPreviewRow.inquiryId);
+        const receivedDate = linkedInq?.inquiry_date || linkedInq?.created_at || inquiryPreviewRow.inquiryReceivedDate;
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4"
+            onClick={() => setInquiryPreviewRow(null)}
+          >
+            <div
+              className="bg-white rounded-xl shadow-xl border border-gray-200 w-full max-w-lg overflow-hidden"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="px-4 py-3 bg-gray-50 border-b border-gray-200 flex items-start justify-between gap-3">
+                <div>
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono font-bold text-sm text-blue-700">
+                      {linkedInq?.inquiry_number || inquiryPreviewRow.inquiryNumber}
+                    </span>
+                    <span className="text-[11px] px-2 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200 font-medium">
+                      Received: {formatPricingDateJakarta(receivedDate)}
+                    </span>
+                  </div>
+                  <p className="text-xs text-gray-600 mt-0.5 font-medium">
+                    {linkedInq?.company_name || inquiryPreviewRow.customerName}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setInquiryPreviewRow(null)}
+                  className="p-1 text-gray-400 hover:text-gray-700 rounded"
+                  aria-label="Close Inquiry Details"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <div className="p-4 space-y-3 text-xs">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div className="bg-slate-50 border border-slate-200 rounded-lg p-2.5">
+                    <div className="text-[10px] uppercase font-semibold text-gray-500">Requested Product</div>
+                    <div className="font-semibold text-gray-900 mt-0.5">
+                      {linkedInq?.product_name || inquiryPreviewRow.productName}
+                    </div>
+                  </div>
+                  <div className="bg-slate-50 border border-slate-200 rounded-lg p-2.5">
+                    <div className="text-[10px] uppercase font-semibold text-gray-500">Specification / Grade</div>
+                    <div className="font-medium text-gray-900 mt-0.5">
+                      {linkedInq?.specification || inquiryPreviewRow.crmSpecification || '—'}
+                    </div>
+                  </div>
+                  <div className="bg-slate-50 border border-slate-200 rounded-lg p-2.5">
+                    <div className="text-[10px] uppercase font-semibold text-gray-500">Requested Quantity</div>
+                    <div className="font-medium text-gray-900 mt-0.5">
+                      {linkedInq?.quantity || inquiryPreviewRow.quantity || '—'}
+                    </div>
+                  </div>
+                  <div className="bg-slate-50 border border-slate-200 rounded-lg p-2.5">
+                    <div className="text-[10px] uppercase font-semibold text-gray-500">Requested Make</div>
+                    <div className="font-medium text-gray-900 mt-0.5">
+                      {inquiryPreviewRow.requestedMake || linkedInq?.supplier_name || '—'}
+                    </div>
+                  </div>
+                </div>
+
+                {(linkedInq?.remarks || inquiryPreviewRow.remarks) && (
+                  <div className="bg-amber-50/60 border border-amber-200 rounded-lg p-2.5">
+                    <div className="text-[10px] uppercase font-semibold text-amber-800">Original Inquiry Details / Remarks</div>
+                    <div className="text-gray-800 mt-0.5 whitespace-pre-wrap">
+                      {linkedInq?.remarks || inquiryPreviewRow.remarks}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="px-4 py-2.5 bg-gray-50 border-t border-gray-200 flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = inquiryPreviewRow;
+                    setInquiryPreviewRow(null);
+                    setEvidenceDrawerRow(target);
+                  }}
+                  className="px-3 py-1.5 text-xs font-semibold text-blue-700 bg-blue-50 hover:bg-blue-100 border border-blue-200 rounded-lg"
+                >
+                  Open Email &amp; Offer Verification
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setInquiryPreviewRow(null)}
+                  className="px-3 py-1.5 text-xs font-semibold bg-gray-700 text-white rounded-lg hover:bg-gray-800"
+                >
+                  Close
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
       {/* Internal Email Evidence Drawer */}
       <KunalEmailEvidenceDrawer
         isOpen={Boolean(evidenceDrawerRow)}

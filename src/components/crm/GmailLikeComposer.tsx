@@ -32,8 +32,10 @@ import { loadCustomerDefaultCc } from '../../services/sourcingRecipients';
 import { useAuth } from '../../contexts/AuthContext';
 import { canSeeInternalPricing } from '../../utils/permissions';
 import {
+  buildEmailPayloadFingerprint,
   resolveSendAttemptId,
   isAttemptBlockedByUncertainty,
+  shouldConfirmDuplicateResend,
   executePostDeliveryCrmLogging,
   type SendAttemptState,
 } from '../../utils/emailSendAttempt';
@@ -248,6 +250,8 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
   const [body, setBody] = useState('');
   const [attachments, setAttachments] = useState<AttachedFile[]>([]);
   const [sending, setSending] = useState(false);
+  const sendingRef = useRef(false);
+  const deliveredFingerprintRef = useRef<string | null>(null);
   const [templates, setTemplates] = useState<EmailTemplate[]>([]);
   const [showTemplates, setShowTemplates] = useState(false);
   const [minimized, setMinimized] = useState(false);
@@ -756,6 +760,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
   };
 
   const sendEmail = async () => {
+    if (sendingRef.current) return;
     if (isAttemptBlockedByUncertainty(sendAttempt)) return;
     const sanitizedBody = DOMPurify.sanitize(body, { ADD_ATTR: ['target'] });
     if (!toEmail.trim() || !subject.trim() || !sanitizedBody.trim()) {
@@ -767,6 +772,30 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
       return;
     }
 
+    const toPreview = parseEmailRecipients(toEmail);
+    const ccPreview = parseEmailRecipients(ccEmail);
+    const bccPreview = parseEmailRecipients(bccEmail);
+    const currentFingerprint = buildEmailPayloadFingerprint({
+      to: toPreview,
+      cc: ccPreview,
+      bcc: bccPreview,
+      subject,
+      body: sanitizedBody,
+    });
+    if (
+      shouldConfirmDuplicateResend({
+        lastDelivery,
+        deliveredFingerprint: deliveredFingerprintRef.current,
+        currentFingerprint,
+      })
+    ) {
+      const ok = window.confirm(
+        `This exact email ("${subject}") was already sent to ${toPreview.join(', ')}.\n\nAre you sure you want to send another copy?`
+      );
+      if (!ok) return;
+    }
+
+    sendingRef.current = true;
     setSending(true);
     try {
       const { data: { user } } = await supabase.auth.getUser();
@@ -968,6 +997,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
         failedLoggingSteps: [],
       };
       // Mark Gmail delivery confirmed immediately before CRM logging runs
+      deliveredFingerprintRef.current = currentFingerprint;
       setSendAttempt(confirmedDelivery);
       setLastDelivery(confirmedDelivery);
 
@@ -1009,6 +1039,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
         alert(errorMessage);
       }
     } finally {
+      sendingRef.current = false;
       setSending(false);
     }
   };
