@@ -780,8 +780,7 @@ export function CRM() {
   const canManage =
     hasPermission('action.crm.create_inquiry') ||
     hasPermission('action.crm.edit_inquiry') ||
-    profile?.role === 'admin' ||
-    profile?.role === 'sales';
+    profile?.role === 'admin';
 
   if (!canAccessPage('crm')) {
     return (
