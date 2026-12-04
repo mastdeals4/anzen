@@ -33,7 +33,8 @@ test('admin role grants all modules, actions, finance tabs, and sensitive fields
   assert.equal(hasEffectivePermission(effective, 'finance.expenses'), true);
   assert.equal(hasEffectivePermission(effective, 'sensitive.batches.purchase_price'), true);
   assert.equal(hasEffectivePermission(effective, 'sensitive.batches.edit_bm_duty'), true);
-  assert.equal(hasEffectivePermission(effective, 'sensitive.crm.internal_pricing'), true);
+  assert.equal(hasEffectivePermission(effective, 'sensitive.crm.final_quote'), true);
+  assert.equal(hasEffectivePermission(effective, 'sensitive.crm.internal_pricing'), false);
   assert.equal(effective.get('module.crm')?.source, 'admin');
 });
 
@@ -92,14 +93,14 @@ test('explicit deny overrides inherited allow and explicit allow overrides not_g
     legacyModules: [{ module: 'crm', can_access: true }],
     overrides: [
       { permission_key: 'action.crm.send_quotation', effect: 'deny' },
-      { permission_key: 'sensitive.crm.internal_pricing', effect: 'allow' },
+      { permission_key: 'sensitive.batches.purchase_price', effect: 'allow' },
     ],
   });
 
   assert.equal(hasEffectivePermission(effective, 'action.crm.send_quotation'), false);
   assert.equal(effective.get('action.crm.send_quotation')?.source, 'custom_deny');
-  assert.equal(hasEffectivePermission(effective, 'sensitive.crm.internal_pricing'), true);
-  assert.equal(effective.get('sensitive.crm.internal_pricing')?.source, 'custom_allow');
+  assert.equal(hasEffectivePermission(effective, 'sensitive.batches.purchase_price'), true);
+  assert.equal(effective.get('sensitive.batches.purchase_price')?.source, 'custom_allow');
 });
 
 test('all 6 role templates resolve expected pricing and finance boundaries', async () => {

@@ -3,6 +3,8 @@ import DOMPurify from 'dompurify';
 import { supabase } from '../../lib/supabase';
 import { X, Send, Loader } from 'lucide-react';
 import { showToast } from '../ToastNotification';
+import { ModalCloseButton } from '../ModalCloseButton';
+import { EmailRecipientAutocompleteInput } from './EmailRecipientAutocompleteInput';
 import {
   buildCompanySignature,
   buildInternalPriceTable,
@@ -247,12 +249,12 @@ export function KunalInternalReplyModal({ isOpen, onClose, inquiry, draft, sourc
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40">
       <div className="bg-white rounded-xl shadow-2xl w-full max-w-[740px] max-h-[90vh] overflow-auto mx-4">
         {/* Header */}
-        <div className="flex items-center justify-between px-5 py-4 border-b border-gray-200">
+        <div className="sticky top-0 z-10 bg-white flex items-center justify-between px-5 py-3.5 border-b border-gray-200">
           <div className="flex items-center gap-2.5">
             <h3 className="text-lg font-semibold text-gray-900">Send Internal Price Reply</h3>
             <span className="text-xs text-blue-700 bg-blue-50 border border-blue-200 px-2.5 py-0.5 rounded-full font-medium">Sending from: sales@avira.co.id</span>
           </div>
-          <button onClick={onClose} className="p-1 text-gray-400 hover:text-gray-600 rounded"><X className="w-5 h-5" /></button>
+          <ModalCloseButton onClick={onClose} label="Close" />
         </div>
 
         <div className="px-5 py-4 space-y-3">
@@ -265,12 +267,12 @@ export function KunalInternalReplyModal({ isOpen, onClose, inquiry, draft, sourc
                   <button type="button" onClick={() => setShowBcc(!showBcc)} className="text-xs text-blue-600 hover:underline whitespace-nowrap">Bcc</button>
                 </div>
               }>
-              <input name="to" aria-label="To"
-                type="text"
+              <EmailRecipientAutocompleteInput
+                name="to"
+                ariaLabel="To"
                 value={toEmail}
-                onChange={(e) => setToEmail(e.target.value)}
-                placeholder="anvi@sapharmajaya.co.id, sonal@sapharmajaya.co.id"
-                className={FLOAT_INPUT}
+                onChange={setToEmail}
+                placeholder="Type name, company, or email..."
               />
             </FloatingField>
           </SapRow>
@@ -279,12 +281,12 @@ export function KunalInternalReplyModal({ isOpen, onClose, inquiry, draft, sourc
           {showCc && (
             <SapRow>
               <FloatingField label="Cc" filled={!!ccEmail} span={12}>
-                <input name="cc" aria-label="Cc"
-                  type="text"
+                <EmailRecipientAutocompleteInput
+                  name="cc"
+                  ariaLabel="Cc"
                   value={ccEmail}
-                  onChange={(e) => setCcEmail(e.target.value)}
+                  onChange={setCcEmail}
                   placeholder="cc@example.com"
-                  className={FLOAT_INPUT}
                 />
               </FloatingField>
             </SapRow>
@@ -294,12 +296,12 @@ export function KunalInternalReplyModal({ isOpen, onClose, inquiry, draft, sourc
           {showBcc && (
             <SapRow>
               <FloatingField label="Bcc" filled={!!bccEmail} span={12}>
-                <input name="bcc" aria-label="Bcc"
-                  type="text"
+                <EmailRecipientAutocompleteInput
+                  name="bcc"
+                  ariaLabel="Bcc"
                   value={bccEmail}
-                  onChange={(e) => setBccEmail(e.target.value)}
+                  onChange={setBccEmail}
                   placeholder="bcc@example.com"
-                  className={FLOAT_INPUT}
                 />
               </FloatingField>
             </SapRow>

@@ -2,6 +2,7 @@ import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
 import { Layout } from '../components/Layout';
 import { supabase } from '../lib/supabase';
 import { useAuth } from '../contexts/AuthContext';
+import { canSeeInternalPricing } from '../utils/permissions';
 import { loadMakeSuggestions } from '../services/makeSuggestions';
 import { runSapjGmailAgent, fetchHistoricalReconciliation, resyncHistoricalDocuments, type AgentScanSummary } from '../services/kunalIndiaPrice';
 import { showToast } from '../components/ToastNotification';
@@ -366,6 +367,7 @@ function calculateCanonicalPricing(
 
 export function PricingWorksheet() {
   const { profile } = useAuth();
+  const isKunalAuthorized = canSeeInternalPricing(profile?.role, profile?.id, profile?.email);
 
   // Canonical Pricing Settings
   const [config, setConfig] = useState<PricingConfig>(DEFAULT_CONFIG);
@@ -1642,9 +1644,10 @@ export function PricingWorksheet() {
   }, [computeNextWib]);
 
   useEffect(() => {
+    if (!isKunalAuthorized) return;
     loadData();
     loadMakeSuggestions().then(setMakeOptions);
-  }, [loadData]);
+  }, [loadData, isKunalAuthorized]);
 
   // Handle CHECK NOW button (normal scan)
   const handleCheckNow = async () => {
@@ -3109,6 +3112,19 @@ export function PricingWorksheet() {
       options: multiOptions.length > 1 ? multiOptions : undefined,
     });
   };
+
+  if (!isKunalAuthorized) {
+    return (
+      <Layout>
+        <div className="max-w-md mx-auto mt-16 bg-white border border-gray-200 rounded-xl shadow-sm p-6 text-center space-y-2">
+          <h2 className="text-base font-semibold text-gray-900">Access Restricted</h2>
+          <p className="text-xs text-gray-600">
+            Internal Pricing &amp; Pricing Worksheet access is restricted to Kunal only.
+          </p>
+        </div>
+      </Layout>
+    );
+  }
 
   return (
     <Layout>

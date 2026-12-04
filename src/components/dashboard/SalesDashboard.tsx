@@ -15,6 +15,7 @@ import { useEffect, useRef, useState } from 'react';
 import { supabase } from '../../lib/supabase';
 import { useAuth } from '../../contexts/AuthContext';
 import { useNavigation } from '../../contexts/NavigationContext';
+import { canSeeInternalPricing } from '../../utils/permissions';
 import {
   fetchSalesOrderDeliveryAlerts,
   summarizeDeliveryAlerts,
@@ -653,7 +654,9 @@ export function SalesDashboard() {
           <div className="p-3 space-y-1.5">
             {([
               { label: 'CRM Inbox', sub: 'Email, WhatsApp, inquiries', icon: Zap, page: 'crm', color: 'bg-blue-50 hover:bg-blue-100 text-blue-700' },
-              { label: 'Kunal Price Queue', sub: 'Pricing worksheet', icon: FileText, page: 'pricing-worksheet', color: 'bg-purple-50 hover:bg-purple-100 text-purple-700' },
+              ...(canSeeInternalPricing(profile?.role, profile?.id, profile?.email)
+                ? [{ label: 'Kunal Price Queue', sub: 'Pricing worksheet', icon: FileText, page: 'pricing-worksheet', color: 'bg-purple-50 hover:bg-purple-100 text-purple-700' }]
+                : []),
               { label: 'Email Inbox', sub: 'Gmail-linked inbox', icon: Mail, page: 'crm', color: 'bg-gray-50 hover:bg-gray-100 text-gray-700' },
               { label: 'Delivery Log', sub: 'Track sent emails', icon: Inbox, page: 'crm', color: 'bg-gray-50 hover:bg-gray-100 text-gray-700' },
               { label: 'New Inquiry', sub: 'Add customer inquiry', icon: FileText, page: 'crm', color: 'bg-gray-50 hover:bg-gray-100 text-gray-700' },

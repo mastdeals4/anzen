@@ -11,6 +11,8 @@ import {
   Send, Mail, AlertCircle, RefreshCw,
 } from 'lucide-react';
 import { sendPricingWorkflowEmail, userHasConnectedGmail } from '../services/pricingEmail';
+import { EmailRecipientAutocompleteInput } from '../components/crm/EmailRecipientAutocompleteInput';
+import { parseUniqueRecipientList } from '../utils/emailContactAutocompleteUtils';
 import {
   loadAllRouteRecipients,
   recipientConfigurationError,
@@ -822,17 +824,18 @@ Best regards`;
 
   const sendQuote = async () => {
     setSendError('');
-    if (!toEmail.trim()) { setSendError('Enter a recipient email.'); return; }
+    const toList = parseUniqueRecipientList(toEmail);
+    if (toList.length === 0) { setSendError('Enter a valid recipient email.'); return; }
     setSending(true);
 
-    const cc = ccEmail.split(',').map(s => s.trim()).filter(Boolean);
+    const cc = parseUniqueRecipientList(ccEmail);
     const result = await sendPricingWorkflowEmail({
       workflowType: 'customer_quote',
       module: 'crm',
       requiredSenderEmail: 'sales@avira.co.id',
       priceRequestId: pr.id,
       itemIds: quotedItems.map(i => i.id),
-      to: [toEmail.trim()],
+      to: toList,
       cc,
       subject,
       body: body.replace(/\n/g, '<br/>'),
@@ -899,12 +902,10 @@ Best regards`;
         <div className="px-5 py-4 space-y-3">
           <SapRow>
             <FloatingField label="To" span={6} required filled={!!toEmail}>
-              <input name="to" aria-label="To" value={toEmail} onChange={e => setToEmail(e.target.value)} placeholder="customer@example.com"
-                className={FLOAT_INPUT} />
+              <EmailRecipientAutocompleteInput name="to" ariaLabel="To" value={toEmail} onChange={setToEmail} placeholder="customer@example.com" />
             </FloatingField>
             <FloatingField label="CC (comma-separated)" span={6} filled={!!ccEmail}>
-              <input name="cc_comma_separated" aria-label="CC (comma-separated)" value={ccEmail} onChange={e => setCcEmail(e.target.value)} placeholder="optional"
-                className={FLOAT_INPUT} />
+              <EmailRecipientAutocompleteInput name="cc_comma_separated" ariaLabel="CC (comma-separated)" value={ccEmail} onChange={setCcEmail} placeholder="optional" />
             </FloatingField>
           </SapRow>
           <SapRow>

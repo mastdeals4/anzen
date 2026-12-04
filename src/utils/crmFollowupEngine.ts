@@ -134,6 +134,20 @@ export function toJakartaDateStr(input: string | Date): string {
 }
 
 /**
+ * Format time as HH:mm in Asia/Jakarta timezone.
+ */
+export function toJakartaTimeStr(input: string | Date): string {
+  const d = typeof input === 'string' ? new Date(input) : input;
+  if (Number.isNaN(d.getTime())) return '';
+  return new Intl.DateTimeFormat('en-GB', {
+    timeZone: JAKARTA_TZ,
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).format(d);
+}
+
+/**
  * Compute integer calendar days elapsed between quoteSubmittedAt and referenceNow in Asia/Jakarta.
  * Returns null if quoteSubmittedAt is invalid/missing.
  */

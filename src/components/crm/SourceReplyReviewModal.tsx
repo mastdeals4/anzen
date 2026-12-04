@@ -7,6 +7,7 @@ import {
 import { showToast } from '../ToastNotification';
 import { useAuth } from '../../contexts/AuthContext';
 import { MoneyInput } from '../MoneyInput';
+import { ModalCloseButton } from '../ModalCloseButton';
 
 interface Props {
   open: boolean;
@@ -199,7 +200,7 @@ export function SourceReplyReviewModal({ open, onClose, onSaved, email, sourceTy
               <option value="china">China</option>
               <option value="local">Local</option>
             </select>
-            <button onClick={onClose} className="p-1 rounded hover:bg-gray-100"><X className="w-4 h-4" /></button>
+            <ModalCloseButton onClick={onClose} label="Close" />
           </div>
         </div>
 

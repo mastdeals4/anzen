@@ -4,6 +4,7 @@ import { supabase } from '../lib/supabase';
 import { useAuth } from '../contexts/AuthContext';
 import { useNavigation } from '../contexts/NavigationContext';
 import { useLanguage } from '../contexts/LanguageContext';
+import { canSeeInternalPricing } from '../utils/permissions';
 import {
   Clock, AlertCircle, FileText, CheckCircle2, Mail, RefreshCw, Inbox, Send, DollarSign,
 } from 'lucide-react';
@@ -74,11 +75,10 @@ export function PricingDashboard() {
   const { setCurrentPage } = useNavigation();
   const { t } = useLanguage();
   const role = profile?.role || 'sales';
-  const showKunal = role === 'admin' || role === 'manager';
+  const showKunal = canSeeInternalPricing(role, profile?.id, profile?.email);
   const showAnvi = role === 'admin' || role === 'manager' || role === 'sales';
-  // Sales sees the Sales/Anvi section as read-only summary cards. They must
-  // not be routed into Anvi Sourcing or Kunal Pricing pages.
-  const canRouteToInternal = role === 'admin' || role === 'manager';
+  // Only Kunal can route to internal pricing pages.
+  const canRouteToInternal = showKunal;
 
   const [crm, setCrm] = useState<CrmCounts>({
     newNotSent: 0, reminderDue: 0, waitingReply: 0, partialReceived: 0,
@@ -228,7 +228,7 @@ export function PricingDashboard() {
               <Card icon={DollarSign} label="Need my price" value={crm.needKunal}
                 color="bg-purple-100 text-purple-700"
                 description="Inquiries waiting for purchase/selling"
-                onClick={() => setCurrentPage('pricing-worksheet')} />
+                onClick={canRouteToInternal ? () => setCurrentPage('pricing-worksheet') : undefined} />
               <Card icon={Send} label="Ready, not sent" value={crm.priceReadyNotSent}
                 color="bg-green-100 text-green-700"
                 description="Price ready but quote not sent"

@@ -4,7 +4,8 @@ import { useAuth } from '../contexts/AuthContext';
 import { formatDate } from '../utils/dateFormat';
 import { formatUnit, abbreviateUnit } from '../utils/unitDisplay';
 import { fetchCanonicalStockReservations, fetchProductStockAuditSummary, type ProductStockAuditSummary } from '../utils/stockReservations';
-import { X, Package, AlertTriangle, ChevronDown, ChevronUp, ShoppingCart, Calendar, Layers } from 'lucide-react';
+import { Package, AlertTriangle, ChevronDown, ChevronUp, ShoppingCart, Calendar, Layers } from 'lucide-react';
+import { ModalCloseButton } from './ModalCloseButton';
 
 interface StockSummary {
   product_id: string;
@@ -226,9 +227,7 @@ export function StockDrillDownModal({ product, onClose }: Props) {
               </div>
             </div>
           </div>
-          <button onClick={onClose} className="text-gray-400 hover:text-gray-600 transition-colors p-1 rounded">
-            <X className="w-5 h-5" />
-          </button>
+          <ModalCloseButton onClick={onClose} label="Close" />
         </div>
 
         {/* Summary Cards */}

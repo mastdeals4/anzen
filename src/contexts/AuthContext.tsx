@@ -158,6 +158,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
           : null;
         const resolved = resolveEffectivePermissions({
           role: profileData.role,
+          userId: profileData.id,
+          email: profileData.email,
           isActive: profileData.is_active,
           legacyModules: legacyRows,
           overrides: overrideRows,

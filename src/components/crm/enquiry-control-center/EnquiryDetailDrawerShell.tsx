@@ -1,4 +1,5 @@
 import React from 'react';
+import { ModalCloseButton } from '../../ModalCloseButton';
 import {
   X,
   Layers,
@@ -56,13 +57,7 @@ export const EnquiryDetailDrawerShell: React.FC<EnquiryDetailDrawerShellProps> =
         </div>
         <div className="flex items-center gap-2">
           <PipelineStatusBadge status={enquiry.pipelineStatus} />
-          <button
-            type="button"
-            onClick={onClose}
-            className="p-1 rounded-md text-gray-400 hover:text-gray-700 hover:bg-gray-200 transition cursor-pointer"
-          >
-            <X className="w-5 h-5" />
-          </button>
+          <ModalCloseButton onClick={onClose} label="Close" />
         </div>
       </div>
 

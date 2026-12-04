@@ -309,6 +309,85 @@ export function groupInquiriesByCustomer<
   return Array.from(groups.values());
 }
 
+export interface ParentEmailInquiryGroup<T> {
+  groupKey: string;
+  parentInquiryNumber: string | null;
+  companyName: string;
+  mailSubject: string | null;
+  items: T[];
+}
+
+/**
+ * Derives the base inquiry number by removing only the final dot-suffix
+ * (e.g. "INQ-26-0160.1" -> "INQ-26-0160", "INQ-26-0160.17" -> "INQ-26-0160").
+ * Returns null if `inquiryNumber` is blank.
+ */
+export function extractParentInquiryNumber(
+  inquiryNumber: string | null | undefined
+): string | null {
+  const trimmed = String(inquiryNumber ?? '').trim();
+  if (!trimmed) return null;
+  const match = trimmed.match(/^(.+)\.(\d+)$/);
+  return match ? match[1] : trimmed;
+}
+
+/**
+ * Groups multi-product inquiries ONLY by their base inquiry number
+ * (removing only the final `.N` dot-suffix).
+ * Never groups by customer_id, source_email_id, mail_subject, or created_at.
+ */
+export function groupInquiriesByParentEmail<
+  T extends {
+    id: string;
+    inquiry_number?: string | null;
+    company_name?: string | null;
+    mail_subject?: string | null;
+    email_subject?: string | null;
+  }
+>(rows: T[]): ParentEmailInquiryGroup<T>[] {
+  const groups = new Map<string, ParentEmailInquiryGroup<T>>();
+
+  for (const row of rows) {
+    const baseInqNo = extractParentInquiryNumber(row.inquiry_number);
+    const companyName = String(row.company_name ?? '').trim() || 'Unknown Customer';
+    const mailSubject =
+      String(row.mail_subject ?? row.email_subject ?? '').trim() || null;
+
+    const groupKey = baseInqNo
+      ? `inq:${baseInqNo.toUpperCase()}`
+      : `standalone:${row.id}`;
+
+    const existing = groups.get(groupKey);
+    if (existing) {
+      existing.items.push(row);
+      if (!existing.mailSubject && mailSubject) {
+        existing.mailSubject = mailSubject;
+      }
+    } else {
+      groups.set(groupKey, {
+        groupKey,
+        parentInquiryNumber: baseInqNo,
+        companyName,
+        mailSubject,
+        items: [row],
+      });
+    }
+  }
+
+  const result = Array.from(groups.values());
+  for (const grp of result) {
+    if (grp.items.length > 1) {
+      grp.items.sort((a, b) => {
+        const ma = String(a.inquiry_number ?? '').match(/\.(\d+)$/);
+        const mb = String(b.inquiry_number ?? '').match(/\.(\d+)$/);
+        if (ma && mb) return Number(ma[1]) - Number(mb[1]);
+        return String(a.inquiry_number ?? '').localeCompare(String(b.inquiry_number ?? ''));
+      });
+    }
+  }
+  return result;
+}
+
 /**
  * TEMPORARY BYPASS: allow Email India / Email China without ACE ERP#.
  * Set back to `true` to restore mandatory ACE ERP# validation.
@@ -324,4 +403,64 @@ export function getMissingAceErpInquiries<
 >(inquiries: T[]): T[] {
   if (!REQUIRE_ACE_ERP_FOR_SOURCING_EMAIL) return [];
   return inquiries.filter((i) => !i.aceerp_no);
+}
+
+/**
+ * Toggles a customer group key in the expanded-groups Set without mutating selection state.
+ */
+export function toggleGroupExpansionInSet(
+  expanded: ReadonlySet<string>,
+  groupKey: string
+): Set<string> {
+  const next = new Set(expanded);
+  if (next.has(groupKey)) {
+    next.delete(groupKey);
+  } else {
+    next.add(groupKey);
+  }
+  return next;
+}
+
+/**
+ * Computes selection counts and checkbox states (checked / indeterminate) for a customer group.
+ */
+export function getGroupSelectionSummary(
+  selected: ReadonlySet<string>,
+  groupIds: readonly string[]
+): {
+  selectedCount: number;
+  totalCount: number;
+  allSelected: boolean;
+  someSelected: boolean;
+} {
+  const totalCount = groupIds.length;
+  let selectedCount = 0;
+  for (const id of groupIds) {
+    if (selected.has(id)) selectedCount++;
+  }
+  return {
+    selectedCount,
+    totalCount,
+    allSelected: totalCount > 0 && selectedCount === totalCount,
+    someSelected: selectedCount > 0 && selectedCount < totalCount,
+  };
+}
+
+/**
+ * Toggles selection for all inquiry IDs in a customer group without affecting other customers' selections.
+ * - If all inquiries in the group are selected, deselects all of them.
+ * - Otherwise (none or partial), selects all inquiries in the group.
+ */
+export function toggleGroupSelectionInSet(
+  selected: ReadonlySet<string>,
+  groupIds: readonly string[]
+): Set<string> {
+  const next = new Set(selected);
+  const { allSelected } = getGroupSelectionSummary(selected, groupIds);
+  if (allSelected) {
+    for (const id of groupIds) next.delete(id);
+  } else {
+    for (const id of groupIds) next.add(id);
+  }
+  return next;
 }

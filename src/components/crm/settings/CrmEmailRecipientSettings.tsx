@@ -1,15 +1,18 @@
 import { useEffect, useState } from 'react';
-import { Mail, Save, X, AlertCircle, CheckCircle2, Lock } from 'lucide-react';
+import { Mail, Save, X, AlertCircle, CheckCircle2, Lock, Plus, Pencil, Trash2 } from 'lucide-react';
 import { useAuth } from '../../../contexts/AuthContext';
 import {
   DEFAULT_SENDER_DISPLAY_NAMES,
   isValidEmail,
   loadAllRouteRecipients,
+  loadSavedEmailContacts,
   loadSenderDisplayNames,
   normalizeSenderDisplayName,
   saveRouteRecipients,
+  saveSavedEmailContacts,
   saveSenderDisplayNames,
   type RouteRecipients,
+  type SavedEmailContact,
   type SenderDisplayNames,
 } from '../../../services/sourcingRecipients';
 
@@ -22,7 +25,15 @@ interface EmailChipInputProps {
   placeholder?: string;
 }
 
-function EmailChipInput({ id, label, emails, onChange, disabled = false, placeholder }: EmailChipInputProps) {
+function EmailChipInput({
+  id,
+  label,
+  emails,
+  onChange,
+  disabled = false,
+  placeholder,
+  inlineLabel = false,
+}: EmailChipInputProps & { inlineLabel?: boolean }) {
   const [draft, setDraft] = useState('');
   const [error, setError] = useState<string | null>(null);
 
@@ -68,66 +79,71 @@ function EmailChipInput({ id, label, emails, onChange, disabled = false, placeho
   };
 
   return (
-    <div className="space-y-1">
-      <label htmlFor={id} className="block text-xs font-medium text-gray-700">
+    <div className={inlineLabel ? 'grid grid-cols-[44px_1fr] items-start gap-2' : 'space-y-1'}>
+      <label
+        htmlFor={id}
+        className={`block text-[11px] font-medium text-gray-700 ${inlineLabel ? 'pt-2' : ''}`}
+      >
         {label}
       </label>
-      <div
-        className={`flex flex-wrap items-center gap-1.5 min-h-[38px] px-2.5 py-1.5 border rounded-lg bg-white ${
-          error ? 'border-red-400' : 'border-gray-300 focus-within:border-blue-500 focus-within:ring-1 focus-within:ring-blue-500'
-        } ${disabled ? 'bg-gray-50 opacity-80' : ''}`}
-      >
-        {emails.map((email, idx) => (
-          <span
-            key={email.toLowerCase()}
-            className="inline-flex items-center gap-1 px-2 py-0.5 text-xs bg-blue-50 text-blue-800 border border-blue-200 rounded-md"
-          >
-            <span>{email}</span>
-            {!disabled && (
-              <button
-                type="button"
-                onClick={() => removeEmail(idx)}
-                aria-label={`Remove ${email}`}
-                className="text-blue-500 hover:text-blue-800"
-              >
-                <X className="w-3 h-3" />
-              </button>
-            )}
-          </span>
-        ))}
-        {!disabled && (
-          <input
-            id={id}
-            type="text"
-            value={draft}
-            onChange={(e) => {
-              setDraft(e.target.value);
-              if (error) setError(null);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' || e.key === ',' || e.key === ';') {
-                e.preventDefault();
-                commitTokens(draft);
-              } else if (e.key === 'Backspace' && !draft && emails.length > 0) {
-                removeEmail(emails.length - 1);
-              }
-            }}
-            onPaste={(e) => {
-              const pasted = e.clipboardData.getData('text');
-              if (pasted && /[,;\n]/.test(pasted)) {
-                e.preventDefault();
-                commitTokens(pasted);
-              }
-            }}
-            onBlur={() => {
-              if (draft.trim()) commitTokens(draft);
-            }}
-            placeholder={emails.length === 0 ? (placeholder || 'Enter or paste email addresses...') : 'Add another...'}
-            className="flex-1 min-w-[160px] text-xs outline-none bg-transparent py-0.5"
-          />
-        )}
+      <div className="min-w-0">
+        <div
+          className={`flex flex-wrap items-center gap-1 min-h-[34px] px-2 py-1 border rounded-md bg-white ${
+            error ? 'border-red-400' : 'border-gray-300 focus-within:border-blue-500 focus-within:ring-1 focus-within:ring-blue-500'
+          } ${disabled ? 'bg-gray-50 opacity-80' : ''}`}
+        >
+          {emails.map((email, idx) => (
+            <span
+              key={email.toLowerCase()}
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] leading-tight bg-blue-50 text-blue-800 border border-blue-200 rounded"
+            >
+              <span>{email}</span>
+              {!disabled && (
+                <button
+                  type="button"
+                  onClick={() => removeEmail(idx)}
+                  aria-label={`Remove ${email}`}
+                  className="text-blue-500 hover:text-blue-800"
+                >
+                  <X className="w-2.5 h-2.5" />
+                </button>
+              )}
+            </span>
+          ))}
+          {!disabled && (
+            <input
+              id={id}
+              type="text"
+              value={draft}
+              onChange={(e) => {
+                setDraft(e.target.value);
+                if (error) setError(null);
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ',' || e.key === ';') {
+                  e.preventDefault();
+                  commitTokens(draft);
+                } else if (e.key === 'Backspace' && !draft && emails.length > 0) {
+                  removeEmail(emails.length - 1);
+                }
+              }}
+              onPaste={(e) => {
+                const pasted = e.clipboardData.getData('text');
+                if (pasted && /[,;\n]/.test(pasted)) {
+                  e.preventDefault();
+                  commitTokens(pasted);
+                }
+              }}
+              onBlur={() => {
+                if (draft.trim()) commitTokens(draft);
+              }}
+              placeholder={emails.length === 0 ? (placeholder || 'Enter or paste email addresses...') : 'Add...'}
+              className="flex-1 min-w-[120px] text-xs outline-none bg-transparent py-0.5"
+            />
+          )}
+        </div>
+        {error && <p className="text-[11px] text-red-600 mt-0.5">{error}</p>}
       </div>
-      {error && <p className="text-xs text-red-600">{error}</p>}
     </div>
   );
 }
@@ -144,17 +160,23 @@ export function CrmEmailRecipientSettings() {
   const [china, setChina] = useState<RouteRecipients>({ route: 'china', to: [], cc: [], bcc: [] });
   const [customer, setCustomer] = useState<RouteRecipients>({ route: 'customer', to: [], cc: [], bcc: [] });
   const [senderNames, setSenderNames] = useState<SenderDisplayNames>({ ...DEFAULT_SENDER_DISPLAY_NAMES });
+  const [savedContacts, setSavedContacts] = useState<SavedEmailContact[]>([]);
+  const [contactNameDraft, setContactNameDraft] = useState('');
+  const [contactEmailDraft, setContactEmailDraft] = useState('');
+  const [editingContactId, setEditingContactId] = useState<string | null>(null);
+  const [contactError, setContactError] = useState<string | null>(null);
 
   useEffect(() => {
     let active = true;
     setLoading(true);
-    Promise.all([loadAllRouteRecipients(), loadSenderDisplayNames()])
-      .then(([all, loadedSenderNames]) => {
+    Promise.all([loadAllRouteRecipients(), loadSenderDisplayNames(), loadSavedEmailContacts(true)])
+      .then(([all, loadedSenderNames, loadedContacts]) => {
         if (!active) return;
         setIndia(all.india);
         setChina(all.china);
         setCustomer(all.customer);
         setSenderNames(loadedSenderNames);
+        setSavedContacts(loadedContacts);
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -178,6 +200,7 @@ export function CrmEmailRecipientSettings() {
         saveRouteRecipients(china, profile?.id || null),
         saveRouteRecipients({ ...customer, to: [], bcc: [] }, profile?.id || null),
         saveSenderDisplayNames(normalizedSenderNames, profile?.id || null),
+        saveSavedEmailContacts(savedContacts, profile?.id || null),
       ]);
       const failed = results.find((r) => !r.ok);
       if (failed) {
@@ -191,6 +214,59 @@ export function CrmEmailRecipientSettings() {
     }
   };
 
+  const handleUpsertSavedContact = () => {
+    if (!canEdit) return;
+    const email = contactEmailDraft.trim();
+    const name = contactNameDraft.trim();
+    if (!name) {
+      setContactError('Display name is required.');
+      return;
+    }
+    if (!isValidEmail(email)) {
+      setContactError('Enter a valid email address.');
+      return;
+    }
+    const lower = email.toLowerCase();
+    const duplicate = savedContacts.some(
+      (c) => c.email.toLowerCase() === lower && c.id !== editingContactId
+    );
+    if (duplicate) {
+      setContactError('This email address is already in Saved Email Contacts.');
+      return;
+    }
+    setContactError(null);
+    if (editingContactId) {
+      setSavedContacts((prev) =>
+        prev.map((c) => (c.id === editingContactId ? { ...c, name, email } : c))
+      );
+      setEditingContactId(null);
+    } else {
+      setSavedContacts((prev) => [
+        ...prev,
+        { id: `saved-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, name, email },
+      ]);
+    }
+    setContactNameDraft('');
+    setContactEmailDraft('');
+  };
+
+  const handleEditSavedContact = (contact: SavedEmailContact) => {
+    setEditingContactId(contact.id);
+    setContactNameDraft(contact.name);
+    setContactEmailDraft(contact.email);
+    setContactError(null);
+  };
+
+  const handleDeleteSavedContact = (id: string) => {
+    if (!canEdit) return;
+    setSavedContacts((prev) => prev.filter((c) => c.id !== id));
+    if (editingContactId === id) {
+      setEditingContactId(null);
+      setContactNameDraft('');
+      setContactEmailDraft('');
+    }
+  };
+
   if (loading) {
     return (
       <div className="p-6 text-sm text-gray-500">Loading CRM email recipient settings...</div>
@@ -198,15 +274,15 @@ export function CrmEmailRecipientSettings() {
   }
 
   return (
-    <div className="space-y-6">
-      <div className="flex items-start justify-between gap-4 flex-wrap">
+    <div className="space-y-3">
+      <div className="flex items-center justify-between gap-3 flex-wrap">
         <div>
-          <h2 className="text-lg font-semibold text-gray-900 flex items-center gap-2">
-            <Mail className="w-5 h-5 text-blue-600" />
+          <h2 className="text-base font-semibold text-gray-900 flex items-center gap-1.5">
+            <Mail className="w-4 h-4 text-blue-600" />
             Email Recipients
           </h2>
-          <p className="text-sm text-gray-600 mt-0.5">
-            Configure default To, CC, and BCC recipients for India supplier emails, China supplier emails, and customer quotation replies.
+          <p className="text-xs text-gray-600">
+            Configure default To, CC, and BCC recipients for India/China sourcing, customer quotations, and mailbox sender display names.
           </p>
         </div>
 
@@ -214,16 +290,16 @@ export function CrmEmailRecipientSettings() {
           type="button"
           onClick={handleSave}
           disabled={!canEdit || saving}
-          className="inline-flex items-center gap-2 px-4 py-2 text-sm font-medium bg-blue-600 text-white rounded-lg hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed transition"
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-blue-600 text-white rounded-md hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed transition shrink-0"
         >
-          <Save className="w-4 h-4" />
+          <Save className="w-3.5 h-3.5" />
           {saving ? 'Saving...' : 'Save Settings'}
         </button>
       </div>
 
       {!canEdit && (
-        <div className="flex items-center gap-2 p-3 rounded-lg border border-amber-200 bg-amber-50 text-xs text-amber-800">
-          <Lock className="w-4 h-4 shrink-0" />
+        <div className="flex items-center gap-2 px-3 py-2 rounded-md border border-amber-200 bg-amber-50 text-[11px] text-amber-800">
+          <Lock className="w-3.5 h-3.5 shrink-0" />
           <span>Read-only view: only administrators and managers can modify CRM email recipient settings.</span>
         </div>
       )}
@@ -231,86 +307,93 @@ export function CrmEmailRecipientSettings() {
       {statusMessage && (
         <div
           role="alert"
-          className={`flex items-center gap-2 p-3 rounded-lg border text-sm ${
+          className={`flex items-center gap-2 px-3 py-2 rounded-md border text-xs ${
             statusMessage.type === 'success'
               ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
               : 'border-red-200 bg-red-50 text-red-800'
           }`}
         >
           {statusMessage.type === 'success' ? (
-            <CheckCircle2 className="w-4 h-4 shrink-0" />
+            <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
           ) : (
-            <AlertCircle className="w-4 h-4 shrink-0" />
+            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
           )}
           <span>{statusMessage.text}</span>
         </div>
       )}
 
-      <div className="grid grid-cols-1 gap-5">
-        {/* 1. Send Email to India */}
-        <div className="p-4 border border-gray-200 rounded-lg bg-gray-50/50 space-y-3">
-          <h3 className="text-sm font-semibold text-gray-900">Send Email to India</h3>
-          <EmailChipInput
-            id="crm-india-to"
-            label="To"
-            emails={india.to}
-            onChange={(to) => setIndia((prev) => ({ ...prev, to }))}
-            disabled={!canEdit}
-            placeholder="e.g. sonal@shubham.co.in"
-          />
-          <EmailChipInput
-            id="crm-india-cc"
-            label="CC"
-            emails={india.cc}
-            onChange={(cc) => setIndia((prev) => ({ ...prev, cc }))}
-            disabled={!canEdit}
-            placeholder="Add CC recipients..."
-          />
-          <EmailChipInput
-            id="crm-india-bcc"
-            label="BCC"
-            emails={india.bcc}
-            onChange={(bcc) => setIndia((prev) => ({ ...prev, bcc }))}
-            disabled={!canEdit}
-            placeholder="Add BCC recipients..."
-          />
-        </div>
+      <div className="space-y-3">
+        {/* 1 & 2. Send Email to India & China side-by-side on desktop */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+          <div className="p-3 border border-gray-200 rounded-lg bg-gray-50/50 space-y-1.5">
+            <h3 className="text-xs font-semibold text-gray-900">Send Email to India</h3>
+            <EmailChipInput
+              id="crm-india-to"
+              label="To"
+              inlineLabel
+              emails={india.to}
+              onChange={(to) => setIndia((prev) => ({ ...prev, to }))}
+              disabled={!canEdit}
+              placeholder="e.g. sonal@shubham.co.in"
+            />
+            <EmailChipInput
+              id="crm-india-cc"
+              label="CC"
+              inlineLabel
+              emails={india.cc}
+              onChange={(cc) => setIndia((prev) => ({ ...prev, cc }))}
+              disabled={!canEdit}
+              placeholder="Add CC recipients..."
+            />
+            <EmailChipInput
+              id="crm-india-bcc"
+              label="BCC"
+              inlineLabel
+              emails={india.bcc}
+              onChange={(bcc) => setIndia((prev) => ({ ...prev, bcc }))}
+              disabled={!canEdit}
+              placeholder="Add BCC recipients..."
+            />
+          </div>
 
-        {/* 2. Send Email to China */}
-        <div className="p-4 border border-gray-200 rounded-lg bg-gray-50/50 space-y-3">
-          <h3 className="text-sm font-semibold text-gray-900">Send Email to China</h3>
-          <EmailChipInput
-            id="crm-china-to"
-            label="To"
-            emails={china.to}
-            onChange={(to) => setChina((prev) => ({ ...prev, to }))}
-            disabled={!canEdit}
-            placeholder="e.g. import@anzen.co.id"
-          />
-          <EmailChipInput
-            id="crm-china-cc"
-            label="CC"
-            emails={china.cc}
-            onChange={(cc) => setChina((prev) => ({ ...prev, cc }))}
-            disabled={!canEdit}
-            placeholder="Add CC recipients..."
-          />
-          <EmailChipInput
-            id="crm-china-bcc"
-            label="BCC"
-            emails={china.bcc}
-            onChange={(bcc) => setChina((prev) => ({ ...prev, bcc }))}
-            disabled={!canEdit}
-            placeholder="Add BCC recipients..."
-          />
+          <div className="p-3 border border-gray-200 rounded-lg bg-gray-50/50 space-y-1.5">
+            <h3 className="text-xs font-semibold text-gray-900">Send Email to China</h3>
+            <EmailChipInput
+              id="crm-china-to"
+              label="To"
+              inlineLabel
+              emails={china.to}
+              onChange={(to) => setChina((prev) => ({ ...prev, to }))}
+              disabled={!canEdit}
+              placeholder="e.g. import@anzen.co.id"
+            />
+            <EmailChipInput
+              id="crm-china-cc"
+              label="CC"
+              inlineLabel
+              emails={china.cc}
+              onChange={(cc) => setChina((prev) => ({ ...prev, cc }))}
+              disabled={!canEdit}
+              placeholder="Add CC recipients..."
+            />
+            <EmailChipInput
+              id="crm-china-bcc"
+              label="BCC"
+              inlineLabel
+              emails={china.bcc}
+              onChange={(bcc) => setChina((prev) => ({ ...prev, bcc }))}
+              disabled={!canEdit}
+              placeholder="Add BCC recipients..."
+            />
+          </div>
         </div>
 
         {/* 3. Send Email to Customer */}
-        <div className="p-4 border border-gray-200 rounded-lg bg-gray-50/50 space-y-3">
-          <div>
-            <h3 className="text-sm font-semibold text-gray-900">Send Email to Customer</h3>
-            <p className="text-xs text-gray-500 mt-0.5">
-              Automatically merged into CC for customer Reply-All and manual quotation emails (skipping duplicates and the sending mailbox).
+        <div className="p-3 border border-gray-200 rounded-lg bg-gray-50/50 space-y-1.5">
+          <div className="flex items-baseline justify-between gap-2 flex-wrap">
+            <h3 className="text-xs font-semibold text-gray-900">Send Email to Customer</h3>
+            <p className="text-[11px] text-gray-500">
+              Auto-merged into CC for customer Reply-All and manual quotation emails (skipping duplicates and sending mailbox).
             </p>
           </div>
           <EmailChipInput
@@ -324,16 +407,16 @@ export function CrmEmailRecipientSettings() {
         </div>
 
         {/* 4. Sender Display Names */}
-        <div className="p-4 border border-gray-200 rounded-lg bg-gray-50/50 space-y-3">
-          <div>
-            <h3 className="text-sm font-semibold text-gray-900">Sender Display Names</h3>
-            <p className="text-xs text-gray-500 mt-0.5">
-              Display names used on all ERP-generated emails for each mailbox (never overridden by the logged-in employee&apos;s personal name).
+        <div className="p-3 border border-gray-200 rounded-lg bg-gray-50/50 space-y-2">
+          <div className="flex items-baseline justify-between gap-2 flex-wrap">
+            <h3 className="text-xs font-semibold text-gray-900">Sender Display Names</h3>
+            <p className="text-[11px] text-gray-500">
+              Used on all ERP-generated emails for each mailbox (never overridden by logged-in employee&apos;s personal name).
             </p>
           </div>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <div className="space-y-1">
-              <label htmlFor="crm-sender-sales-name" className="block text-xs font-medium text-gray-700">
+            <div className="space-y-0.5">
+              <label htmlFor="crm-sender-sales-name" className="block text-[11px] font-medium text-gray-700">
                 Sales Mailbox Display Name
               </label>
               <input
@@ -343,14 +426,14 @@ export function CrmEmailRecipientSettings() {
                 onChange={(e) => setSenderNames((prev) => ({ ...prev, sales: e.target.value }))}
                 disabled={!canEdit}
                 placeholder={DEFAULT_SENDER_DISPLAY_NAMES.sales}
-                className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg bg-white focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 disabled:bg-gray-50 disabled:opacity-80"
+                className="w-full h-[34px] px-2.5 text-xs border border-gray-300 rounded-md bg-white focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 disabled:bg-gray-50 disabled:opacity-80"
               />
               <p className="text-[11px] text-gray-500">
                 Email: <span className="font-medium text-gray-700">sales@avira.co.id</span> · Default: {DEFAULT_SENDER_DISPLAY_NAMES.sales}
               </p>
             </div>
-            <div className="space-y-1">
-              <label htmlFor="crm-sender-kunal-name" className="block text-xs font-medium text-gray-700">
+            <div className="space-y-0.5">
+              <label htmlFor="crm-sender-kunal-name" className="block text-[11px] font-medium text-gray-700">
                 Kunal Mailbox Display Name
               </label>
               <input
@@ -360,13 +443,120 @@ export function CrmEmailRecipientSettings() {
                 onChange={(e) => setSenderNames((prev) => ({ ...prev, kunal: e.target.value }))}
                 disabled={!canEdit}
                 placeholder={DEFAULT_SENDER_DISPLAY_NAMES.kunal}
-                className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded-lg bg-white focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 disabled:bg-gray-50 disabled:opacity-80"
+                className="w-full h-[34px] px-2.5 text-xs border border-gray-300 rounded-md bg-white focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500 disabled:bg-gray-50 disabled:opacity-80"
               />
               <p className="text-[11px] text-gray-500">
                 Email: <span className="font-medium text-gray-700">kunal@avira.co.id</span> · Default: {DEFAULT_SENDER_DISPLAY_NAMES.kunal}
               </p>
             </div>
           </div>
+        </div>
+
+        {/* 5. Saved Email Contacts */}
+        <div className="p-3 border border-gray-200 rounded-lg bg-gray-50/50 space-y-2">
+          <div className="flex items-baseline justify-between gap-2 flex-wrap">
+            <h3 className="text-xs font-semibold text-gray-900">Saved Email Contacts</h3>
+            <p className="text-[11px] text-gray-500">
+              Frequently used internal contacts available in To, CC, and BCC autocomplete (never auto-added to CC). Click Save Settings to persist changes.
+            </p>
+          </div>
+
+          {canEdit && (
+            <div className="grid grid-cols-1 md:grid-cols-[1fr_1fr_auto] gap-2 items-center">
+              <input
+                id="crm-saved-contact-name"
+                type="text"
+                value={contactNameDraft}
+                onChange={(e) => {
+                  setContactNameDraft(e.target.value);
+                  if (contactError) setContactError(null);
+                }}
+                placeholder="Display name (e.g. Sourcing Team)"
+                className="h-[34px] px-2.5 text-xs border border-gray-300 rounded-md bg-white focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
+              />
+              <input
+                id="crm-saved-contact-email"
+                type="email"
+                value={contactEmailDraft}
+                onChange={(e) => {
+                  setContactEmailDraft(e.target.value);
+                  if (contactError) setContactError(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    handleUpsertSavedContact();
+                  }
+                }}
+                placeholder="Email address"
+                className="h-[34px] px-2.5 text-xs border border-gray-300 rounded-md bg-white focus:outline-none focus:border-blue-500 focus:ring-1 focus:ring-blue-500"
+              />
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={handleUpsertSavedContact}
+                  className="inline-flex items-center gap-1 h-[34px] px-3 text-xs font-medium bg-white border border-gray-300 text-gray-800 rounded-md hover:bg-gray-100 transition whitespace-nowrap"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  {editingContactId ? 'Update' : 'Add'}
+                </button>
+                {editingContactId && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingContactId(null);
+                      setContactNameDraft('');
+                      setContactEmailDraft('');
+                      setContactError(null);
+                    }}
+                    className="h-[34px] px-2.5 text-xs text-gray-600 border border-gray-200 rounded-md hover:bg-gray-100"
+                  >
+                    Cancel
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {contactError && <p className="text-[11px] text-red-600">{contactError}</p>}
+
+          {savedContacts.length === 0 ? (
+            <p className="text-[11px] text-gray-500 py-1">No saved internal email contacts yet.</p>
+          ) : (
+            <div className="border border-gray-200 rounded-md bg-white divide-y divide-gray-100">
+              {savedContacts.map((contact) => (
+                <div
+                  key={contact.id}
+                  className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs"
+                >
+                  <div className="min-w-0 flex items-center gap-2 flex-wrap">
+                    <span className="font-medium text-gray-900 truncate">{contact.name}</span>
+                    <span className="text-gray-500 truncate">{contact.email}</span>
+                  </div>
+                  {canEdit && (
+                    <div className="flex items-center gap-1 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => handleEditSavedContact(contact)}
+                        aria-label={`Edit ${contact.name}`}
+                        className="p-1 text-gray-500 hover:text-blue-600 rounded hover:bg-blue-50"
+                      >
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteSavedContact(contact.id)}
+                        aria-label={`Delete ${contact.name}`}
+                        className="p-1 text-gray-500 hover:text-red-600 rounded hover:bg-red-50"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
         </div>
       </div>
     </div>

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { supabase } from '../../../lib/supabase';
+import { ModalCloseButton } from '../../ModalCloseButton';
 import { useAuth } from '../../../contexts/AuthContext';
 import { showToast } from '../../ToastNotification';
 import { showConfirm } from '../../ConfirmDialog';
@@ -756,13 +757,7 @@ export function CrmCustomerDrawer({
                 <Phone className="w-4 h-4" />
               </a>
             )}
-            <button
-              onClick={onClose}
-              className="p-2 text-gray-400 hover:text-gray-600 hover:bg-gray-100 rounded-lg transition"
-              title="Close Drawer"
-            >
-              <X className="w-5 h-5" />
-            </button>
+            <ModalCloseButton onClick={onClose} label="Close Drawer" />
           </div>
         </div>
 

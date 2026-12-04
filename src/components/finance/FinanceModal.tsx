@@ -1,5 +1,5 @@
 import { useEffect, ReactNode, useId } from 'react';
-import { X } from 'lucide-react';
+import { ModalCloseButton } from '../ModalCloseButton';
 
 /**
  * FinanceModal — the ONE dialog used by every Finance Add / Edit / View.
@@ -83,15 +83,7 @@ export function FinanceModal({
               <h3 id={titleId} className="text-sm font-semibold text-gray-900 truncate">{title}</h3>
               {subtitle && <span className="text-[10px] text-gray-500 truncate">{subtitle}</span>}
             </div>
-            <button
-              type="button"
-              onClick={onClose}
-              className="inline-flex h-7 w-7 items-center justify-center rounded-md hover:bg-gray-200"
-              title="Close"
-              aria-label="Close"
-            >
-              <X className="w-3.5 h-3.5 text-gray-500" />
-            </button>
+            <ModalCloseButton onClick={onClose} label="Close" />
           </div>
 
           <div className="flex-1 overflow-y-auto overflow-x-hidden p-2.5">

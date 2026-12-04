@@ -3,6 +3,7 @@ import { X, Mail, MessageSquare, SlidersHorizontal, Activity, CheckCircle2, Aler
 import { GmailSettings } from '../GmailSettings';
 import { WhatsAppSettings } from './WhatsAppSettings';
 import { EnquiryControlCenter } from '../enquiry-control-center';
+import { ModalCloseButton } from '../../ModalCloseButton';
 
 interface Props {
   isOpen: boolean;
@@ -25,12 +26,7 @@ export function CrmSettingsModal({ isOpen, onClose, canManage = true }: Props) {
             <SlidersHorizontal className="w-5 h-5 text-gray-700" />
             <h2 className="text-base font-bold text-gray-900">CRM Settings & Integration Health</h2>
           </div>
-          <button
-            onClick={onClose}
-            className="p-1.5 text-gray-400 hover:text-gray-600 rounded-lg transition"
-          >
-            <X className="w-5 h-5" />
-          </button>
+          <ModalCloseButton onClick={onClose} label="Close" />
         </div>
 
         {/* Tab Switcher */}

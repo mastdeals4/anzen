@@ -2,8 +2,11 @@ import { useState } from 'react';
 import { supabase } from '../../lib/supabase';
 import { X, Send, Calendar, Clock, AlertCircle } from 'lucide-react';
 import { showToast } from '../ToastNotification';
+import { ModalCloseButton } from '../ModalCloseButton';
 import { FloatingField, FLOAT_INPUT, FLOAT_TEXTAREA } from '../finance/FloatingField';
 import { SapRow } from '../finance/SapLayout';
+import { EmailRecipientAutocompleteInput } from './EmailRecipientAutocompleteInput';
+import { parseUniqueRecipientList } from '../../utils/emailContactAutocompleteUtils';
 
 interface Inquiry {
   id: string;
@@ -79,13 +82,14 @@ Kunal`
       const now = new Date().toISOString();
 
       // 1. Send customer-facing follow up email from sales@avira.co.id if requested
-      if (sendEmail && recipientEmail.trim()) {
+      const toEmails = parseUniqueRecipientList(recipientEmail);
+      if (sendEmail && toEmails.length > 0) {
         const { data: fnData, error: fnErr } = await supabase.functions.invoke('send-bulk-email', {
           body: {
             requiredSenderEmail: 'sales@avira.co.id',
             replyTo: 'sales@avira.co.id',
             workflowType: 'customer_quote',
-            toEmails: [recipientEmail.trim()],
+            toEmails,
             subject,
             body: `<div style="font-family:Arial,sans-serif;font-size:13px;line-height:1.5;color:#1f2937;">
               ${notes.replace(/\n/g, '<br/>')}
@@ -175,9 +179,7 @@ Kunal`
             <Clock className="w-4 h-4 text-blue-400" />
             <h2 className="text-sm font-semibold">Customer Follow-up</h2>
           </div>
-          <button onClick={onClose} className="p-1 rounded text-gray-400 hover:text-white transition">
-            <X className="w-4 h-4" />
-          </button>
+          <ModalCloseButton onClick={onClose} label="Close" variant="dark" />
         </div>
 
         {/* Sender banner */}
@@ -262,13 +264,12 @@ Kunal`
           {sendEmail && (
             <SapRow>
               <FloatingField label="Customer Recipient Email" span={6} filled={!!recipientEmail}>
-                <input
-                  type="email"
+                <EmailRecipientAutocompleteInput
+                  name="recipient_email"
+                  ariaLabel="Customer Recipient Email"
                   value={recipientEmail}
-                  onChange={e => setRecipientEmail(e.target.value)}
+                  onChange={setRecipientEmail}
                   placeholder="customer@example.com"
-                  required={sendEmail}
-                  className={FLOAT_INPUT}
                 />
               </FloatingField>
 

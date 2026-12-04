@@ -19,8 +19,11 @@ import {
   getNextCellCoord,
   parseClipboardGrid,
   buildPasteUpdates,
-  groupInquiriesByCustomer,
+  groupInquiriesByParentEmail,
   getMissingAceErpInquiries,
+  toggleGroupExpansionInSet,
+  getGroupSelectionSummary,
+  toggleGroupSelectionInSet,
 } from './inquiries/inquiryGridUtils';
 import { GmailLikeComposer } from './GmailLikeComposer';
 import { ManufacturerOptionsManagerModal } from '../pricing/ManufacturerOptionsManagerModal';
@@ -93,6 +96,7 @@ interface Inquiry {
   contact_phone: string | null;
   email_subject?: string | null;
   mail_subject?: string | null;
+  source_email_id?: string | null;
   status: string;
   pipeline_status?: string;
   priority: string;
@@ -218,9 +222,9 @@ export function InquiryTableExcel({
   const [pasteErrors, setPasteErrors] = useState<Array<{ rowId: string; field: string; message: string }>>([]);
   const [internalGroupByCustomer, setInternalGroupByCustomer] = useState<boolean>(() => {
     try {
-      return localStorage.getItem('crm_inquiry_group_by_customer') === 'true';
+      return localStorage.getItem('crm_inquiry_group_by_base_number') !== 'false';
     } catch {
-      return false;
+      return true;
     }
   });
   const groupByCustomer = controlledGroupByCustomer ?? internalGroupByCustomer;
@@ -232,7 +236,7 @@ export function InquiryTableExcel({
     setInternalGroupByCustomer((prev) => {
       const next = !prev;
       try {
-        localStorage.setItem('crm_inquiry_group_by_customer', String(next));
+        localStorage.setItem('crm_inquiry_group_by_base_number', String(next));
       } catch {
         // ignore storage errors
       }
@@ -1447,15 +1451,19 @@ return (
     setExpandedRows(newExpanded);
   };
 
-  const startEditing = (inquiry: Inquiry, field: keyof Inquiry) => {
+  const startEditing = (inquiry: Inquiry, field: keyof Inquiry, customRowId?: string) => {
     if (!canManage) return;
     const f = field as string;
-    setActiveCell({ rowId: inquiry.id, field: f });
-    setEditingCell({ id: inquiry.id, field: f });
+    const rowKey = customRowId || inquiry.id;
+    setActiveCell({ rowId: rowKey, field: f });
+    setEditingCell({ id: rowKey, field: f });
     setEditValue(inquiry[field] === null || inquiry[field] === undefined ? '' : String(inquiry[field]));
   };
 
-  const commitFieldPatch = useCallback(
+  const sharedGroupMembersByRepIdRef = useRef<Map<string, Inquiry[]>>(new Map());
+  const sharedGroupMembersByGroupKeyRef = useRef<Map<string, Inquiry[]>>(new Map());
+
+  const commitSingleFieldPatch = useCallback(
     async (inquiry: Inquiry, rawPatch: Record<string, any>) => {
       const entries = Object.entries(rawPatch);
       if (entries.length === 0) return;
@@ -1560,6 +1568,30 @@ return (
     []
   );
 
+  const commitFieldPatch = useCallback(
+    async (inquiry: Inquiry, rawPatch: Record<string, any>, targetInquiries?: Inquiry[]) => {
+      const entries = Object.entries(rawPatch);
+      if (entries.length === 0) return;
+
+      const sharedParentFields = new Set(['company_name', 'crm_contact_id', 'mail_subject']);
+      const isSharedFieldPatch = entries.every(([field]) => sharedParentFields.has(field));
+      const resolvedTargets =
+        targetInquiries && targetInquiries.length > 0
+          ? targetInquiries
+          : isSharedFieldPatch
+            ? sharedGroupMembersByRepIdRef.current.get(inquiry.id)
+            : undefined;
+
+      if (resolvedTargets && resolvedTargets.length > 1) {
+        await Promise.all(resolvedTargets.map((member) => commitSingleFieldPatch(member, rawPatch)));
+        return;
+      }
+
+      await commitSingleFieldPatch(inquiry, rawPatch);
+    },
+    [commitSingleFieldPatch]
+  );
+
   const visibleEditableFields = useMemo(
     () =>
       INQUIRY_EDITABLE_COLUMNS.filter((col) => {
@@ -1573,7 +1605,7 @@ return (
 
   const customerGroups = useMemo(() => {
     if (!groupByCustomer) return [];
-    return groupInquiriesByCustomer(filteredData);
+    return groupInquiriesByParentEmail(filteredData);
   }, [filteredData, groupByCustomer]);
 
   const visibleRowIds = useMemo(() => {
@@ -1592,15 +1624,7 @@ return (
   }, [groupByCustomer, filteredData, customerGroups, expandedCustomerGroups]);
 
   const toggleCustomerGroup = useCallback((groupKey: string) => {
-    setExpandedCustomerGroups((prev) => {
-      const next = new Set(prev);
-      if (next.has(groupKey)) {
-        next.delete(groupKey);
-      } else {
-        next.add(groupKey);
-      }
-      return next;
-    });
+    setExpandedCustomerGroups((prev) => toggleGroupExpansionInSet(prev, groupKey));
   }, []);
 
   const focusCell = useCallback((coord: CellCoord | null) => {
@@ -1632,7 +1656,8 @@ return (
   const commitActiveEdit = useCallback(
     (moveDirection?: NavDirection) => {
       if (!editingCell) return;
-      const inquiry = filteredData.find((r) => r.id === editingCell.id);
+      const groupItems = sharedGroupMembersByGroupKeyRef.current.get(editingCell.id);
+      const inquiry = groupItems?.[0] ?? filteredData.find((r) => r.id === editingCell.id);
       const currentCoord: CellCoord = { rowId: editingCell.id, field: editingCell.field };
       setEditingCell(null);
 
@@ -1666,7 +1691,7 @@ return (
           }
           const prevVal = (inquiry as any)[editingCell.field] ?? null;
           if (valid && parsedValue !== prevVal) {
-            void commitFieldPatch(inquiry, { [editingCell.field]: parsedValue });
+            void commitFieldPatch(inquiry, { [editingCell.field]: parsedValue }, groupItems);
           }
         }
       }
@@ -2341,11 +2366,12 @@ return (
     inquiry: Inquiry,
     field: keyof Inquiry,
     displayNode: React.ReactNode,
-    options?: { inputType?: 'text' | 'date'; placeholder?: string; className?: string }
+    options?: { inputType?: 'text' | 'date'; placeholder?: string; className?: string; customRowId?: string }
   ) => {
     const fieldName = field as string;
-    const isEditing = editingCell?.id === inquiry.id && editingCell?.field === fieldName;
-    const cellKey = `${inquiry.id}:${fieldName}`;
+    const rowKey = options?.customRowId || inquiry.id;
+    const isEditing = editingCell?.id === rowKey && editingCell?.field === fieldName;
+    const cellKey = `${rowKey}:${fieldName}`;
     const errMsg = cellErrors[cellKey];
 
     if (isEditing) {
@@ -2367,7 +2393,7 @@ return (
             } else if (e.key === 'Escape') {
               e.preventDefault();
               setEditingCell(null);
-              focusCell({ rowId: inquiry.id, field: fieldName });
+              focusCell({ rowId: rowKey, field: fieldName });
             } else if (e.key === 'ArrowUp' && options?.inputType !== 'date') {
               e.preventDefault();
               commitActiveEdit('up');
@@ -2394,18 +2420,18 @@ return (
         title={errMsg || undefined}
         onClick={() => {
           if (!canManage) return;
-          startEditing(inquiry, field);
+          startEditing(inquiry, field, options?.customRowId);
         }}
-        onFocus={() => setActiveCell({ rowId: inquiry.id, field: fieldName })}
+        onFocus={() => setActiveCell({ rowId: rowKey, field: fieldName })}
         onKeyDown={(e) => {
           if (!canManage) return;
-          const coord: CellCoord = { rowId: inquiry.id, field: fieldName };
+          const coord: CellCoord = { rowId: rowKey, field: fieldName };
           if (e.key === 'Tab') {
             e.preventDefault();
             navigateFromCell(coord, e.shiftKey ? 'prev' : 'next', true);
           } else if (e.key === 'Enter' || e.key === 'F2') {
             e.preventDefault();
-            startEditing(inquiry, field);
+            startEditing(inquiry, field, options?.customRowId);
           } else if (e.key === 'ArrowRight') {
             e.preventDefault();
             navigateFromCell(coord, 'right');
@@ -2430,11 +2456,22 @@ return (
   };
 
   type GridRenderEntry =
-    | { kind: 'group'; groupKey: string; companyName: string; isUnlinked: boolean; items: Inquiry[] }
+    | {
+        kind: 'group';
+        groupKey: string;
+        parentInquiryNumber: string | null;
+        companyName: string;
+        mailSubject: string | null;
+        items: Inquiry[];
+      }
     | { kind: 'row'; inquiry: Inquiry; isChild: boolean };
 
   const gridRenderEntries: GridRenderEntry[] = useMemo(() => {
+    const nextRepMap = new Map<string, Inquiry[]>();
+    const nextGroupKeyMap = new Map<string, Inquiry[]>();
     if (!groupByCustomer) {
+      sharedGroupMembersByRepIdRef.current = nextRepMap;
+      sharedGroupMembersByGroupKeyRef.current = nextGroupKeyMap;
       return filteredData.map((inquiry) => ({ kind: 'row', inquiry, isChild: false }));
     }
     const entries: GridRenderEntry[] = [];
@@ -2442,11 +2479,14 @@ return (
       if (grp.items.length === 1) {
         entries.push({ kind: 'row', inquiry: grp.items[0], isChild: false });
       } else {
+        nextRepMap.set(grp.items[0].id, grp.items);
+        nextGroupKeyMap.set(grp.groupKey, grp.items);
         entries.push({
           kind: 'group',
           groupKey: grp.groupKey,
+          parentInquiryNumber: grp.parentInquiryNumber,
           companyName: grp.companyName,
-          isUnlinked: grp.isUnlinked,
+          mailSubject: grp.mailSubject,
           items: grp.items,
         });
         if (expandedCustomerGroups.has(grp.groupKey)) {
@@ -2456,6 +2496,8 @@ return (
         }
       }
     }
+    sharedGroupMembersByRepIdRef.current = nextRepMap;
+    sharedGroupMembersByGroupKeyRef.current = nextGroupKeyMap;
     return entries;
   }, [groupByCustomer, filteredData, customerGroups, expandedCustomerGroups]);
 
@@ -2639,7 +2681,7 @@ return (
               ? [{ key: 'quickFilter', label: `Status: ${quickFilter.replace(/_/g, ' ')}`, onRemove: () => setQuickFilter('all') }]
               : []),
             ...(groupByCustomer
-              ? [{ key: 'group', label: 'Grouped by Customer', onRemove: () => toggleGroupByCustomer() }]
+              ? [{ key: 'group', label: 'Grouped by Inquiry #', onRemove: () => toggleGroupByCustomer() }]
               : []),
           ]}
           onClearAll={() => {
@@ -2681,7 +2723,7 @@ return (
                   onChange={() => toggleGroupByCustomer()}
                   className="rounded border-gray-300 text-blue-600"
                 />
-                <span>Group inquiries by customer</span>
+                <span>Group by Inquiry #</span>
               </label>
             </div>
           }
@@ -3383,29 +3425,39 @@ return (
                   if (entry.kind === 'group') {
                     const isExpanded = expandedCustomerGroups.has(entry.groupKey);
                     const groupIds = entry.items.map((item) => item.id);
-                    const selectedCount = groupIds.filter((id) => selectedRows.has(id)).length;
-                    const allGroupSelected = groupIds.length > 0 && selectedCount === groupIds.length;
-                    const someGroupSelected = selectedCount > 0 && selectedCount < groupIds.length;
+                    const parentRep = entry.items[0];
+                    const {
+                      selectedCount,
+                      allSelected: allGroupSelected,
+                      someSelected: someGroupSelected,
+                    } = getGroupSelectionSummary(selectedRows, groupIds);
                     const toggleGroupSelection = () => {
-                      setSelectedRows((prev) => {
-                        const next = new Set(prev);
-                        if (allGroupSelected) {
-                          for (const id of groupIds) next.delete(id);
-                        } else {
-                          for (const id of groupIds) next.add(id);
-                        }
-                        return next;
-                      });
+                      setSelectedRows((prev) => toggleGroupSelectionInSet(prev, groupIds));
                     };
-return (
+                    const formattedParentDate = parentRep.inquiry_date
+                      ? new Date(parentRep.inquiry_date).toLocaleDateString('en-GB', {
+                          day: '2-digit',
+                          month: 'short',
+                          year: 'numeric',
+                        })
+                      : '-';
+                    const parentProductNames = entry.items
+                      .map((item) => item.product_name)
+                      .filter(Boolean)
+                      .join(', ');
+                    return (
                       <tr
                         key={entry.groupKey}
-                        className="bg-slate-100/80 border-b border-gray-300 hover:bg-slate-200/60 transition"
+                        data-parent-inquiry-row="true"
+                        data-parent-inquiry-number={entry.parentInquiryNumber || entry.groupKey}
+                        className={`crm-inquiry-parent-row border-b border-gray-200 hover:bg-blue-50/50 transition ${
+                          allGroupSelected ? 'bg-blue-100/70' : 'bg-white'
+                        }`}
                       >
-                        <td className="px-1 py-1 text-center border-r border-gray-200 align-middle">
+                        <td className="px-0.5 py-1 text-center border-r border-gray-200 align-middle overflow-hidden">
                           <input
                             type="checkbox"
-                            aria-label={`Select all inquiries for ${entry.companyName}`}
+                            aria-label={`Select all inquiries for ${entry.parentInquiryNumber || entry.companyName}`}
                             checked={allGroupSelected}
                             ref={(el) => {
                               if (el) el.indeterminate = someGroupSelected;
@@ -3414,38 +3466,211 @@ return (
                             className="rounded border-gray-300 align-middle cursor-pointer"
                           />
                         </td>
-                        <td
-                          colSpan={Math.max(1, visibleGridColumns.length - 1)}
-                          className="px-2 py-1 align-middle cursor-pointer select-none overflow-hidden"
-                          onClick={() => toggleCustomerGroup(entry.groupKey)}
-                        >
-                          <div className="flex items-center gap-1.5">
+
+                        {isColumnVisible('inquiry_number') && (
+                          <td className="px-1.5 py-1 border-r border-gray-200 align-middle overflow-hidden">
+                            <div className="flex items-center gap-1 whitespace-nowrap min-w-0">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  toggleCustomerGroup(entry.groupKey);
+                                }}
+                                aria-expanded={isExpanded}
+                                aria-label={
+                                  isExpanded
+                                    ? `Collapse ${entry.parentInquiryNumber || entry.companyName}`
+                                    : `Expand ${entry.parentInquiryNumber || entry.companyName}`
+                                }
+                                className="no-compact inline-flex items-center justify-center w-4 h-4 p-0 rounded hover:bg-slate-200/80 text-slate-600 transition cursor-pointer shrink-0"
+                                title={isExpanded ? 'Collapse products' : 'Expand products'}
+                              >
+                                {isExpanded ? (
+                                  <ChevronDown className="w-3.5 h-3.5" />
+                                ) : (
+                                  <ChevronRight className="w-3.5 h-3.5" />
+                                )}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => toggleCustomerGroup(entry.groupKey)}
+                                className="no-compact text-[11px] font-medium leading-tight text-slate-800 hover:text-blue-600 hover:underline text-left whitespace-nowrap p-0"
+                                title={`${entry.items.length} products — click to ${isExpanded ? 'collapse' : 'expand'}`}
+                              >
+                                {entry.parentInquiryNumber || entry.groupKey}
+                              </button>
+                            </div>
+                          </td>
+                        )}
+
+                        {isColumnVisible('inquiry_date') && (
+                          <td className="px-1.5 py-1 border-r border-gray-200 text-left text-[11px] text-gray-600 whitespace-nowrap align-middle overflow-hidden">
+                            {formattedParentDate}
+                          </td>
+                        )}
+
+                        {isColumnVisible('company_name') && (
+                          <td className={`px-1.5 py-1 border-r border-gray-200 align-middle ${getCellChromeClass(entry.groupKey, 'company_name')}`}>
+                            {editingCell?.id === entry.groupKey && editingCell?.field === 'company_name' ? (
+                              <div className="min-w-[200px]">
+                                <SearchableSelect
+                                  value={parentRep.crm_contact_id || ''}
+                                  onChange={(selectedContactId) => {
+                                    const selected = crmCustomers.find((c) => c.id === selectedContactId);
+                                    setEditingCell(null);
+                                    if (selected) {
+                                      void commitFieldPatch(
+                                        parentRep,
+                                        {
+                                          crm_contact_id: selected.id,
+                                          company_name: selected.company_name,
+                                        },
+                                        entry.items
+                                      );
+                                    }
+                                    focusCell({ rowId: entry.groupKey, field: 'company_name' });
+                                  }}
+                                  options={customerSelectOptions}
+                                  placeholder="Search CRM customer..."
+                                />
+                              </div>
+                            ) : (
+                              <div
+                                tabIndex={canManage ? 0 : -1}
+                                role="gridcell"
+                                onClick={() => canManage && startEditing(parentRep, 'company_name', entry.groupKey)}
+                                onKeyDown={(e) => {
+                                  if (!canManage) return;
+                                  if (e.key === 'Enter' || e.key === 'F2') {
+                                    e.preventDefault();
+                                    startEditing(parentRep, 'company_name', entry.groupKey);
+                                  }
+                                }}
+                                className="px-1 py-0.5 rounded hover:bg-yellow-50/70 cursor-pointer outline-none"
+                                title={canManage ? 'Click to change customer for all products in this inquiry' : undefined}
+                              >
+                                <div className="flex items-center justify-between gap-1">
+                                  <span className="font-medium text-xs text-gray-900 line-clamp-2 leading-tight">
+                                    {parentRep.company_name || <span className="text-gray-400 italic">Select customer...</span>}
+                                  </span>
+                                  {(parentRep.crm_contact_id || parentRep.customer_id) && onOpenCustomer && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        onOpenCustomer(parentRep.crm_contact_id || parentRep.customer_id!);
+                                      }}
+                                      className="text-gray-400 hover:text-blue-600 p-0.5 rounded shrink-0"
+                                      title="Open customer details"
+                                    >
+                                      <ExternalLink className="w-3 h-3" />
+                                    </button>
+                                  )}
+                                </div>
+                                {(parentRep.contact_person || parentRep.contact_phone) && (
+                                  <div className="flex items-center gap-1.5 text-[10.5px] text-gray-500 min-w-0 truncate whitespace-nowrap leading-tight mt-0.5">
+                                    {parentRep.contact_person && (
+                                      <span className="truncate">{parentRep.contact_person}</span>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </td>
+                        )}
+
+                        {isColumnVisible('product_name') && (
+                          <td className="px-1.5 py-1 border-r border-gray-200 align-middle overflow-hidden">
                             <button
                               type="button"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                toggleCustomerGroup(entry.groupKey);
-                              }}
-                              aria-label={isExpanded ? `Collapse ${entry.companyName}` : `Expand ${entry.companyName}`}
-                              className="p-0.5 rounded hover:bg-slate-300/70 text-slate-700 transition"
+                              onClick={() => toggleCustomerGroup(entry.groupKey)}
+                              className="no-compact w-full text-left text-xs text-slate-600 hover:text-blue-600 truncate"
+                              title={parentProductNames || `${entry.items.length} products`}
                             >
-                              {isExpanded ? (
-                                <ChevronDown className="w-3.5 h-3.5" />
-                              ) : (
-                                <ChevronRight className="w-3.5 h-3.5" />
-                              )}
+                              <span className="font-medium text-slate-700">{entry.items.length} products</span>
+                              {selectedCount > 0 ? (
+                                <span className="text-[11px] font-medium text-blue-700 ml-1">
+                                  ({selectedCount}/{entry.items.length})
+                                </span>
+                              ) : parentRep.product_name ? (
+                                <span className="text-[11px] text-slate-400 ml-1">({parentRep.product_name}, …)</span>
+                              ) : null}
                             </button>
-                            <span className="font-semibold text-gray-900 text-xs">{entry.companyName}</span>
-                            <span className="px-1.5 py-0.2 rounded-full text-[10px] font-semibold bg-blue-100 text-blue-800 whitespace-nowrap">
-                              {entry.items.length} inquiries
-                            </span>
-                            {entry.isUnlinked && (
-                              <span className="px-1.5 py-0.2 rounded text-[10px] font-medium bg-amber-100 text-amber-800 whitespace-nowrap">
-                                Unlinked
-                              </span>
+                          </td>
+                        )}
+
+                        {isColumnVisible('specification') && (
+                          <td className="px-1.5 py-1 border-r border-gray-200 text-xs text-gray-400 text-center align-middle">—</td>
+                        )}
+                        {isColumnVisible('quantity') && (
+                          <td className="px-1.5 py-1 border-r border-gray-200 text-xs text-gray-400 text-center align-middle">—</td>
+                        )}
+                        {isColumnVisible('supplier_name') && (
+                          <td className="px-1.5 py-1 border-r border-gray-200 text-xs text-gray-400 text-center align-middle">—</td>
+                        )}
+                        {isColumnVisible('aceerp_no') && (
+                          <td className="px-1.5 py-1 border-r border-gray-200 text-xs text-gray-400 text-center align-middle">—</td>
+                        )}
+                        {canSeePPrice && isColumnVisible('purchase_price') && (
+                          <td className="px-1.5 py-1 border-r border-gray-200 text-xs text-gray-400 text-right align-middle">—</td>
+                        )}
+                        {canSeeQuoteColumn && isColumnVisible('offered_price') && (
+                          <td className="px-1.5 py-1 border-r border-gray-200 text-xs text-gray-400 text-right align-middle">—</td>
+                        )}
+                        {isColumnVisible('our_side') && (
+                          <td className="px-1.5 py-1 border-r border-gray-200 text-xs text-gray-400 text-center align-middle">—</td>
+                        )}
+                        {isColumnVisible('quote_status') && (
+                          <td className="px-1.5 py-1 border-r border-gray-200 text-xs text-gray-400 text-center align-middle">—</td>
+                        )}
+                        {isColumnVisible('status_next') && (
+                          <td className="px-1.5 py-1 border-r border-gray-200 text-xs text-gray-400 text-center align-middle">—</td>
+                        )}
+                        {isColumnVisible('delivery_date') && (
+                          <td className="px-1.5 py-1 border-r border-gray-200 text-xs text-gray-400 text-center align-middle">—</td>
+                        )}
+                        {isColumnVisible('pipeline_status') && (
+                          <td className="px-1.5 py-1 border-r border-gray-200 text-xs text-gray-400 text-center align-middle">—</td>
+                        )}
+                        {isColumnVisible('priority') && (
+                          <td className="px-1.5 py-1 border-r border-gray-200 text-xs text-gray-400 text-center align-middle">—</td>
+                        )}
+
+                        {isColumnVisible('mail_subject') && (
+                          <td className={`px-1.5 py-1 border-r border-gray-200 align-middle ${getCellChromeClass(entry.groupKey, 'mail_subject')}`}>
+                            {renderExcelTextCell(
+                              parentRep,
+                              'mail_subject',
+                              parentRep.mail_subject ? (
+                                <div className="line-clamp-2 leading-tight">{parentRep.mail_subject}</div>
+                              ) : (
+                                <span className="text-gray-400">-</span>
+                              ),
+                              { className: 'text-xs', customRowId: entry.groupKey }
                             )}
-                          </div>
-                        </td>
+                          </td>
+                        )}
+
+                        {isColumnVisible('remarks') && (
+                          <td className="px-1.5 py-1 border-r border-gray-200 text-xs text-gray-400 align-middle">—</td>
+                        )}
+
+                        {isColumnVisible('actions') && (
+                          <td className="px-1 py-1 border-r border-gray-200 text-center whitespace-nowrap align-middle overflow-hidden">
+                            <div className="inline-flex items-center justify-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => onOpenDrawer?.(parentRep)}
+                                className="no-compact inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10.5px] font-medium text-blue-700 bg-blue-50 hover:bg-blue-100 rounded border border-blue-200 transition"
+                                title="Open inquiry drawer"
+                              >
+                                <ExternalLink className="w-2.5 h-2.5" />
+                                <span>Detail</span>
+                              </button>
+                            </div>
+                          </td>
+                        )}
                       </tr>
                     );
                   }
@@ -3453,8 +3678,9 @@ return (
 return (
                   <React.Fragment key={inquiry.id}>
                   <tr
+                    data-child-inquiry-row={entry.isChild ? 'true' : undefined}
                     className={`border-b border-gray-200 hover:bg-blue-50/50 transition ${
-                      selectedRows.has(inquiry.id) ? 'bg-blue-100' : entry.isChild ? 'bg-slate-50/40' : ''
+                      selectedRows.has(inquiry.id) ? 'bg-blue-100' : ''
                     }`}
                   >
                     <td className="px-0.5 py-1 text-center border-r border-gray-200 align-middle overflow-hidden">
@@ -3466,7 +3692,7 @@ return (
                       />
                     </td>
 
-                    <td className="px-1.5 py-1 border-r border-gray-200 align-middle overflow-hidden">
+                    <td className={`px-1.5 py-1 border-r border-gray-200 align-middle overflow-hidden ${entry.isChild ? 'pl-5' : ''}`}>
                       <div className="flex flex-col items-start gap-0.5 min-w-0">
                         <div className="flex items-center gap-1 whitespace-nowrap">
                           {inquiry.has_items && (

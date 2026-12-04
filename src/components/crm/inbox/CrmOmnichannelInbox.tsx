@@ -8,6 +8,8 @@ import { resolveSourceEmailInquiry } from '../../../utils/uuid';
 import { showToast } from '../../ToastNotification';
 import { getSignedUrlCached } from '../../../utils/signedUrlCache';
 import { SourceReplyReviewModal } from '../SourceReplyReviewModal';
+import { EmailRecipientAutocompleteInput } from '../EmailRecipientAutocompleteInput';
+import { parseUniqueRecipientList } from '../../../utils/emailContactAutocompleteUtils';
 import { detectSupplierSourceReplyEmail, type SourceType } from '../../../services/sourceReplyParser';
 import {
   Inbox,
@@ -214,6 +216,11 @@ export function CrmOmnichannelInbox({
   // Reply states
   const [replyText, setReplyText] = useState('');
   const [replySubject, setReplySubject] = useState('');
+  const [replyToEmail, setReplyToEmail] = useState('');
+  const [replyCcEmail, setReplyCcEmail] = useState('');
+  const [replyBccEmail, setReplyBccEmail] = useState('');
+  const [showReplyCc, setShowReplyCc] = useState(false);
+  const [showReplyBcc, setShowReplyBcc] = useState(false);
   const [sendingReply, setSendingReply] = useState(false);
   const sendingReplyRef = useRef(false);
   const replyAttemptRef = useRef<{ fingerprint: string; sendAttemptId: string } | null>(null);
@@ -1213,6 +1220,11 @@ export function CrmOmnichannelInbox({
     setLoadingDetail(true);
     setDetailError(null);
     setReplyText('');
+    setReplyToEmail('');
+    setReplyCcEmail('');
+    setReplyBccEmail('');
+    setShowReplyCc(false);
+    setShowReplyBcc(false);
     setReplySubject(
       selectedConversation.subject.startsWith('Re:')
         ? selectedConversation.subject
@@ -1492,41 +1504,47 @@ export function CrmOmnichannelInbox({
     sendingReplyRef.current = true;
     setSendingReply(true);
     try {
-      const replyRecipient = getReplyRecipient();
-        if (!replyRecipient) {
-          throw new Error('No recipient email address found for this conversation');
-        }
-        const replySubj =
-          replySubject ||
-          (selectedConversation.subject.startsWith('Re:')
-            ? selectedConversation.subject
-            : `Re: ${selectedConversation.subject}`);
-        const replyBodyHtml = replyText.trim().replace(/\n/g, '<br/>');
-        const replyFingerprint = buildEmailPayloadFingerprint({
-          to: [replyRecipient],
-          subject: replySubj,
-          body: `${selectedConversation.id}|${replyBodyHtml}`,
-        });
-        const sendAttemptId =
-          replyAttemptRef.current?.fingerprint === replyFingerprint
-            ? replyAttemptRef.current.sendAttemptId
-            : createSendAttemptId();
-        replyAttemptRef.current = { fingerprint: replyFingerprint, sendAttemptId };
-        const replySender = (selectedConversation.mailboxAccount || activeMailbox).toLowerCase();
-        const isPricingReply = replySender.includes('kunal@avira.co.id');
-        const resolvedSender = isPricingReply ? 'kunal@avira.co.id' : 'sales@avira.co.id';
-        const senderMailboxParam = isPricingReply
-          ? { requiredSenderEmail: 'kunal@avira.co.id' }
-          : { requiredSenderEmail: 'sales@avira.co.id' };
+      const effectiveTo = parseUniqueRecipientList(replyToEmail || getReplyRecipient());
+      if (effectiveTo.length === 0) {
+        throw new Error('No recipient email address found for this conversation');
+      }
+      const ccList = parseUniqueRecipientList(replyCcEmail);
+      const bccList = parseUniqueRecipientList(replyBccEmail);
+      const replySubj =
+        replySubject ||
+        (selectedConversation.subject.startsWith('Re:')
+          ? selectedConversation.subject
+          : `Re: ${selectedConversation.subject}`);
+      const replyBodyHtml = replyText.trim().replace(/\n/g, '<br/>');
+      const replyFingerprint = buildEmailPayloadFingerprint({
+        to: effectiveTo,
+        cc: ccList,
+        bcc: bccList,
+        subject: replySubj,
+        body: `${selectedConversation.id}|${replyBodyHtml}`,
+      });
+      const sendAttemptId =
+        replyAttemptRef.current?.fingerprint === replyFingerprint
+          ? replyAttemptRef.current.sendAttemptId
+          : createSendAttemptId();
+      replyAttemptRef.current = { fingerprint: replyFingerprint, sendAttemptId };
+      const replySender = (selectedConversation.mailboxAccount || activeMailbox).toLowerCase();
+      const isPricingReply = replySender.includes('kunal@avira.co.id');
+      const resolvedSender = isPricingReply ? 'kunal@avira.co.id' : 'sales@avira.co.id';
+      const senderMailboxParam = isPricingReply
+        ? { requiredSenderEmail: 'kunal@avira.co.id' }
+        : { requiredSenderEmail: 'sales@avira.co.id' };
 
-        const { data: fnData, error: fnErr } = await supabase.functions.invoke('send-bulk-email', {
-          body: {
-            ...senderMailboxParam,
-            senderEmail: resolvedSender,
-            replyTo: resolvedSender,
-            workflowType: isPricingReply ? 'pricing_sourcing' : 'crm_bulk_email',
-            toEmails: [replyRecipient],
-            subject: replySubj,
+      const { data: fnData, error: fnErr } = await supabase.functions.invoke('send-bulk-email', {
+        body: {
+          ...senderMailboxParam,
+          senderEmail: resolvedSender,
+          replyTo: resolvedSender,
+          workflowType: isPricingReply ? 'pricing_sourcing' : 'crm_bulk_email',
+          toEmails: effectiveTo,
+          cc: ccList.length > 0 ? ccList : undefined,
+          bcc: bccList.length > 0 ? bccList : undefined,
+          subject: replySubj,
             body: replyBodyHtml,
             isHtml: true,
             sendAttemptId,
@@ -1548,9 +1566,11 @@ export function CrmOmnichannelInbox({
         showToast({
           type: 'success',
           title: 'Email Sent',
-          message: `Reply sent from ${resolvedSender} to ${replyRecipient}`,
+          message: `Reply sent from ${resolvedSender} to ${effectiveTo.join(', ')}`,
         });
         setReplyText('');
+        setReplyCcEmail('');
+        setReplyBccEmail('');
         loadThread();
     } catch (err: any) {
       showToast({
@@ -2643,15 +2663,53 @@ export function CrmOmnichannelInbox({
               </div>
 
               {/* Bottom Quick Reply Composer */}
-              <div className="p-3 border-t border-gray-200 bg-white space-y-2">
+              <div className="p-3 border-t border-gray-200 bg-white space-y-1.5">
                 <div className="flex items-center justify-between text-xs text-gray-600">
                   <span className="font-semibold flex items-center gap-1.5 flex-wrap">
                     <Mail className="w-3.5 h-3.5 text-blue-600" />
-                    <span>Reply via Email to {getReplyRecipient()}</span>
+                    <span>Reply via Email</span>
                     <span className="text-[10px] text-gray-500 font-mono bg-gray-50 px-1 py-0.2 rounded border border-gray-200">
-                      Sending from: sales@avira.co.id
+                      Sending from: {selectedConversation.mailboxAccount || activeMailbox}
                     </span>
                   </span>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button type="button" onClick={() => setShowReplyCc((s) => !s)} className="text-[11px] text-gray-500 hover:text-gray-800">Cc</button>
+                    <button type="button" onClick={() => setShowReplyBcc((s) => !s)} className="text-[11px] text-gray-500 hover:text-gray-800">Bcc</button>
+                  </div>
+                </div>
+
+                <div className="border border-gray-200 rounded-md divide-y divide-gray-100 bg-gray-50/40">
+                  <div className="flex items-center px-2 py-0.5 gap-1.5">
+                    <span className="text-[11px] text-gray-500 w-7 shrink-0">To</span>
+                    <EmailRecipientAutocompleteInput
+                      ariaLabel="Reply To"
+                      value={replyToEmail || getReplyRecipient()}
+                      onChange={setReplyToEmail}
+                      placeholder="Type name, company, or email..."
+                    />
+                  </div>
+                  {showReplyCc && (
+                    <div className="flex items-center px-2 py-0.5 gap-1.5">
+                      <span className="text-[11px] text-gray-500 w-7 shrink-0">Cc</span>
+                      <EmailRecipientAutocompleteInput
+                        ariaLabel="Reply Cc"
+                        value={replyCcEmail}
+                        onChange={setReplyCcEmail}
+                        placeholder="Cc recipients..."
+                      />
+                    </div>
+                  )}
+                  {showReplyBcc && (
+                    <div className="flex items-center px-2 py-0.5 gap-1.5">
+                      <span className="text-[11px] text-gray-500 w-7 shrink-0">Bcc</span>
+                      <EmailRecipientAutocompleteInput
+                        ariaLabel="Reply Bcc"
+                        value={replyBccEmail}
+                        onChange={setReplyBccEmail}
+                        placeholder="Bcc recipients..."
+                      />
+                    </div>
+                  )}
                 </div>
 
                 <textarea

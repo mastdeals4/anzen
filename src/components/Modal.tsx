@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react';
-import { X } from 'lucide-react';
 import { useLanguage } from '../contexts/LanguageContext';
+import { ModalCloseButton } from './ModalCloseButton';
 
 interface ModalProps {
   isOpen: boolean;
@@ -82,13 +82,10 @@ export function Modal({
               <h3 className="text-sm sm:text-base font-bold text-gray-900 leading-tight truncate">{title}</h3>
               {subtitle && <div className="text-[11px] sm:text-xs text-gray-500 font-normal mt-0.5 truncate">{subtitle}</div>}
             </div>
-            <button
+            <ModalCloseButton
               onClick={onClose}
-              aria-label={t('common.close')}
-              className="no-compact p-1.5 rounded-lg hover:bg-gray-200/60 text-gray-500 hover:text-gray-700 transition shrink-0"
-            >
-              <X className="w-4 h-4" />
-            </button>
+              label={t('common.close') || 'Close'}
+            />
           </div>
         )}
 

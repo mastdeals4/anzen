@@ -170,12 +170,24 @@ export function resolveAccessibleModules(
  * fields (P.Price, source price, USD landed cost) to render.
  */
 export const OWNER_USER_ID = '1075a773-bb55-4296-bc71-af2eab9a0780';
+export const KUNAL_EMAIL = 'kunal@avira.co.id';
+
+export function isKunalIdentity(
+  userId?: string | null,
+  email?: string | null
+): boolean {
+  if (userId === OWNER_USER_ID) return true;
+  const normalizedEmail = String(email ?? '').trim().toLowerCase();
+  return normalizedEmail === KUNAL_EMAIL;
+}
 
 export function canSeeInternalPricing(
   role: UserRole | string | null | undefined,
-  userId?: string | null
+  userId?: string | null,
+  email?: string | null
 ): boolean {
-  return role === 'admin' || userId === OWNER_USER_ID;
+  void role;
+  return isKunalIdentity(userId, email);
 }
 
 export function canSeeInventoryCosting(role: UserRole | string | null | undefined): boolean {
@@ -219,6 +231,8 @@ export function canViewAlternativeSources(
  */
 export function resolveEffectivePermissions(params: {
   role: UserRole | string | null | undefined;
+  userId?: string | null;
+  email?: string | null;
   isActive?: boolean | null;
   legacyModules?: { module: string; can_access: boolean }[] | null;
   overrides?: PermissionOverrideRow[] | null;
@@ -226,6 +240,16 @@ export function resolveEffectivePermissions(params: {
   const result = new Map<string, ResolvedPermissionEntry>();
   const role = (params.role || 'sales') as UserRole;
   const active = params.isActive !== false;
+  const isKunal = isKunalIdentity(params.userId, params.email);
+  const kunalOnlyKeys = new Set<string>([
+    'sensitive.crm.internal_pricing',
+    'module.pricing-desk',
+    'module.pricing-worksheet',
+    'module.sourcing-outbox',
+    'module.pricing-ledger',
+    'module.price-requests',
+    'module.pricing-parser-review',
+  ]);
 
   const allKeys = new Set<string>([
     ...ALL_MODULES.map(m => `module.${m.id}`),
@@ -241,7 +265,11 @@ export function resolveEffectivePermissions(params: {
 
   if (role === 'admin') {
     for (const key of allKeys) {
-      result.set(key, { key, allowed: true, source: 'admin' });
+      if (kunalOnlyKeys.has(key) && !isKunal) {
+        result.set(key, { key, allowed: false, source: 'not_granted' });
+      } else {
+        result.set(key, { key, allowed: true, source: 'admin' });
+      }
     }
     return result;
   }
@@ -268,6 +296,15 @@ export function resolveEffectivePermissions(params: {
   const hasLegacyTax = legacyModuleMap.get('tax-compliance') === true && role !== 'warehouse';
 
   for (const key of allKeys) {
+    if (kunalOnlyKeys.has(key)) {
+      result.set(key, {
+        key,
+        allowed: isKunal,
+        source: isKunal ? 'custom_allow' : 'not_granted',
+      });
+      continue;
+    }
+
     const ov = overrideMap.get(key);
     if (ov === 'deny') {
       result.set(key, { key, allowed: false, source: 'custom_deny' });

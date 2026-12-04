@@ -127,9 +127,9 @@ export function CrmInquiriesWorkspace({
   const [actionsPortalEl, setActionsPortalEl] = useState<HTMLDivElement | null>(null);
   const [groupByCustomer, setGroupByCustomer] = useState<boolean>(() => {
     try {
-      return localStorage.getItem('crm_inquiry_group_by_customer') === 'true';
+      return localStorage.getItem('crm_inquiry_group_by_base_number') !== 'false';
     } catch {
-      return false;
+      return true;
     }
   });
   const filtersPopoverRef = useRef<HTMLDivElement>(null);
@@ -139,7 +139,7 @@ export function CrmInquiriesWorkspace({
     setGroupByCustomer((prev) => {
       const next = !prev;
       try {
-        localStorage.setItem('crm_inquiry_group_by_customer', String(next));
+        localStorage.setItem('crm_inquiry_group_by_base_number', String(next));
       } catch {
         // ignore storage errors
       }
@@ -640,10 +640,10 @@ export function CrmInquiriesWorkspace({
                   ? 'bg-blue-50 border-blue-300 text-blue-700'
                   : 'bg-slate-50/70 border-slate-200 text-slate-700 hover:bg-slate-100'
               }`}
-              title="Group multiple inquiries under each customer with expand/collapse"
+              title="Group multi-product child rows under their base inquiry number (e.g. INQ-26-0160)"
             >
               <Layers className="w-3 h-3" />
-              <span>Group by Customer</span>
+              <span>Group by Inquiry #</span>
             </button>
           )}
         </div>

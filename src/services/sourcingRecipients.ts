@@ -214,3 +214,88 @@ export async function saveSenderDisplayNames(
     return { ok: false, error: err instanceof Error ? err.message : 'Save failed' };
   }
 }
+
+export interface SavedEmailContact {
+  id: string;
+  name: string;
+  email: string;
+}
+
+let savedContactsCache: SavedEmailContact[] | null = null;
+
+export function invalidateSavedEmailContactsCache(): void {
+  savedContactsCache = null;
+}
+
+export function normalizeSavedEmailContacts(
+  raw: unknown
+): SavedEmailContact[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: SavedEmailContact[] = [];
+  for (let i = 0; i < raw.length; i++) {
+    const item = raw[i] as Record<string, unknown> | null | undefined;
+    if (!item || typeof item !== 'object') continue;
+    const email = String(item.email ?? '').trim();
+    if (!isValidEmail(email)) continue;
+    const lower = email.toLowerCase();
+    if (seen.has(lower)) continue;
+    seen.add(lower);
+    const name = String(item.name ?? '').replace(/[\r\n\t]+/g, ' ').trim() || email;
+    const id = String(item.id ?? '').trim() || `saved-${lower}`;
+    out.push({ id, name, email });
+  }
+  return out;
+}
+
+export async function loadSavedEmailContacts(forceRefresh = false): Promise<SavedEmailContact[]> {
+  if (!forceRefresh && savedContactsCache !== null) {
+    return savedContactsCache;
+  }
+  try {
+    const { data, error } = await supabase
+      .from('sourcing_email_recipients')
+      .select('saved_contacts')
+      .eq('route', 'saved_contacts')
+      .maybeSingle();
+    if (error || !data) {
+      savedContactsCache = [];
+      return [];
+    }
+    const parsed = normalizeSavedEmailContacts(
+      (data as { saved_contacts?: unknown }).saved_contacts
+    );
+    savedContactsCache = parsed;
+    return parsed;
+  } catch {
+    return [];
+  }
+}
+
+export async function saveSavedEmailContacts(
+  contacts: SavedEmailContact[],
+  actorId: string | null = null
+): Promise<{ ok: boolean; error?: string }> {
+  try {
+    const normalized = normalizeSavedEmailContacts(contacts);
+    const { error } = await supabase
+      .from('sourcing_email_recipients')
+      .upsert(
+        {
+          route: 'saved_contacts',
+          to_emails: [],
+          cc_emails: [],
+          bcc_emails: [],
+          saved_contacts: normalized,
+          updated_by: actorId,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'route' }
+      );
+    if (error) return { ok: false, error: error.message };
+    savedContactsCache = normalized;
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Save failed' };
+  }
+}

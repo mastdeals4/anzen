@@ -41,6 +41,7 @@ import {
   FolderArchive,
 } from 'lucide-react';
 import { AttachFromDocumentBankModal } from '../../documents/AttachFromDocumentBankModal';
+import { ModalCloseButton } from '../../ModalCloseButton';
 import { linkUniversalDocument } from '../../../services/documents/universalDocumentBankService';
 
 interface InquiryDetail {
@@ -116,13 +117,16 @@ interface Props {
   onOpenCustomer?: (customerId: string) => void;
 }
 
-type TabKey = 'overview' | 'pricing' | 'conversation' | 'documents' | 'activity';
+type TabKey = 'overview' | 'conversation';
 
 export function CrmInquiryDrawer({ isOpen, onClose, inquiry, onRefresh, onOpenCustomer }: Props) {
   const { hasPermission } = useAuth();
   const canAccessInternalPricing = hasPermission('sensitive.crm.internal_pricing');
   const { setCurrentPage, setNavigationData } = useNavigation();
   const [activeTab, setActiveTab] = useState<TabKey>('overview');
+  const [pricingSectionExpanded, setPricingSectionExpanded] = useState(false);
+  const [documentsSectionExpanded, setDocumentsSectionExpanded] = useState(false);
+  const [showAllActivity, setShowAllActivity] = useState(false);
 
   // Pricing & sourcing state
   const [aiPricingReview, setAiPricingReview] = useState<any>(null);
@@ -743,33 +747,15 @@ export function CrmInquiryDrawer({ isOpen, onClose, inquiry, onRefresh, onOpenCu
               <option value="lost">Lost</option>
             </select>
 
-            <button
-              onClick={handleOpenKunalPricing}
-              className="px-2.5 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded text-xs font-semibold flex items-center gap-1 shadow-2xs cursor-pointer"
-              title="Open full pricing calculation in Kunal Pricing"
-            >
-              <DollarSign className="w-3 h-3" />
-              <span>Kunal Pricing</span>
-            </button>
-
-            <button
-              onClick={onClose}
-              className="p-1 text-gray-400 hover:text-gray-600 rounded hover:bg-gray-200 cursor-pointer"
-              title="Close (Esc)"
-            >
-              <X className="w-4 h-4" />
-            </button>
+            <ModalCloseButton onClick={onClose} label="Close (Esc)" />
           </div>
         </div>
 
-        {/* Section Navigation Tabs */}
-        <div className="border-b border-gray-200 bg-white px-4 flex gap-4 text-xs font-semibold overflow-x-auto">
+        {/* Section Navigation Tabs (Two Tabs: Overview & Conversation) */}
+        <div className="border-b border-gray-200 bg-white px-4 flex gap-5 text-xs font-semibold overflow-x-auto">
           {([
             ['overview', 'Overview'],
-            ...(canAccessInternalPricing ? ([['pricing', 'Sourcing & Pricing']] as const) : []),
             ['conversation', `Conversation (${timelineEvents.length})`],
-            ['documents', `Documents (${documents.length})`],
-            ['activity', `Activity & Reminders (${activities.length + reminders.length})`],
           ] as const).map(([tab, label]) => (
             <button
               key={tab}
@@ -786,13 +772,14 @@ export function CrmInquiryDrawer({ isOpen, onClose, inquiry, onRefresh, onOpenCu
         </div>
 
         {/* Drawer Body Content */}
-        <div className="flex-1 overflow-y-auto p-4 text-xs space-y-4 bg-gray-50/30">
+        <div className="flex-1 overflow-y-auto p-3.5 text-xs space-y-3 bg-gray-50/30">
           {/* ============================================================ */}
-          {/* 1. OVERVIEW SECTION */}
+          {/* 1. OVERVIEW TAB (CONSOLIDATED COMPACT SECTIONS) */}
           {/* ============================================================ */}
           {activeTab === 'overview' && (
-            <div className="space-y-4">
-              <div className="bg-white border border-gray-200 rounded-lg p-4 space-y-3">
+            <div className="space-y-3">
+              {/* Customer & Requirement Details */}
+              <div className="bg-white border border-gray-200 rounded-lg p-3 space-y-2.5">
                 <h4 className="font-bold text-gray-900 text-xs uppercase tracking-wide border-b pb-1.5 flex items-center gap-1.5">
                   <Building className="w-3.5 h-3.5 text-blue-600" />
                   Customer & Requirement Details
@@ -826,7 +813,7 @@ export function CrmInquiryDrawer({ isOpen, onClose, inquiry, onRefresh, onOpenCu
                 </div>
               </div>
 
-              <div className="bg-white border border-gray-200 rounded-lg p-4 space-y-3">
+              <div className="bg-white border border-gray-200 rounded-lg p-3 space-y-2.5">
                 <h4 className="font-bold text-gray-900 text-xs uppercase tracking-wide border-b pb-1.5 flex items-center gap-1.5">
                   <FileText className="w-3.5 h-3.5 text-blue-600" />
                   Product Specifications & Target
@@ -868,161 +855,372 @@ export function CrmInquiryDrawer({ isOpen, onClose, inquiry, onRefresh, onOpenCu
                   </div>
                 )}
               </div>
-            </div>
-          )}
 
-          {/* ============================================================ */}
-          {/* 2. SOURCING & PRICING SECTION (MULTI-MAKE OPTIONS & QUOTING) */}
-          {/* ============================================================ */}
-          {activeTab === 'pricing' && canAccessInternalPricing && (
-            <div className="space-y-4">
-              {/* Alternative Make Alert if detected */}
-              {inquiry.requested_make && inquiry.offered_make && inquiry.requested_make !== inquiry.offered_make && (
-                <div className="bg-purple-50 border border-purple-200 rounded-lg p-3 flex items-start gap-2">
-                  <AlertTriangle className="w-4 h-4 text-purple-700 flex-shrink-0 mt-0.5" />
-                  <div>
-                    <div className="font-bold text-purple-900">Alternative Make Alert</div>
-                    <div className="text-purple-800 text-[11px]">
-                      Customer requested: <strong>{inquiry.requested_make}</strong> • Supplier offered: <strong>{inquiry.offered_make}</strong>
+              {/* Sourcing Options, Supplier Pricing & Customer Quote Worksheet (Collapsible) */}
+              {canAccessInternalPricing && (
+                <div className="bg-white border border-gray-200 rounded-lg overflow-hidden">
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => setPricingSectionExpanded((prev) => !prev)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setPricingSectionExpanded((prev) => !prev);
+                      }
+                    }}
+                    className="w-full px-3 py-2.5 flex items-center justify-between gap-2 hover:bg-gray-50/80 cursor-pointer select-none"
+                  >
+                    <div className="flex items-center gap-2 min-w-0">
+                      {pricingSectionExpanded ? (
+                        <ChevronUp className="w-3.5 h-3.5 text-gray-500 shrink-0" />
+                      ) : (
+                        <ChevronDown className="w-3.5 h-3.5 text-gray-500 shrink-0" />
+                      )}
+                      <DollarSign className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                      <span className="font-bold text-gray-900 text-xs uppercase tracking-wide truncate">
+                        Sourcing &amp; Pricing ({pricingOptions.length})
+                      </span>
+                      {landedCost !== null && (
+                        <span className="px-1.5 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200 text-[10px] font-mono font-semibold">
+                          Est. ${Number(landedCost).toFixed(2)}/kg
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0" onClick={(e) => e.stopPropagation()}>
+                      <button
+                        type="button"
+                        onClick={() => setShowQuoteModal(true)}
+                        className="px-2 py-0.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer transition-colors"
+                      >
+                        <Mail className="w-3 h-3" />
+                        <span>Send Quote</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleOpenKunalPricing}
+                        className="text-[11px] text-blue-600 hover:underline font-semibold inline-flex items-center gap-1 cursor-pointer"
+                      >
+                        <span>Full Worksheet</span>
+                        <ArrowRight className="w-3 h-3" />
+                      </button>
                     </div>
                   </div>
+
+                  {pricingSectionExpanded && (
+                    <div className="p-3 pt-0 border-t border-gray-100 space-y-2.5">
+                      {inquiry.requested_make && inquiry.offered_make && inquiry.requested_make !== inquiry.offered_make && (
+                        <div className="mt-2.5 bg-purple-50 border border-purple-200 rounded-lg p-2.5 flex items-start gap-2">
+                          <AlertTriangle className="w-4 h-4 text-purple-700 flex-shrink-0 mt-0.5" />
+                          <div>
+                            <div className="font-bold text-purple-900">Alternative Make Alert</div>
+                            <div className="text-purple-800 text-[11px]">
+                              Customer requested: <strong>{inquiry.requested_make}</strong> • Supplier offered: <strong>{inquiry.offered_make}</strong>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      {pricingOptions.length === 0 ? (
+                        <div className="py-4 text-center text-xs text-gray-500">
+                          No sourcing options recorded for this inquiry yet.{' '}
+                          <button onClick={handleOpenKunalPricing} className="text-blue-600 font-semibold hover:underline">
+                            Open Pricing
+                          </button>{' '}
+                          to calculate and save rates.
+                        </div>
+                      ) : (
+                        <div className="overflow-x-auto pt-2">
+                          <table className="w-full text-xs text-left border-collapse">
+                            <thead>
+                              <tr className="bg-gray-50 text-gray-600 border-b border-gray-200 text-[11px] font-semibold">
+                                <th className="py-1.5 px-2">Option</th>
+                                <th className="py-1.5 px-2">Make / Brand</th>
+                                <th className="py-1.5 px-2">Supplier</th>
+                                <th className="py-1.5 px-2">Source Rate</th>
+                                <th className="py-1.5 px-2">Est. Landed (USD)</th>
+                                <th className="py-1.5 px-2">Customer Quote</th>
+                                <th className="py-1.5 px-2 text-center">Quote Inclusion</th>
+                                <th className="py-1.5 px-2 text-right">Acceptance</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-gray-100">
+                              {pricingOptions.map((opt, idx) => {
+                                const optLetter = String.fromCharCode(65 + idx);
+                                return (
+                                  <tr key={opt.id || idx} className={`hover:bg-slate-50/80 transition-colors ${opt.is_accepted ? 'bg-emerald-50/40' : ''}`}>
+                                    <td className="py-1.5 px-2 font-bold">
+                                      <span className={`px-1.5 py-0.5 rounded text-[10px] ${
+                                        opt.is_selected ? 'bg-blue-600 text-white' : 'bg-gray-100 text-gray-700'
+                                      }`}>
+                                        Option {optLetter}
+                                      </span>
+                                      {opt.is_selected && (
+                                        <span className="ml-1 text-[10px] text-blue-600 font-medium">Active</span>
+                                      )}
+                                    </td>
+                                    <td className="py-1.5 px-2 font-semibold text-gray-900">
+                                      {opt.offered_make || 'Unspecified'}
+                                      {opt.origin ? <span className="text-[10px] text-gray-400 font-normal block">{opt.origin}</span> : null}
+                                    </td>
+                                    <td className="py-1.5 px-2 text-gray-600">
+                                      {opt.supplier || '—'}
+                                    </td>
+                                    <td className="py-1.5 px-2 font-mono text-gray-900 font-medium">
+                                      {opt.source_price != null ? `${opt.source_currency || 'INR'} ${Number(opt.source_price).toLocaleString()}` : '—'}
+                                    </td>
+                                    <td className="py-1.5 px-2 font-mono text-gray-700">
+                                      {opt.landed_cost_usd != null ? `$${Number(opt.landed_cost_usd).toFixed(2)}/kg` : '—'}
+                                    </td>
+                                    <td className="py-1.5 px-2 font-mono font-bold text-blue-700">
+                                      {opt.selling_price != null ? `${opt.selling_currency || 'USD'} ${Number(opt.selling_price).toFixed(2)}` : '—'}
+                                    </td>
+                                    <td className="py-1.5 px-2 text-center">
+                                      {opt.include_in_customer_quote !== false ? (
+                                        <span className="px-1.5 py-0.5 bg-blue-50 text-blue-700 border border-blue-200 rounded text-[10px] font-medium">
+                                          Included
+                                        </span>
+                                      ) : (
+                                        <span className="px-1.5 py-0.5 bg-gray-100 text-gray-500 rounded text-[10px]">
+                                          Excluded
+                                        </span>
+                                      )}
+                                    </td>
+                                    <td className="py-1.5 px-2 text-right">
+                                      {opt.is_accepted ? (
+                                        <span className="px-2 py-0.5 bg-emerald-100 text-emerald-800 rounded font-bold text-[10px] inline-flex items-center gap-1">
+                                          <CheckCircle2 className="w-3 h-3 text-emerald-600" />
+                                          Accepted
+                                        </span>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          disabled={acceptingOptionId === opt.id}
+                                          onClick={() => handleAcceptOption(opt.id)}
+                                          className="px-2 py-0.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded text-[10px] font-semibold cursor-pointer transition-colors"
+                                        >
+                                          {acceptingOptionId === opt.id ? 'Saving...' : 'Accept Make'}
+                                        </button>
+                                      )}
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+
+                      {aiPricingReview?.evidence?.why && (
+                        <div className="bg-blue-50/50 border border-blue-200 rounded p-2 text-xs">
+                          <span className="text-[10px] font-bold text-blue-900 uppercase block mb-0.5">
+                            AI Sourcing Interpretation:
+                          </span>
+                          <p className="text-gray-700 italic text-[11px]">"{aiPricingReview.evidence.why}"</p>
+                        </div>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 
-              {/* Sourcing Options Table */}
-              <div className="bg-white border border-gray-200 rounded-lg p-4 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2">
-                  <div className="flex items-center gap-2">
-                    <h4 className="font-bold text-gray-900 text-xs uppercase tracking-wide flex items-center gap-1.5">
-                      <DollarSign className="w-3.5 h-3.5 text-blue-600" />
-                      Sourcing Options & Competing Makes ({pricingOptions.length})
-                    </h4>
+              {/* Documents & Attachments (Collapsible) */}
+              <div className="bg-white border border-gray-200 rounded-lg overflow-hidden">
+                <div
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => setDocumentsSectionExpanded((prev) => !prev)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setDocumentsSectionExpanded((prev) => !prev);
+                    }
+                  }}
+                  className="w-full px-3 py-2.5 flex items-center justify-between gap-2 hover:bg-gray-50/80 cursor-pointer select-none"
+                >
+                  <div className="flex items-center gap-2 min-w-0">
+                    {documentsSectionExpanded ? (
+                      <ChevronUp className="w-3.5 h-3.5 text-gray-500 shrink-0" />
+                    ) : (
+                      <ChevronDown className="w-3.5 h-3.5 text-gray-500 shrink-0" />
+                    )}
+                    <Paperclip className="w-3.5 h-3.5 text-blue-600 shrink-0" />
+                    <span className="font-bold text-gray-900 text-xs uppercase tracking-wide truncate">
+                      Documents &amp; Attachments ({documents.length})
+                    </span>
                   </div>
-                  <div className="flex items-center gap-2">
+                  <div className="shrink-0" onClick={(e) => e.stopPropagation()}>
                     <button
                       type="button"
-                      onClick={() => setShowQuoteModal(true)}
-                      className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors"
+                      onClick={() => setBankModalOpen(true)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded text-[11px] font-semibold cursor-pointer transition-colors"
                     >
-                      <Mail className="w-3.5 h-3.5" />
-                      <span>Send Customer Quote</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={handleOpenKunalPricing}
-                      className="text-xs text-blue-600 hover:underline font-semibold flex items-center gap-1 cursor-pointer"
-                    >
-                      <span>Full Worksheet</span>
-                      <ArrowRight className="w-3 h-3" />
+                      <FolderArchive className="w-3 h-3 text-emerald-600" />
+                      <span>Attach from Bank</span>
                     </button>
                   </div>
                 </div>
 
-                {pricingOptions.length === 0 ? (
-                  <div className="py-6 text-center text-xs text-gray-500">
-                    No sourcing options recorded for this inquiry yet.{' '}
-                    <button onClick={handleOpenKunalPricing} className="text-blue-600 font-semibold hover:underline">
-                      Open Kunal Pricing
-                    </button>{' '}
-                    to calculate and save rates.
-                  </div>
-                ) : (
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-xs text-left border-collapse">
-                      <thead>
-                        <tr className="bg-gray-50 text-gray-600 border-b border-gray-200 text-[11px] font-semibold">
-                          <th className="py-2 px-2.5">Option</th>
-                          <th className="py-2 px-2.5">Make / Brand</th>
-                          <th className="py-2 px-2.5">Supplier</th>
-                          <th className="py-2 px-2.5">Source Rate</th>
-                          <th className="py-2 px-2.5">Est. Landed (USD)</th>
-                          <th className="py-2 px-2.5">Customer Quote</th>
-                          <th className="py-2 px-2.5 text-center">Quote Inclusion</th>
-                          <th className="py-2 px-2.5 text-right">Acceptance</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-gray-100">
-                        {pricingOptions.map((opt, idx) => {
-                          const optLetter = String.fromCharCode(65 + idx);
-                          return (
-                            <tr key={opt.id || idx} className={`hover:bg-slate-50/80 transition-colors ${opt.is_accepted ? 'bg-emerald-50/40' : ''}`}>
-                              <td className="py-2 px-2.5 font-bold">
-                                <span className={`px-1.5 py-0.5 rounded text-[10px] ${
-                                  opt.is_selected ? 'bg-blue-600 text-white' : 'bg-gray-100 text-gray-700'
-                                }`}>
-                                  Option {optLetter}
-                                </span>
-                                {opt.is_selected && (
-                                  <span className="ml-1 text-[10px] text-blue-600 font-medium">Active</span>
-                                )}
-                              </td>
-                              <td className="py-2 px-2.5 font-semibold text-gray-900">
-                                {opt.offered_make || 'Unspecified'}
-                                {opt.origin ? <span className="text-[10px] text-gray-400 font-normal block">{opt.origin}</span> : null}
-                              </td>
-                              <td className="py-2 px-2.5 text-gray-600">
-                                {opt.supplier || '—'}
-                              </td>
-                              <td className="py-2 px-2.5 font-mono text-gray-900 font-medium">
-                                {opt.source_price != null ? `${opt.source_currency || 'INR'} ${Number(opt.source_price).toLocaleString()}` : '—'}
-                              </td>
-                              <td className="py-2 px-2.5 font-mono text-gray-700">
-                                {opt.landed_cost_usd != null ? `$${Number(opt.landed_cost_usd).toFixed(2)}/kg` : '—'}
-                              </td>
-                              <td className="py-2 px-2.5 font-mono font-bold text-blue-700">
-                                {opt.selling_price != null ? `${opt.selling_currency || 'USD'} ${Number(opt.selling_price).toFixed(2)}` : '—'}
-                              </td>
-                              <td className="py-2 px-2.5 text-center">
-                                {opt.include_in_customer_quote !== false ? (
-                                  <span className="px-1.5 py-0.5 bg-blue-50 text-blue-700 border border-blue-200 rounded text-[10px] font-medium">
-                                    Included
+                {documentsSectionExpanded && (
+                  <div className="p-3 pt-2 border-t border-gray-100">
+                    {documents.length === 0 ? (
+                      <div className="py-4 text-center text-xs text-gray-500">
+                        No documents linked to this inquiry yet.
+                      </div>
+                    ) : (
+                      <div className="grid gap-1.5">
+                        {documents.map(doc => (
+                          <div
+                            key={doc.id}
+                            className="bg-gray-50/60 border border-gray-200 rounded p-2 flex items-center justify-between gap-2"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <FileText className="w-3.5 h-3.5 text-blue-600 flex-shrink-0" />
+                              <div className="min-w-0">
+                                <div className="font-medium text-xs text-gray-900 truncate">{doc.filename}</div>
+                                <div className="text-[10px] text-gray-500 flex flex-wrap items-center gap-1.5 mt-0.5">
+                                  <span className="font-bold text-blue-700 bg-blue-50 px-1 rounded border border-blue-200">
+                                    {doc.documentType}
                                   </span>
-                                ) : (
-                                  <span className="px-1.5 py-0.5 bg-gray-100 text-gray-500 rounded text-[10px]">
-                                    Excluded
+                                  {doc.make && (
+                                    <span className="font-semibold text-purple-700 bg-purple-50 px-1 rounded border border-purple-200">
+                                      Make: {doc.make}
+                                    </span>
+                                  )}
+                                  {doc.specification && (
+                                    <span className="font-semibold text-emerald-700 bg-emerald-50 px-1 rounded border border-emerald-200">
+                                      {doc.specification}
+                                    </span>
+                                  )}
+                                  <span className={`text-[9px] px-1 rounded font-medium border ${doc.isPermanent ? 'bg-green-50 text-green-700 border-green-200' : 'bg-amber-50 text-amber-700 border-amber-200'}`}>
+                                    {doc.isPermanent ? 'Banked' : 'AI Temp'}
                                   </span>
-                                )}
-                              </td>
-                              <td className="py-2 px-2.5 text-right">
-                                {opt.is_accepted ? (
-                                  <span className="px-2 py-0.5 bg-emerald-100 text-emerald-800 rounded font-bold text-[10px] inline-flex items-center gap-1">
-                                    <CheckCircle2 className="w-3 h-3 text-emerald-600" />
-                                    Accepted
-                                  </span>
-                                ) : (
-                                  <button
-                                    type="button"
-                                    disabled={acceptingOptionId === opt.id}
-                                    onClick={() => handleAcceptOption(opt.id)}
-                                    className="px-2 py-0.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white rounded text-[10px] font-semibold cursor-pointer transition-colors"
-                                  >
-                                    {acceptingOptionId === opt.id ? 'Saving...' : 'Accept Make'}
-                                  </button>
-                                )}
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
+                                  <span>{new Date(doc.created_at).toLocaleDateString()}</span>
+                                </div>
+                              </div>
+                            </div>
 
-                {/* AI Evidence Quote */}
-                {aiPricingReview?.evidence?.why && (
-                  <div className="mt-2 bg-blue-50/50 border border-blue-200 rounded p-2.5 text-xs">
-                    <span className="text-[10px] font-bold text-blue-900 uppercase block mb-1">
-                      AI Sourcing Interpretation:
-                    </span>
-                    <p className="text-gray-700 italic text-[11px]">"{aiPricingReview.evidence.why}"</p>
+                            <div className="flex items-center gap-1 flex-shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => handleOpenDoc(doc.storagePath, doc.filename, false)}
+                                className="px-2 py-0.5 bg-white hover:bg-gray-100 border border-gray-200 text-gray-700 rounded text-[11px] flex items-center gap-1 cursor-pointer"
+                              >
+                                <Eye className="w-3 h-3" />
+                                <span>View</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleOpenDoc(doc.storagePath, doc.filename, true)}
+                                className="px-2 py-0.5 bg-white hover:bg-gray-100 border border-gray-200 text-gray-700 rounded text-[11px] flex items-center gap-1 cursor-pointer"
+                              >
+                                <Download className="w-3 h-3" />
+                                <span>Get</span>
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
                   </div>
                 )}
+              </div>
+
+              {/* Recent Activities, Internal Notes and Reminders */}
+              <div className="bg-white border border-gray-200 rounded-lg p-3 space-y-2.5">
+                <div className="flex items-center justify-between gap-2 border-b pb-1.5">
+                  <h4 className="font-bold text-gray-900 text-xs uppercase tracking-wide flex items-center gap-1.5">
+                    <Clock className="w-3.5 h-3.5 text-amber-600" />
+                    <span>Recent Activities, Notes &amp; Reminders ({activities.length + reminders.length})</span>
+                  </h4>
+                  {(activities.length + reminders.length) > 3 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAllActivity((prev) => !prev)}
+                      className="text-[11px] font-semibold text-blue-600 hover:underline cursor-pointer"
+                    >
+                      {showAllActivity ? 'Show Less' : `View All (${activities.length + reminders.length})`}
+                    </button>
+                  )}
+                </div>
+
+                {/* Quick Add Note */}
+                <div className="space-y-1.5">
+                  <textarea
+                    rows={2}
+                    value={newNote}
+                    onChange={e => setNewNote(e.target.value)}
+                    placeholder="Record internal note, call, or follow-up update..."
+                    className="w-full text-xs p-2 border border-gray-300 rounded focus:outline-blue-500 font-sans"
+                  />
+                  <div className="flex justify-between items-center">
+                    <SpeechToTextButton
+                      onTranscript={(text) => setNewNote((prev) => (prev ? prev + ' ' + text : text))}
+                    />
+                    <button
+                      onClick={handleAddNote}
+                      disabled={savingNote || !newNote.trim()}
+                      className="px-2.5 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded text-[11px] font-semibold disabled:opacity-50 cursor-pointer"
+                    >
+                      {savingNote ? 'Saving...' : 'Save Note'}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Combined Reminders & Recent Activities Summary */}
+                {(() => {
+                  const combined = [
+                    ...reminders.map((r) => ({
+                      id: `rem-${r.id}`,
+                      kind: 'reminder' as const,
+                      title: r.title,
+                      dateLabel: `Due: ${new Date(r.due_date).toLocaleDateString()}`,
+                      sortTs: new Date(r.due_date).getTime() || 0,
+                    })),
+                    ...activities.map((a) => ({
+                      id: `act-${a.id}`,
+                      kind: 'activity' as const,
+                      title: a.subject || a.description || a.activity_type || 'Activity',
+                      dateLabel: a.created_at ? new Date(a.created_at).toLocaleDateString() : '',
+                      sortTs: a.created_at ? new Date(a.created_at).getTime() : 0,
+                    })),
+                  ].sort((a, b) => b.sortTs - a.sortTs);
+
+                  if (combined.length === 0) {
+                    return (
+                      <div className="py-2 text-xs text-gray-500 text-center">
+                        No recent activities or reminders recorded.
+                      </div>
+                    );
+                  }
+
+                  const visibleItems = showAllActivity ? combined : combined.slice(0, 3);
+                  return (
+                    <div className="divide-y divide-gray-100 border border-gray-100 rounded">
+                      {visibleItems.map((item) => (
+                        <div key={item.id} className="px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            {item.kind === 'reminder' ? (
+                              <Clock className="w-3 h-3 text-amber-600 shrink-0" />
+                            ) : (
+                              <Edit3 className="w-3 h-3 text-blue-600 shrink-0" />
+                            )}
+                            <span className="text-gray-800 truncate">{item.title}</span>
+                          </div>
+                          <span className="text-[10px] text-gray-400 font-mono shrink-0">
+                            {item.dateLabel}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  );
+                })()}
               </div>
             </div>
           )}
 
           {/* ============================================================ */}
-          {/* 3. UNIFIED CONVERSATION TIMELINE (EMAIL + WHATSAPP + INTERNAL) */}
+          {/* 2. UNIFIED CONVERSATION TIMELINE (EMAIL + WHATSAPP + INTERNAL) */}
           {/* ============================================================ */}
           {activeTab === 'conversation' && (
             <div className="space-y-3">
@@ -1191,138 +1389,7 @@ export function CrmInquiryDrawer({ isOpen, onClose, inquiry, onRefresh, onOpenCu
           {/* ============================================================ */}
           {/* 4. DOCUMENTS SECTION */}
           {/* ============================================================ */}
-          {activeTab === 'documents' && (
-            <div className="space-y-3">
-              <div className="flex items-center justify-between">
-                <h4 className="font-bold text-gray-900 text-xs uppercase tracking-wide">
-                  Verified Product Documents ({documents.length})
-                </h4>
-                <button
-                  type="button"
-                  onClick={() => setBankModalOpen(true)}
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1 bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 rounded text-xs font-semibold cursor-pointer transition-colors"
-                >
-                  <FolderArchive className="w-3.5 h-3.5 text-emerald-600" />
-                  <span>Attach from Document Bank</span>
-                </button>
-              </div>
-
-              {documents.length === 0 ? (
-                <div className="p-8 text-center text-xs text-gray-500 bg-white border border-gray-200 rounded">
-                  No documents linked to this inquiry yet.
-                </div>
-              ) : (
-                <div className="grid gap-2">
-                  {documents.map(doc => (
-                    <div
-                      key={doc.id}
-                      className="bg-white border border-gray-200 rounded p-2.5 flex items-center justify-between gap-3 shadow-2xs"
-                    >
-                      <div className="flex items-center gap-2 min-w-0">
-                        <FileText className="w-4 h-4 text-blue-600 flex-shrink-0" />
-                        <div className="min-w-0">
-                          <div className="font-medium text-xs text-gray-900 truncate">{doc.filename}</div>
-                          <div className="text-[10px] text-gray-500 flex flex-wrap items-center gap-1.5 mt-0.5">
-                            <span className="font-bold text-blue-700 bg-blue-50 px-1 rounded border border-blue-200">
-                              {doc.documentType}
-                            </span>
-                            {doc.make && (
-                              <span className="font-semibold text-purple-700 bg-purple-50 px-1 rounded border border-purple-200">
-                                Make: {doc.make}
-                              </span>
-                            )}
-                            {doc.specification && (
-                              <span className="font-semibold text-emerald-700 bg-emerald-50 px-1 rounded border border-emerald-200">
-                                {doc.specification}
-                              </span>
-                            )}
-                            <span className={`text-[9px] px-1 rounded font-medium border ${doc.isPermanent ? 'bg-green-50 text-green-700 border-green-200' : 'bg-amber-50 text-amber-700 border-amber-200'}`}>
-                              {doc.isPermanent ? 'Banked' : 'AI Temp'}
-                            </span>
-                            <span>{new Date(doc.created_at).toLocaleDateString()}</span>
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="flex items-center gap-1.5 flex-shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => handleOpenDoc(doc.storagePath, doc.filename, false)}
-                          className="px-2 py-1 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded text-xs flex items-center gap-1 cursor-pointer"
-                        >
-                          <Eye className="w-3 h-3" />
-                          <span>View</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleOpenDoc(doc.storagePath, doc.filename, true)}
-                          className="px-2 py-1 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded text-xs flex items-center gap-1 cursor-pointer"
-                        >
-                          <Download className="w-3 h-3" />
-                          <span>Get</span>
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* ============================================================ */}
-          {/* 5. ACTIVITY & REMINDERS SECTION */}
-          {/* ============================================================ */}
-          {activeTab === 'activity' && (
-            <div className="space-y-4">
-              {/* Quick Add Note */}
-              <div className="bg-white border border-gray-200 rounded-lg p-3 space-y-2">
-                <span className="font-bold text-xs text-gray-900 block">Log Internal Note / Call</span>
-                <textarea
-                  rows={2}
-                  value={newNote}
-                  onChange={e => setNewNote(e.target.value)}
-                  placeholder="Record customer discussion or follow-up note..."
-                  className="w-full text-xs p-2 border border-gray-300 rounded focus:outline-blue-500 font-sans"
-                />
-                <div className="flex justify-between items-center">
-                  <SpeechToTextButton
-                    onTranscript={(text) => setNewNote((prev) => (prev ? prev + ' ' + text : text))}
-                  />
-                  <button
-                    onClick={handleAddNote}
-                    disabled={savingNote || !newNote.trim()}
-                    className="px-3 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded text-xs font-semibold disabled:opacity-50 cursor-pointer"
-                  >
-                    {savingNote ? 'Saving...' : 'Save Note'}
-                  </button>
-                </div>
-              </div>
-
-              {/* Reminders List */}
-              <div className="space-y-2">
-                <h4 className="font-bold text-gray-900 text-xs uppercase tracking-wide">
-                  Follow-up Reminders ({reminders.length})
-                </h4>
-                {reminders.length === 0 ? (
-                  <div className="p-4 bg-white border border-gray-200 rounded text-xs text-gray-500 text-center">
-                    No active reminders.
-                  </div>
-                ) : (
-                  reminders.map(r => (
-                    <div key={r.id} className="bg-white border border-gray-200 rounded p-2.5 flex items-center justify-between text-xs">
-                      <div className="flex items-center gap-2">
-                        <Clock className="w-3.5 h-3.5 text-amber-600" />
-                        <span className="font-medium text-gray-800">{r.title}</span>
-                      </div>
-                      <span className="text-[10px] text-gray-400 font-mono">
-                        Due: {new Date(r.due_date).toLocaleDateString()}
-                      </span>
-                    </div>
-                  ))
-                )}
-              </div>
-            </div>
-          )}
+          {/* End Conversation Tab */}
         </div>
       </div>
 

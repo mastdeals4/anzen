@@ -804,8 +804,8 @@ export function CRM() {
               [
                 ['dashboard', LayoutDashboard, 'DASHBOARD'],
                 ['inbox', Inbox, 'INBOX'],
-                ['followups', CheckSquare, 'FOLLOW-UPS'],
                 ['inquiries', Table, 'INQUIRIES'],
+                ['followups', CheckSquare, 'FOLLOW-UPS'],
                 ['campaigns', Send, 'CAMPAIGNS'],
                 ['customers', Users, 'CUSTOMERS'],
                 ['documents', FileText, 'DOCUMENT BANK'],

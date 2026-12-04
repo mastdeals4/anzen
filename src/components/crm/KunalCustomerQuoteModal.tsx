@@ -5,6 +5,8 @@ import { X, Send, Loader, Paperclip, Plus } from 'lucide-react';
 import { AttachFromDocumentBankModal } from '../documents/AttachFromDocumentBankModal';
 import { linkUniversalDocument } from '../../services/documents/universalDocumentBankService';
 import { showToast } from '../ToastNotification';
+import { ModalCloseButton } from '../ModalCloseButton';
+import { EmailRecipientAutocompleteInput } from './EmailRecipientAutocompleteInput';
 import {
   buildCompanySignature,
   buildCustomerQuoteTable,
@@ -402,12 +404,12 @@ export function KunalCustomerQuoteModal({ isOpen, onClose, inquiry, option, opti
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40">
       <div className="bg-white rounded-xl shadow-2xl w-full max-w-[820px] max-h-[90vh] overflow-auto mx-4">
-        <div className="flex items-center justify-between px-5 py-4 border-b border-gray-200">
+        <div className="sticky top-0 z-10 bg-white flex items-center justify-between px-5 py-3.5 border-b border-gray-200">
           <div className="flex items-center gap-2.5">
             <h3 className="text-lg font-semibold text-gray-900">Send Customer Quotation</h3>
             <span className="text-xs text-blue-700 bg-blue-50 border border-blue-200 px-2.5 py-0.5 rounded-full font-medium">Sending from: sales@avira.co.id</span>
           </div>
-          <button onClick={onClose} className="p-1 text-gray-400 hover:text-gray-600 rounded"><X className="w-5 h-5" /></button>
+          <ModalCloseButton onClick={onClose} label="Close" />
         </div>
 
         <div className="px-5 py-4 space-y-3">
@@ -426,17 +428,16 @@ export function KunalCustomerQuoteModal({ isOpen, onClose, inquiry, option, opti
                   <button type="button" onClick={() => setShowBcc(!showBcc)} className="text-xs text-blue-600 hover:underline whitespace-nowrap">Bcc</button>
                 </div>
               }>
-              <input name="to" aria-label="To" type="text" value={toEmail} onChange={e => setToEmail(e.target.value)}
-                placeholder="customer@example.com"
-                className={FLOAT_INPUT} />
+              <EmailRecipientAutocompleteInput name="to" ariaLabel="To" value={toEmail} onChange={setToEmail}
+                placeholder="customer@example.com" />
             </FloatingField>
           </SapRow>
 
           {showCc && (
             <SapRow>
               <FloatingField label="Cc" filled={!!ccEmail} span={12}>
-                <input name="cc" aria-label="Cc" type="text" value={ccEmail} onChange={e => setCcEmail(e.target.value)}
-                  placeholder="cc@example.com" className={FLOAT_INPUT} />
+                <EmailRecipientAutocompleteInput name="cc" ariaLabel="Cc" value={ccEmail} onChange={setCcEmail}
+                  placeholder="cc@example.com" />
               </FloatingField>
             </SapRow>
           )}
@@ -444,8 +445,8 @@ export function KunalCustomerQuoteModal({ isOpen, onClose, inquiry, option, opti
           {showBcc && (
             <SapRow>
               <FloatingField label="Bcc" filled={!!bccEmail} span={12}>
-                <input name="bcc" aria-label="Bcc" type="text" value={bccEmail} onChange={e => setBccEmail(e.target.value)}
-                  placeholder="bcc@example.com" className={FLOAT_INPUT} />
+                <EmailRecipientAutocompleteInput name="bcc" ariaLabel="Bcc" value={bccEmail} onChange={setBccEmail}
+                  placeholder="bcc@example.com" />
               </FloatingField>
             </SapRow>
           )}

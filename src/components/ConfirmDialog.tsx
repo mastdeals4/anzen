@@ -1,5 +1,6 @@
 import { useEffect, useState, useCallback } from 'react';
-import { AlertTriangle, Info, Trash2, X } from 'lucide-react';
+import { AlertTriangle, Info, Trash2 } from 'lucide-react';
+import { ModalCloseButton } from './ModalCloseButton';
 
 interface ConfirmOptions {
   id: string;
@@ -59,9 +60,11 @@ function ConfirmDialogItem({ options, onDone }: { options: ConfirmOptions; onDon
     <div className="fixed inset-0 z-[10000] flex items-center justify-center p-4">
       <div className="fixed inset-0 bg-gray-900/60 backdrop-blur-sm" onClick={handleCancel} />
       <div className="relative bg-white rounded-xl shadow-2xl max-w-md w-full transform animate-in zoom-in-95 duration-200">
-        <button onClick={handleCancel} className="absolute top-3 right-3 p-1 rounded-lg text-gray-400 hover:text-gray-600 hover:bg-gray-100 transition">
-          <X className="w-5 h-5" />
-        </button>
+        <ModalCloseButton
+          onClick={handleCancel}
+          label="Close"
+          className="absolute top-3 right-3 z-10"
+        />
         <div className="p-6">
           <div className="flex items-start gap-4">
             <div className={`${variant.iconBg} p-3 rounded-full flex-shrink-0`}>

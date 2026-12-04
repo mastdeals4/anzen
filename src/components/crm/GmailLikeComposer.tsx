@@ -5,6 +5,7 @@ import ReactQuill from 'react-quill';
 import 'react-quill/dist/quill.snow.css';
 import DOMPurify from 'dompurify';
 import { openGmailReconnectPopup } from './gmailReconnect';
+import { EmailRecipientAutocompleteInput } from './EmailRecipientAutocompleteInput';
 import { applyEmailTemplateVariables, getDisplayContactName, getSalutation } from '../../utils/crmEmailPersonalization';
 import { buildNormalizedBaseKey, buildUniqueDocumentNames } from '../../utils/documentNaming';
 import {
@@ -1786,27 +1787,42 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
 
             {/* Fields */}
             <div className="border-b border-gray-100">
-              <div className="flex items-center px-4 py-1.5 border-b border-gray-100">
+              <div className="flex items-center px-4 py-1 border-b border-gray-100">
                 <span className="text-xs text-gray-500 w-8 shrink-0">To</span>
-                <input name="to_email" aria-label="Recipients" type="text" value={toEmail} onChange={e => setToEmail(e.target.value)}
-                  className="flex-1 text-sm outline-none py-1 text-gray-900 placeholder-gray-400" placeholder="Recipients (comma-separated)" />
+                <EmailRecipientAutocompleteInput
+                  name="to_email"
+                  ariaLabel="Recipients"
+                  value={toEmail}
+                  onChange={setToEmail}
+                  placeholder="Recipients (name, company, or email)"
+                />
                 <div className="flex gap-2 ml-2 shrink-0">
                   <button onClick={() => setShowCc(s => !s)} className="text-xs text-gray-500 hover:text-gray-700">Cc</button>
                   <button onClick={() => setShowBcc(s => !s)} className="text-xs text-gray-500 hover:text-gray-700">Bcc</button>
                 </div>
               </div>
               {showCc && (
-                <div className="flex items-center px-4 py-1.5 border-b border-gray-100">
+                <div className="flex items-center px-4 py-1 border-b border-gray-100">
                   <span className="text-xs text-gray-500 w-8 shrink-0">Cc</span>
-                  <input name="cc_email" aria-label="Cc (comma-separated)" type="text" value={ccEmail} onChange={e => setCcEmail(e.target.value)}
-                    className="flex-1 text-sm outline-none py-1 text-gray-900 placeholder-gray-400" placeholder="Cc (comma-separated)" />
+                  <EmailRecipientAutocompleteInput
+                    name="cc_email"
+                    ariaLabel="Cc (comma-separated)"
+                    value={ccEmail}
+                    onChange={setCcEmail}
+                    placeholder="Cc (name, company, or email)"
+                  />
                 </div>
               )}
               {showBcc && (
-                <div className="flex items-center px-4 py-1.5 border-b border-gray-100">
+                <div className="flex items-center px-4 py-1 border-b border-gray-100">
                   <span className="text-xs text-gray-500 w-8 shrink-0">Bcc</span>
-                  <input name="bcc_email" aria-label="Bcc (comma-separated)" type="text" value={bccEmail} onChange={e => setBccEmail(e.target.value)}
-                    className="flex-1 text-sm outline-none py-1 text-gray-900 placeholder-gray-400" placeholder="Bcc (comma-separated)" />
+                  <EmailRecipientAutocompleteInput
+                    name="bcc_email"
+                    ariaLabel="Bcc (comma-separated)"
+                    value={bccEmail}
+                    onChange={setBccEmail}
+                    placeholder="Bcc (name, company, or email)"
+                  />
                 </div>
               )}
               <div className="flex items-center px-4 py-1.5">
