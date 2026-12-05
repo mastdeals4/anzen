@@ -333,7 +333,7 @@ export function ArchiveView({ canManage, onRefresh }: ArchiveViewProps) {
                 <label className="block text-xs font-medium text-gray-500 mb-1">Supplier</label>
                 <p className="text-sm text-gray-900">{selectedInquiry.supplier_name || '-'}</p>
               </div>
-              {(profile?.role === 'admin' && selectedInquiry.offered_price) && (
+              {selectedInquiry.offered_price && (
                 <div>
                   <label className="block text-xs font-medium text-gray-500 mb-1">Offered Price</label>
                   <p className="text-sm text-gray-900">

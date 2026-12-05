@@ -2,6 +2,7 @@ import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
 import { Layout } from '../components/Layout';
 import { supabase } from '../lib/supabase';
 import { useAuth } from '../contexts/AuthContext';
+import { invalidateCrmInquiriesCache } from '../components/crm/inquiries/useCrmInquiries';
 import { canSeeInternalPricing } from '../utils/permissions';
 import { loadMakeSuggestions } from '../services/makeSuggestions';
 import { runSapjGmailAgent, fetchHistoricalReconciliation, resyncHistoricalDocuments, type AgentScanSummary } from '../services/kunalIndiaPrice';
@@ -34,6 +35,10 @@ import {
   classifyOfferVsRequestedMake,
   extractRequestedMakeFromInquiry,
 } from '../utils/supplierMakeHelpers';
+import {
+  applyDuplicateQuotedDetection,
+  type OutboundEmailActivity,
+} from '../utils/duplicateQuoteDetection';
 import { ImportInfo } from '../components/ImportInfo';
 import { getSignedUrlCached } from '../utils/signedUrlCache';
 import { uploadOptimizedFile } from '../services/storage/uploadOptimizationService';
@@ -877,7 +882,6 @@ export function PricingWorksheet() {
           offered_price_currency: targetRow.quoteCurrency,
           kunal_price_status: isQuoteReady ? 'entered' : 'pending',
           price_ready: isQuoteReady,
-          quote_status: 'not_sent',
           supplier_name: patch.offeredMake || targetRow.requestedMake,
           source_status: finalSourcePrice ? 'received' : 'waiting_reply',
           updated_at: now,
@@ -898,7 +902,14 @@ export function PricingWorksheet() {
           updated_at: now,
         })
         .eq('id', targetRow.aiReviewId);
+    } else if (updatedInqId && isQuoteReady) {
+      await supabase
+        .from('kunal_ai_email_reviews')
+        .update({ action_status: 'price_saved', updated_at: now })
+        .eq('matched_inquiry_id', updatedInqId)
+        .in('action_status', ['pending_review', 'needs_manual_link']);
     }
+    invalidateCrmInquiriesCache();
   };
 
   // Calculate Next Check time in WIB (08:00, 13:00, 18:00 WIB)
@@ -933,7 +944,8 @@ export function PricingWorksheet() {
           id, inquiry_number, aceerp_no, company_name, product_name, specification,
           quantity, supplier_name, requested_make, source_status, document_status, kunal_price_status,
           quote_status, purchase_price, offered_price, purchase_price_currency,
-          offered_price_currency, remarks, kunal_pricing_requested_at, inquiry_date, created_at
+          offered_price_currency, remarks, kunal_pricing_requested_at, inquiry_date, created_at,
+          canonical_inquiry_id, duplicate_match_status, duplicate_match_reason
         `)
         .order('created_at', { ascending: false })
         .limit(300);
@@ -1187,7 +1199,10 @@ export function PricingWorksheet() {
         let status: PricingRowStatus = 'Waiting Supplier';
         let actionReason: string | null = null;
 
-        if (hasQuotedPrice) {
+        if ((inq as any).canonical_inquiry_id) {
+          status = 'Archived';
+          actionReason = (inq as any).duplicate_match_reason || 'Linked duplicate (managed on canonical inquiry)';
+        } else if (hasQuotedPrice) {
           status = 'Completed';
         } else {
           if (isQuoteSent) {
@@ -1641,7 +1656,29 @@ export function PricingWorksheet() {
         });
       }
 
-      setRows(Array.from(unifiedMap.values()));
+      const unifiedRows = Array.from(unifiedMap.values());
+      const completedInqIds = Array.from(
+        new Set(
+          unifiedRows
+            .filter(r => r.status === 'Completed' && r.inquiryId)
+            .map(r => r.inquiryId as string)
+        )
+      );
+      const activitiesByInq: Record<string, OutboundEmailActivity[]> = {};
+      if (completedInqIds.length > 0) {
+        const { data: quoteActs } = await supabase
+          .from('crm_email_activities')
+          .select('inquiry_id, email_type, from_email, to_email, cc_email, bcc_email, subject')
+          .in('inquiry_id', completedInqIds)
+          .eq('email_type', 'sent');
+        for (const act of (quoteActs || []) as OutboundEmailActivity[]) {
+          if (!act.inquiry_id) continue;
+          if (!activitiesByInq[act.inquiry_id]) activitiesByInq[act.inquiry_id] = [];
+          activitiesByInq[act.inquiry_id].push(act);
+        }
+      }
+
+      setRows(applyDuplicateQuotedDetection(unifiedRows, activitiesByInq));
     } catch (err: any) {
       showToast({ type: 'error', title: 'Load Error', message: err.message || 'Failed to load pricing rows' });
     } finally {
@@ -1653,6 +1690,28 @@ export function PricingWorksheet() {
     if (!isKunalAuthorized) return;
     loadData();
     loadMakeSuggestions().then(setMakeOptions);
+
+    const onInvalidated = () => {
+      void loadData();
+    };
+    window.addEventListener('crm-inquiries-invalidated', onInvalidated);
+    const channel = supabase
+      .channel('pricing-worksheet-sync')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'crm_inquiries' }, () => {
+        void loadData();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'crm_inquiry_pricing_options' }, () => {
+        void loadData();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'kunal_ai_email_reviews' }, () => {
+        void loadData();
+      })
+      .subscribe();
+
+    return () => {
+      window.removeEventListener('crm-inquiries-invalidated', onInvalidated);
+      void supabase.removeChannel(channel);
+    };
   }, [loadData, isKunalAuthorized]);
 
   // Handle CHECK NOW button (normal scan)
@@ -2982,7 +3041,6 @@ export function PricingWorksheet() {
           offered_price_currency: row.quoteCurrency,
           kunal_price_status: isQuoteEntered ? 'entered' : 'pending',
           price_ready: isQuoteEntered,
-          quote_status: 'not_sent',
           supplier_name: row.offeredMake || row.requestedMake,
           requested_make: row.requestedMake || null,
           remarks: row.remarks || null,
@@ -3034,7 +3092,7 @@ export function PricingWorksheet() {
         }),
       ).catch(() => {});
 
-      // 5. Update AI review if linked
+      // 5. Update AI review if linked (or mark pending reviews for this inquiry applied)
       if (row.aiReviewId) {
         await supabase
           .from('kunal_ai_email_reviews')
@@ -3044,7 +3102,14 @@ export function PricingWorksheet() {
             updated_at: now,
           })
           .eq('id', row.aiReviewId);
+      } else if (isQuoteEntered) {
+        await supabase
+          .from('kunal_ai_email_reviews')
+          .update({ action_status: 'price_saved', updated_at: now })
+          .eq('matched_inquiry_id', targetInquiryId)
+          .in('action_status', ['pending_review', 'needs_manual_link']);
       }
+      invalidateCrmInquiriesCache();
 
       // Direct transition to Completed when Actual Quoted Price exists.
       // If unquoted:

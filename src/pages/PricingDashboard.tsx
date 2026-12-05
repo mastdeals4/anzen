@@ -84,7 +84,7 @@ export function PricingDashboard() {
       supabase
         .from('crm_inquiries')
         .select(
-          'id, source_status, source_type, supplier_name, supplier_country, last_sourcing_sent_at, last_reminder_sent_at, document_status, kunal_price_status, purchase_price, price_ready, quote_status, pipeline_status, coa_required, coa_sent_at, sample_required, sample_sent_at, agency_letter_required, agency_letter_sent_at, others_required, others_sent_at, remarks, kunal_pricing_note'
+          'id, canonical_inquiry_id, source_status, source_type, supplier_name, supplier_country, last_sourcing_sent_at, last_reminder_sent_at, document_status, kunal_price_status, purchase_price, price_ready, quote_status, pipeline_status, coa_required, coa_sent_at, sample_required, sample_sent_at, agency_letter_required, agency_letter_sent_at, others_required, others_sent_at, remarks, kunal_pricing_note'
         ),
       supabase
         .from('crm_inquiry_pricing_options')
@@ -121,7 +121,9 @@ export function PricingDashboard() {
     let needKunalPricing = 0;
     let readyForSalesNotSent = 0;
 
-    for (const raw of (inqRes.data || []) as Array<SourcingStatusRow & { id: string }>) {
+    for (const raw of (inqRes.data || []) as Array<SourcingStatusRow & { id: string; canonical_inquiry_id?: string | null }>) {
+      // Linked duplicate inquiries are governed by their canonical inquiry and must not be double-counted
+      if (raw.canonical_inquiry_id) continue;
       const docSet = docsByInq.get(raw.id);
       const row: SourcingStatusRow = {
         ...raw,
@@ -174,6 +176,23 @@ export function PricingDashboard() {
 
   useEffect(() => {
     load();
+    const onInvalidated = () => {
+      void load();
+    };
+    window.addEventListener('crm-inquiries-invalidated', onInvalidated);
+    const channel = supabase
+      .channel('pricing-dashboard-sync')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'crm_inquiries' }, () => {
+        void load();
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'crm_inquiry_pricing_options' }, () => {
+        void load();
+      })
+      .subscribe();
+    return () => {
+      window.removeEventListener('crm-inquiries-invalidated', onInvalidated);
+      void supabase.removeChannel(channel);
+    };
   }, [load]);
 
   const openSourcingFilter = (anviFilter: 'india_price_pending' | 'reminder_due' | 'waiting_reply' | 'docs_pending') => {

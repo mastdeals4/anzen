@@ -242,13 +242,15 @@ export function resolveEffectivePermissions(params: {
   const active = params.isActive !== false;
   const isKunal = isKunalIdentity(params.userId, params.email);
   const kunalOnlyKeys = new Set<string>([
-    'sensitive.crm.internal_pricing',
     'module.pricing-desk',
     'module.pricing-worksheet',
     'module.sourcing-outbox',
     'module.pricing-ledger',
     'module.price-requests',
     'module.pricing-parser-review',
+  ]);
+  const kunalDefaultOverrideableKeys = new Set<string>([
+    'sensitive.crm.internal_pricing',
   ]);
 
   const allKeys = new Set<string>([
@@ -263,20 +265,27 @@ export function resolveEffectivePermissions(params: {
     return result;
   }
 
+  const overrideMap = new Map<string, 'allow' | 'deny'>();
+  for (const ov of params.overrides || []) {
+    overrideMap.set(ov.permission_key, ov.effect);
+  }
+
   if (role === 'admin') {
     for (const key of allKeys) {
       if (kunalOnlyKeys.has(key) && !isKunal) {
         result.set(key, { key, allowed: false, source: 'not_granted' });
+      } else if (kunalDefaultOverrideableKeys.has(key) && !isKunal) {
+        const ov = overrideMap.get(key);
+        result.set(key, {
+          key,
+          allowed: ov === 'allow',
+          source: ov === 'allow' ? 'custom_allow' : ov === 'deny' ? 'custom_deny' : 'not_granted',
+        });
       } else {
         result.set(key, { key, allowed: true, source: 'admin' });
       }
     }
     return result;
-  }
-
-  const overrideMap = new Map<string, 'allow' | 'deny'>();
-  for (const ov of params.overrides || []) {
-    overrideMap.set(ov.permission_key, ov.effect);
   }
 
   const legacyModuleMap = new Map<string, boolean>();
@@ -302,6 +311,18 @@ export function resolveEffectivePermissions(params: {
         allowed: isKunal,
         source: isKunal ? 'custom_allow' : 'not_granted',
       });
+      continue;
+    }
+
+    if (kunalDefaultOverrideableKeys.has(key)) {
+      const ov = overrideMap.get(key);
+      if (ov === 'deny') {
+        result.set(key, { key, allowed: false, source: 'custom_deny' });
+      } else if (ov === 'allow' || isKunal) {
+        result.set(key, { key, allowed: true, source: 'custom_allow' });
+      } else {
+        result.set(key, { key, allowed: false, source: 'not_granted' });
+      }
       continue;
     }
 

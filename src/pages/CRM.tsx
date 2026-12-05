@@ -6,6 +6,8 @@ import { useAuth } from '../contexts/AuthContext';
 import { useLanguage } from '../contexts/LanguageContext';
 import { useNavigation } from '../contexts/NavigationContext';
 import { supabase } from '../lib/supabase';
+import { showToast } from '../components/ToastNotification';
+import { findBestDuplicateInquiryMatch } from '../utils/inquiryDuplicateEngine';
 import { isValidUuid, resolveSourceEmailInquiry } from '../utils/uuid';
 import {
   Inbox,
@@ -655,6 +657,52 @@ export function CRM() {
 
             createdInquiryId = insertedRows?.[0]?.id || null;
             createdInquiryIdRef.current = createdInquiryId;
+
+            // Automatic multi-signal duplicate detection for newly created inquiry
+            if (createdInquiryId && insertData.company_name && insertData.product_name) {
+              const { data: recentInqs } = await supabase
+                .from('crm_inquiries')
+                .select('id, inquiry_number, company_name, customer_id, product_name, quantity, requested_make, supplier_name, inquiry_date, created_at, mail_subject, email_subject, source_email_id, canonical_inquiry_id, pipeline_status, quote_status, price_ready')
+                .neq('id', createdInquiryId)
+                .order('created_at', { ascending: false })
+                .limit(100);
+              const dupMatch = findBestDuplicateInquiryMatch(
+                {
+                  id: createdInquiryId,
+                  company_name: insertData.company_name,
+                  customer_id: insertData.customer_id,
+                  product_name: insertData.product_name,
+                  quantity: insertData.quantity,
+                  requested_make: insertData.requested_make,
+                  supplier_name: insertData.supplier_name,
+                  inquiry_date: insertData.inquiry_date,
+                  mail_subject: insertData.mail_subject,
+                },
+                (recentInqs || []) as any[]
+              );
+              if (dupMatch?.tier === 'high') {
+                await supabase.rpc('link_duplicate_inquiry', {
+                  p_duplicate_id: createdInquiryId,
+                  p_canonical_id: dupMatch.canonicalInquiryId,
+                  p_reason: dupMatch.reasons.join(', '),
+                  p_confidence: dupMatch.confidence,
+                });
+                showToast({
+                  type: 'info',
+                  title: 'Linked to Canonical Inquiry',
+                  message: `Detected high-confidence duplicate of ${dupMatch.canonicalInquiryNumber} (${Math.round(dupMatch.confidence * 100)}%).`,
+                });
+              } else if (dupMatch?.tier === 'medium') {
+                await supabase
+                  .from('crm_inquiries')
+                  .update({
+                    duplicate_match_status: 'suggested',
+                    duplicate_match_confidence: dupMatch.confidence,
+                    duplicate_match_reason: dupMatch.reasons.join(', '),
+                  })
+                  .eq('id', createdInquiryId);
+              }
+            }
           }
         }
 

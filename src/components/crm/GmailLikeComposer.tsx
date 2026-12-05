@@ -1,5 +1,6 @@
 import { useState, useEffect, useMemo, useRef } from 'react';
 import { supabase } from '../../lib/supabase';
+import { isInternalGroupEmail } from '../../utils/duplicateQuoteDetection';
 import { Send, Paperclip, X, ChevronDown, Loader, Minimize2, Maximize2, AlertCircle, FileText, Check } from 'lucide-react';
 import ReactQuill from 'react-quill';
 import 'react-quill/dist/quill.snow.css';
@@ -874,6 +875,47 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
       const shouldMarkCoaSent = mode === 'coa' || selectedContainsCoa;
 
       if (toList.length === 0) throw new Error('At least one TO recipient is required.');
+
+      const hasExternalCustomerRecipient = finalRecipientList.some(
+        addr => addr.includes('@') && !isInternalGroupEmail(addr)
+      );
+      let isRevisedQuoteSend = false;
+      if (mode === 'price') {
+        if (!hasExternalCustomerRecipient) {
+          const proceedInternal = window.confirm(
+            'Warning: All recipients appear to be internal/group addresses (no external customer email). Sending this email will NOT mark the customer quotation as sent. Continue anyway?'
+          );
+          if (!proceedInternal) {
+            setSending(false);
+            return;
+          }
+        }
+        const targetIds = allInquiries.map(i => i.id);
+        const { data: canonCheck } = await supabase
+          .from('crm_inquiries')
+          .select('id, inquiry_number, quote_status, canonical_inquiry_id')
+          .in('id', targetIds);
+        const alreadyQuotedOrLinked = (canonCheck || []).find(
+          (r: any) => r.quote_status === 'sent' || Boolean(r.canonical_inquiry_id)
+        );
+        if (alreadyQuotedOrLinked && hasExternalCustomerRecipient) {
+          const confirmRevision = window.confirm(
+            `Inquiry ${alreadyQuotedOrLinked.inquiry_number} ${alreadyQuotedOrLinked.canonical_inquiry_id ? 'is linked to a canonical inquiry' : 'already has a sent customer quotation'}. Send as a Revised Quotation?`
+          );
+          if (!confirmRevision) {
+            setSending(false);
+            return;
+          }
+          isRevisedQuoteSend = true;
+        }
+      }
+      if (isRevisedQuoteSend) {
+        await supabase
+          .from('crm_inquiries')
+          .update({ is_revised_quotation: true })
+          .in('id', allInquiries.map(i => i.id));
+      }
+
       const beforeWorkflowRows = await readWorkflowEvidence();
 
       logEmailHtmlEvidence('Actual HTML submitted to send-bulk-email', body, {
@@ -1277,14 +1319,22 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
             seenParentIds.add(inq.id);
 
             const updateData: Record<string, unknown> = {};
+            const hasExternalRecipient = ctx.finalRecipientList.some(
+              (addr: string) => addr.includes('@') && !isInternalGroupEmail(addr)
+            );
             if (mode === 'price') {
-              updateData.price_quoted = true;
-              updateData.price_quoted_date = new Date().toISOString().split('T')[0];
-              updateData.status = 'price_quoted';
-              updateData.price_sent_at = quoteSentAt;
-              updateData.quote_status = 'sent';
-              updateData.quote_sent_at = quoteSentAt;
-              updateData.last_contact_date = quoteSentAt;
+              if (hasExternalRecipient) {
+                updateData.price_quoted = true;
+                updateData.price_quoted_date = new Date().toISOString().split('T')[0];
+                updateData.status = 'price_quoted';
+                updateData.price_sent_at = quoteSentAt;
+                updateData.quote_status = 'sent';
+                updateData.quote_sent_at = quoteSentAt;
+                updateData.last_contact_date = quoteSentAt;
+              } else {
+                // Internal-only email must NOT mark customer quotation as sent
+                updateData.last_contact_date = quoteSentAt;
+              }
             } else if (mode === 'followup') {
               // Preserve original quotation submission date & aging; record reminder separately
               updateData.last_reminder_sent_at = quoteSentAt;

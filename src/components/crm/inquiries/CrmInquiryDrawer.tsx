@@ -778,6 +778,49 @@ export function CrmInquiryDrawer({ isOpen, onClose, inquiry, onRefresh, onOpenCu
           {/* ============================================================ */}
           {activeTab === 'overview' && (
             <div className="space-y-3">
+              {(inquiry as any).canonical_inquiry_id && (
+                <div className="bg-amber-50 border border-amber-200 rounded-lg p-3 flex items-center justify-between gap-2 flex-wrap">
+                  <div>
+                    <div className="text-xs font-semibold text-amber-900">
+                      Linked Duplicate Inquiry
+                    </div>
+                    <div className="text-[11px] text-amber-800 mt-0.5">
+                      {(inquiry as any).duplicate_match_reason || 'This inquiry is linked to a canonical customer requirement.'}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setNavigationData({ crmInquiryId: (inquiry as any).canonical_inquiry_id });
+                        onClose();
+                      }}
+                      className="px-2.5 py-1 text-[11px] font-medium bg-white border border-amber-300 text-amber-900 rounded hover:bg-amber-100"
+                    >
+                      Open Canonical
+                    </button>
+                    {hasPermission('action.crm.edit_inquiry') && (
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          const { error } = await supabase.rpc('unlink_duplicate_inquiry', {
+                            p_duplicate_id: inquiry.id,
+                            p_reason: 'Unlinked from CRM inquiry drawer',
+                          });
+                          if (!error) {
+                            showToast({ type: 'success', title: 'Unlinked', message: 'Inquiry unlinked from canonical requirement.' });
+                            onRefresh?.();
+                            onClose();
+                          }
+                        }}
+                        className="px-2.5 py-1 text-[11px] font-medium bg-white border border-gray-300 text-gray-700 rounded hover:bg-gray-50"
+                      >
+                        Unlink Duplicate
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
               {/* Customer & Requirement Details */}
               <div className="bg-white border border-gray-200 rounded-lg p-3 space-y-2.5">
                 <h4 className="font-bold text-gray-900 text-xs uppercase tracking-wide border-b pb-1.5 flex items-center gap-1.5">

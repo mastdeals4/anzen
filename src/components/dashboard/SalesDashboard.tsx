@@ -155,6 +155,7 @@ export function SalesDashboard() {
         // SAFETY: purchase_price is deliberately excluded from select.
         supabase.from('crm_inquiries')
           .select('id,inquiry_number,company_name,product_name,specification,offered_price,offered_price_currency,kunal_price_status,source_status,quote_status,quote_sent_at,pipeline_status,price_ready,created_at')
+          .is('canonical_inquiry_id', null)
           .or('offered_price.not.is.null,kunal_price_status.eq.entered,price_ready.eq.true')
           .is('quote_sent_at', null)
           .neq('quote_status', 'sent')
@@ -181,6 +182,7 @@ export function SalesDashboard() {
         // Pending customer replies — quote sent 3+ days ago, deal still open
         supabase.from('crm_inquiries')
           .select('id,inquiry_number,company_name,product_name,quote_sent_at,pipeline_status')
+          .is('canonical_inquiry_id', null)
           .eq('quote_status', 'sent')
           .lt('quote_sent_at', threeDaysAgo)
           .not('quote_sent_at', 'is', null)

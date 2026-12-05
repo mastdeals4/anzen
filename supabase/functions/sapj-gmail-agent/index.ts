@@ -2447,6 +2447,17 @@ Deno.serve(async (req: Request) => {
                     if (isSelected) pricingRecordsEnrichedCount += 1;
                     else pricingRecordsCreatedCount += 1;
 
+                    if (hasManualPrice) {
+                      await adminClient
+                        .from("kunal_ai_email_reviews")
+                        .update({
+                          action_status: "needs_manual_link",
+                          suggested_action: "Conflict: manual or approved price already exists on this inquiry — review before applying.",
+                          updated_at: new Date().toISOString(),
+                        })
+                        .eq("gmail_message_id", ref.id);
+                    }
+
                     // Link documents matching this make to this pricing option
                     if (insertedOpt?.id && pRow.offered_make) {
                       await adminClient

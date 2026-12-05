@@ -46,6 +46,7 @@ export interface RawInquiryRecord {
   lost_reason?: string | null;
   lost_reason_code?: string | null;
   has_items?: boolean | null;
+  canonical_inquiry_id?: string | null;
 }
 
 export interface RawInquiryItemRecord {
@@ -309,6 +310,7 @@ export function buildProductOpportunities(params: {
   const opportunities: ProductOpportunity[] = [];
 
   for (const inq of inquiries) {
+    if (inq.canonical_inquiry_id) continue;
     const children = itemsByParent.get(inq.id) || [];
     const assignedId = inq.assigned_to || inq.sales_member_id || null;
     const assignedName = assignedId ? salesNameById.get(assignedId) || null : null;

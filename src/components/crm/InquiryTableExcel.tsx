@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { supabase } from '../../lib/supabase';
+import { syncCrmPriceEditToPricingOptions } from '../../services/pricingSyncService';
 import * as XLSX from 'xlsx';
 import {
   ChevronDown, X, Mail, Phone, FileText, Calendar,
@@ -35,7 +36,7 @@ import { useAuth } from '../../contexts/AuthContext';
 import { useLanguage } from '../../contexts/LanguageContext';
 import { getSignedUrlCached } from '../../utils/signedUrlCache';
 import { sanitizeExportRows } from '../../utils/csvSafe';
-import { canSeeInternalPricing, canSeeFinalQuote, canViewAlternativeSources } from '../../utils/permissions';
+import { canViewAlternativeSources } from '../../utils/permissions';
 import { showToast } from '../ToastNotification';
 import { MoneyInput } from '../MoneyInput';
 import { showConfirm } from '../ConfirmDialog';
@@ -125,6 +126,9 @@ interface Inquiry {
   is_multi_product?: boolean;
   has_items?: boolean;
   price_ready?: boolean;
+  canonical_inquiry_id?: string | null;
+  duplicate_match_status?: string | null;
+  duplicate_match_reason?: string | null;
   source_type?: string | null;
   source_status?: string | null;
   document_status?: string | null;
@@ -195,15 +199,13 @@ export function InquiryTableExcel({
 }: InquiryTableProps) {
   const { profile, hasPermission } = useAuth();
   const { t } = useLanguage();
-  // Role-based + individual permission masks: P.Price is admin/manager or explicit override;
-  // O.Price is visible when final_quote is granted; warehouse / auditor restricted unless overridden.
+  // Role-based + individual permission masks:
+  // - P.Price (supplier procurement cost): Kunal by default, or explicit Permission Toolbox grant.
+  // - O.Price (customer-facing offer price): visible to all users who have CRM access.
   const canSeePPrice = hasPermission('sensitive.crm.internal_pricing');
   const canViewAltSources = hasPermission('sensitive.crm.alternative_sources');
   const isSalesRole = profile?.role === 'sales';
-  const canSeeFinalQuoteCol = hasPermission('sensitive.crm.final_quote');
-  const isInternalRestrictedRole = !canSeeFinalQuoteCol && (profile?.role === 'warehouse' || profile?.role === 'auditor_ca');
-  // Header visibility of O.Price column.
-  const canSeeQuoteColumn = canSeeFinalQuoteCol || !isInternalRestrictedRole;
+  const canSeeQuoteColumn = hasPermission('module.crm') || hasPermission('action.crm.view');
   const [selectedRows, setSelectedRows] = useState<Set<string>>(new Set());
   const [filters, setFilters] = useState<ColumnFilter[]>([]);
   const [productSearch, setProductSearch] = useState('');
@@ -1099,7 +1101,7 @@ return (
         'Sample Sent': inquiry.sample_sent_at ? 'Yes' : 'No',
         'Agency Letter Sent': inquiry.agency_letter_sent_at ? 'Yes' : 'No',
         'Purchase Price': canSeePPrice && inquiry.purchase_price ? `${inquiry.purchase_price} ${inquiry.purchase_price_currency || 'USD'}` : (canSeePPrice ? '-' : 'Restricted'),
-        'Offered Price': canSeeFinalQuote(profile?.role, inquiry.price_ready) && inquiry.offered_price ? `${inquiry.offered_price} ${inquiry.offered_price_currency || 'USD'}` : (canSeeFinalQuote(profile?.role, inquiry.price_ready) ? '-' : 'Restricted'),
+        'Offered Price': canSeeQuoteColumn && inquiry.offered_price ? `${inquiry.offered_price} ${inquiry.offered_price_currency || 'USD'}` : (canSeeQuoteColumn ? '-' : 'Restricted'),
         'Delivery Date': inquiry.delivery_date ? new Date(inquiry.delivery_date).toLocaleDateString('en-GB') : '-',
         'Delivery Terms': inquiry.delivery_terms || '-',
         'Priority': priorityOptions.find(p => p.value === inquiry.priority)?.label || inquiry.priority,
@@ -1182,7 +1184,7 @@ return (
         'Sample Sent': inquiry.sample_sent_at ? 'Yes' : 'No',
         'Agency Letter Sent': inquiry.agency_letter_sent_at ? 'Yes' : 'No',
         'Purchase Price': canSeePPrice && inquiry.purchase_price ? `${inquiry.purchase_price} ${inquiry.purchase_price_currency || 'USD'}` : (canSeePPrice ? '-' : 'Restricted'),
-        'Offered Price': canSeeFinalQuote(profile?.role, inquiry.price_ready) && inquiry.offered_price ? `${inquiry.offered_price} ${inquiry.offered_price_currency || 'USD'}` : (canSeeFinalQuote(profile?.role, inquiry.price_ready) ? '-' : 'Restricted'),
+        'Offered Price': canSeeQuoteColumn && inquiry.offered_price ? `${inquiry.offered_price} ${inquiry.offered_price_currency || 'USD'}` : (canSeeQuoteColumn ? '-' : 'Restricted'),
         'Delivery Date': inquiry.delivery_date ? new Date(inquiry.delivery_date).toLocaleDateString('en-GB') : '-',
         'Delivery Terms': inquiry.delivery_terms || '-',
         'Priority': priorityOptions.find(p => p.value === inquiry.priority)?.label || inquiry.priority,
@@ -1504,6 +1506,14 @@ return (
               .eq('id', inquiry.id);
 
             if (error) throw error;
+
+            await syncCrmPriceEditToPricingOptions({
+              inquiryId: inquiry.id,
+              canonicalInquiryId: inquiry.canonical_inquiry_id,
+              patch: rawPatch,
+              currentInquiry: inquiry,
+              userId: profile?.id,
+            });
 
             setCellSaveState((prev) => {
               const next = { ...prev };
@@ -1910,6 +1920,14 @@ return (
         .eq('id', inquiryForOfferedPrice.id);
 
       if (updateError) throw updateError;
+
+      await syncCrmPriceEditToPricingOptions({
+        inquiryId: inquiryForOfferedPrice.id,
+        canonicalInquiryId: inquiryForOfferedPrice.canonical_inquiry_id,
+        patch: { offered_price: price },
+        currentInquiry: inquiryForOfferedPrice,
+        userId: profile?.id,
+      });
 
       const { error: markError } = await supabase.rpc('mark_requirement_sent', {
         inquiry_id: inquiryForOfferedPrice.id,
@@ -3721,10 +3739,25 @@ return (
                             {inquiry.inquiry_number}
                           </button>
                         </div>
-                        {inquiry.price_ready && !isQuotationSent(inquiry) && (
-                          <span className="text-[10px] font-semibold text-red-600 whitespace-nowrap leading-tight" title="Final price ready — quote can be sent to customer">
-                            Price Ready
-                          </span>
+                        {inquiry.canonical_inquiry_id ? (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              const canon = inquiries.find(i => i.id === inquiry.canonical_inquiry_id);
+                              if (canon) onOpenDrawer?.(canon);
+                            }}
+                            className="no-compact text-[10px] font-medium text-amber-700 hover:underline whitespace-nowrap leading-tight text-left"
+                            title={inquiry.duplicate_match_reason || 'Click to open canonical inquiry'}
+                          >
+                            Duplicate of {inquiries.find(i => i.id === inquiry.canonical_inquiry_id)?.inquiry_number || 'Canonical'}
+                          </button>
+                        ) : (
+                          inquiry.price_ready && !isQuotationSent(inquiry) && (
+                            <span className="text-[10px] font-semibold text-red-600 whitespace-nowrap leading-tight" title="Final price ready — quote can be sent to customer">
+                              Price Ready
+                            </span>
+                          )
                         )}
                       </div>
                     </td>
@@ -3942,14 +3975,10 @@ return (
                       </td>
                     )}
 
-                    {/* Offered Price (O.Price) — sales sees only when price_ready=true; warehouse/auditor never see */}
+                    {/* Offered Price (O.Price) — customer-facing offer price visible to all users with CRM access */}
                     {canSeeQuoteColumn && isColumnVisible('offered_price') && (
                       <td className={`px-1.5 py-1 border-r border-gray-200 font-mono whitespace-nowrap tabular-nums align-middle ${getCellChromeClass(inquiry.id, 'offered_price')}`}>
                         {(() => {
-                          const allowed = canSeeFinalQuote(profile?.role, inquiry.price_ready);
-                          if (!allowed) {
-                            return <span className="px-1 py-0.5 text-[11px] text-gray-400 italic">Restricted</span>;
-                          }
                           if (!canManage || isSalesRole) {
 return (
                               <div className="px-1 py-0.5 text-[11px]">

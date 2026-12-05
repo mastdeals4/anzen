@@ -149,13 +149,15 @@ export const CRM_INQUIRY_SELECT_FIELDS = `
   kunal_pricing_requested_by, kunal_pricing_note, sent_to_india, sent_to_india_at,
   sent_to_india_by, sales_member_id, target_price, estimated_value, quoted_price,
   quoted_currency, accepted_pricing_option_id,
+  canonical_inquiry_id, duplicate_match_status, duplicate_match_confidence,
+  duplicate_match_reason, is_revised_quotation,
   user_profiles:assigned_to (full_name)
 `;
 
 const KPI_SELECT_FIELDS = `
   id, status, pipeline_status, quote_sent_at, price_quoted,
   last_sourcing_sent_at, source_status, price_ready, kunal_price_status,
-  supplier_name, purchase_price, next_follow_up
+  supplier_name, purchase_price, next_follow_up, canonical_inquiry_id
 `;
 
 export function buildInquiryQueryKey(params: InquiryQueryParams): string {
@@ -245,9 +247,10 @@ export function computeKpiCounts(rows: Array<Record<string, any>>): InquiryKpiCo
       row.source_status === 'waiting_reply';
     const genuinelyNeedsAction = isInquiryNeedsAttention(row, now);
 
+    const isLinkedDuplicate = Boolean(row.canonical_inquiry_id);
     if (isClosed) {
       closed++;
-    } else {
+    } else if (!isLinkedDuplicate) {
       active++;
       if (genuinelyNeedsAction) needsAttention++;
       if (hasSupplierSent || (!row.supplier_name && !row.purchase_price)) {
@@ -312,6 +315,7 @@ function applyStatusFilter(query: any, statusFilter: string) {
     case 'price_ready':
       return query
         .not('pipeline_status', 'in', '(won,lost)')
+        .is('canonical_inquiry_id', null)
         .eq('price_ready', true)
         .is('quote_sent_at', null)
         .or('quote_status.is.null,quote_status.eq.not_sent');
@@ -327,19 +331,23 @@ function applyStatusFilter(query: any, statusFilter: string) {
     case 'needs_sourcing':
       return query
         .not('pipeline_status', 'in', '(won,lost)')
+        .is('canonical_inquiry_id', null)
         .or('supplier_name.is.null,source_status.eq.not_sent');
     case 'needs_review':
       return query
         .not('pipeline_status', 'in', '(won,lost)')
+        .is('canonical_inquiry_id', null)
         .eq('kunal_price_status', 'pending')
         .eq('source_status', 'partial_received');
     case 'followup_due':
       return query
         .not('pipeline_status', 'in', '(won,lost)')
+        .is('canonical_inquiry_id', null)
         .or(`next_follow_up.lte.${tomorrowIso},quote_status.eq.follow_up_due`);
     case 'needs_attention':
       return query
         .not('pipeline_status', 'in', '(won,lost)')
+        .is('canonical_inquiry_id', null)
         .or(`kunal_price_status.eq.pending,price_ready.eq.true,next_follow_up.lte.${tomorrowIso},and(supplier_name.is.null,purchase_price.is.null)`);
     case 'all':
     default:
@@ -359,6 +367,13 @@ const inFlightRequests = new Map<string, Promise<Inquiry[]>>();
 let activeParams: InquiryQueryParams = { ...DEFAULT_INQUIRY_QUERY_PARAMS };
 let activeRows: Inquiry[] = [];
 let activeTotalCount: number = 0;
+
+export function invalidateCrmInquiriesCache() {
+  queryCache.clear();
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('crm-inquiries-invalidated'));
+  }
+}
 let activeKpiCounts: InquiryKpiCounts = computeKpiCounts([]);
 let latestRequestSeq = 0;
 let cachedStaffList: Array<{ id: string; full_name: string }> | null = null;
@@ -557,6 +572,15 @@ export function useCrmInquiries() {
 
     subscribers.add(onChange);
 
+    const onInvalidated = () => {
+      if (isMounted) {
+        void fetchInquiries({ force: true });
+      }
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('crm-inquiries-invalidated', onInvalidated);
+    }
+
     const activeKey = buildInquiryQueryKey(activeParams);
     if (!queryCache.has(activeKey)) {
       setLoading(true);
@@ -582,6 +606,9 @@ export function useCrmInquiries() {
     return () => {
       isMounted = false;
       subscribers.delete(onChange);
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('crm-inquiries-invalidated', onInvalidated);
+      }
     };
   }, []);
 
