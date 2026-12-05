@@ -3,45 +3,33 @@ import { Layout } from '../components/Layout';
 import { supabase } from '../lib/supabase';
 import { useAuth } from '../contexts/AuthContext';
 import { useNavigation } from '../contexts/NavigationContext';
-import { useLanguage } from '../contexts/LanguageContext';
 import { canSeeInternalPricing } from '../utils/permissions';
 import {
-  Clock, AlertCircle, FileText, CheckCircle2, Mail, RefreshCw, Inbox, Send, DollarSign,
+  isSentSourcingInquiry,
+  deriveSourcingRouteSimple,
+  hasReceivedSupplierPrice,
+  isAnviDocsPending,
+  isEligibleForDailyIndiaReminder,
+  isInquiryClosedOrWonLost,
+  type SourcingStatusRow,
+} from '../utils/sourcingSheetStatus';
+import {
+  Clock,
+  AlertCircle,
+  FileText,
+  RefreshCw,
+  Send,
+  DollarSign,
 } from 'lucide-react';
 
-/**
- * Pricing Overview — now driven primarily by crm_inquiries (the master sheet)
- * with optional legacy counts from price_request_items / sourcing_parser_results.
- *
- * Cards are split into two role-aware sections so each user lands on what is
- * actually theirs to action.
- */
-
-interface CrmCounts {
-  newNotSent: number;
-  reminderDue: number;
-  waitingReply: number;
-  partialReceived: number;
-  docsPending: number;
-  needKunal: number;
-  priceReadyNotSent: number;
-  indaOver7d: number;
-  indaOver15d: number;
-  followUpDue: number;
-  wonCount: number;
-  lostCount: number;
-}
-
-interface LegacyCounts {
-  parserReviewPending: number;
-}
-
-const REMINDER_AGE_DAYS = 3;
-const OVER_7_DAYS = 7;
-const OVER_15_DAYS = 15;
-
-function isoAgo(days: number): string {
-  return new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
+interface PricingOverviewCounts {
+  indiaPricePending: number;
+  dailyReminderDue: number;
+  waitingSupplierReply: number;
+  priceReceivedDocsPending: number;
+  needKunalPricing: number;
+  readyForSalesNotSent: number;
+  lastReminderSentAt: string | null;
 }
 
 interface CardProps {
@@ -55,217 +43,235 @@ interface CardProps {
 
 function Card({ icon: Icon, label, value, color, description, onClick }: CardProps) {
   return (
-    <button onClick={onClick}
-      className="text-left bg-white border border-gray-200 rounded-md px-3 py-2 hover:border-blue-300 hover:shadow-sm transition disabled:cursor-default"
-      disabled={!onClick}>
-      <div className="flex items-center justify-between mb-1">
-        <div className={`w-5 h-5 flex items-center justify-center rounded ${color}`}>
-          <Icon className="w-3 h-3" />
+    <button
+      onClick={onClick}
+      className="text-left bg-white border border-gray-200 rounded-md px-3 py-2.5 hover:border-blue-300 hover:shadow-sm transition disabled:cursor-default"
+      disabled={!onClick}
+    >
+      <div className="flex items-center justify-between mb-1.5">
+        <div className={`w-6 h-6 flex items-center justify-center rounded ${color}`}>
+          <Icon className="w-3.5 h-3.5" />
         </div>
-        <span className="text-lg font-semibold text-gray-900 leading-none">{value}</span>
+        <span className="text-xl font-semibold text-gray-900 leading-none">{value}</span>
       </div>
-      <p className="text-[11px] font-medium text-gray-700 leading-tight">{label}</p>
-      {description && <p className="text-[10px] text-gray-400 mt-0.5 leading-snug">{description}</p>}
+      <p className="text-xs font-medium text-gray-800 leading-tight">{label}</p>
+      {description && <p className="text-[11px] text-gray-500 mt-0.5 leading-snug">{description}</p>}
     </button>
   );
 }
 
 export function PricingDashboard() {
   const { profile } = useAuth();
-  const { setCurrentPage } = useNavigation();
-  const { t } = useLanguage();
+  const { setCurrentPage, setNavigationData } = useNavigation();
   const role = profile?.role || 'sales';
   const showKunal = canSeeInternalPricing(role, profile?.id, profile?.email);
   const showAnvi = role === 'admin' || role === 'manager' || role === 'sales';
-  // Only Kunal can route to internal pricing pages.
-  const canRouteToInternal = showKunal;
 
-  const [crm, setCrm] = useState<CrmCounts>({
-    newNotSent: 0, reminderDue: 0, waitingReply: 0, partialReceived: 0,
-    docsPending: 0, needKunal: 0, priceReadyNotSent: 0,
-    indaOver7d: 0, indaOver15d: 0, followUpDue: 0, wonCount: 0, lostCount: 0,
+  const [counts, setCounts] = useState<PricingOverviewCounts>({
+    indiaPricePending: 0,
+    dailyReminderDue: 0,
+    waitingSupplierReply: 0,
+    priceReceivedDocsPending: 0,
+    needKunalPricing: 0,
+    readyForSalesNotSent: 0,
+    lastReminderSentAt: null,
   });
-  const [legacy, setLegacy] = useState<LegacyCounts>({ parserReviewPending: 0 });
   const [loading, setLoading] = useState(true);
 
   const load = useCallback(async () => {
     setLoading(true);
-    const reminderThreshold = isoAgo(REMINDER_AGE_DAYS);
-    const over7 = isoAgo(OVER_7_DAYS);
-    const over15 = isoAgo(OVER_15_DAYS);
-
-    // Optimized single query to avoid 12 concurrent connection-saturating COUNT queries
-    const [inqRes, parserRes] = await Promise.all([
+    const [inqRes, optRes, docRes, runRes] = await Promise.all([
       supabase
         .from('crm_inquiries')
-        .select('id, source_status, last_sourcing_sent_at, last_reminder_sent_at, document_status, kunal_price_status, price_ready, quote_status, source_type'),
+        .select(
+          'id, source_status, source_type, supplier_name, supplier_country, last_sourcing_sent_at, last_reminder_sent_at, document_status, kunal_price_status, purchase_price, price_ready, quote_status, pipeline_status, coa_required, coa_sent_at, sample_required, sample_sent_at, agency_letter_required, agency_letter_sent_at, others_required, others_sent_at, remarks, kunal_pricing_note'
+        ),
       supabase
-        .from('sourcing_parser_results')
-        .select('id', { count: 'exact', head: true })
-        .eq('review_status', 'pending_review'),
+        .from('crm_inquiry_pricing_options')
+        .select('inquiry_id, source_price')
+        .gt('source_price', 0),
+      supabase
+        .from('crm_product_documents')
+        .select('inquiry_id, document_type'),
+      supabase
+        .from('daily_sourcing_reminder_runs')
+        .select('completed_at')
+        .eq('route', 'india')
+        .eq('status', 'sent')
+        .order('completed_at', { ascending: false })
+        .limit(1)
+        .maybeSingle(),
     ]);
 
-    const inqs = inqRes.data || [];
-    let newNotSent = 0;
-    let reminderDue = 0;
-    let waitingReply = 0;
-    let partialReceived = 0;
-    let docsPending = 0;
-    let needKunal = 0;
-    let priceReadyNotSent = 0;
-    let indaOver7d = 0;
-    let indaOver15d = 0;
-    let followUpDue = 0;
-    let wonCount = 0;
-    let lostCount = 0;
+    const pricedIds = new Set<string>();
+    for (const o of (optRes.data || []) as Array<{ inquiry_id: string }>) {
+      if (o.inquiry_id) pricedIds.add(o.inquiry_id);
+    }
 
-    for (const row of inqs) {
-      const srcStatus = row.source_status || '';
-      const qStatus = row.quote_status || '';
-      const srcType = row.source_type || '';
+    const docsByInq = new Map<string, Set<string>>();
+    for (const d of (docRes.data || []) as Array<{ inquiry_id: string; document_type: string | null }>) {
+      if (!docsByInq.has(d.inquiry_id)) docsByInq.set(d.inquiry_id, new Set());
+      if (d.document_type) docsByInq.get(d.inquiry_id)!.add(d.document_type.toUpperCase());
+    }
 
-      if (srcStatus === 'not_sent') newNotSent++;
+    let indiaPricePending = 0;
+    let dailyReminderDue = 0;
+    let waitingSupplierReply = 0;
+    let priceReceivedDocsPending = 0;
+    let needKunalPricing = 0;
+    let readyForSalesNotSent = 0;
 
-      if (['sent', 'waiting_reply', 'partial_received'].includes(srcStatus)) {
-        if (
-          (row.last_sourcing_sent_at && row.last_sourcing_sent_at < reminderThreshold) ||
-          (row.last_reminder_sent_at && row.last_reminder_sent_at < reminderThreshold)
-        ) {
-          reminderDue++;
+    for (const raw of (inqRes.data || []) as Array<SourcingStatusRow & { id: string }>) {
+      const docSet = docsByInq.get(raw.id);
+      const row: SourcingStatusRow = {
+        ...raw,
+        has_pricing_option_price: pricedIds.has(raw.id),
+        has_coa_doc: Boolean(raw.coa_sent_at || docSet?.has('COA')),
+        has_msds_doc: Boolean(docSet?.has('MSDS')),
+      };
+
+      const closed = isInquiryClosedOrWonLost(row);
+      const priceReceived = hasReceivedSupplierPrice(row);
+
+      if (isSentSourcingInquiry(row) && !closed && row.source_status !== 'unavailable') {
+        const route = deriveSourcingRouteSimple(row);
+        if (!priceReceived) {
+          waitingSupplierReply += 1;
+          if (route === 'india') indiaPricePending += 1;
+        }
+        if (isEligibleForDailyIndiaReminder(row)) {
+          dailyReminderDue += 1;
+        }
+        if (route === 'india' && isAnviDocsPending(row)) {
+          priceReceivedDocsPending += 1;
         }
       }
 
-      if (['sent', 'waiting_reply'].includes(srcStatus)) waitingReply++;
-      if (srcStatus === 'partial_received') partialReceived++;
-      if (row.document_status === 'pending') docsPending++;
-
-      if (['received', 'partial_received'].includes(srcStatus) && row.kunal_price_status === 'pending') {
-        needKunal++;
+      if (
+        !closed &&
+        row.kunal_price_status === 'pending' &&
+        (row.source_status === 'received' || row.source_status === 'partial_received')
+      ) {
+        needKunalPricing += 1;
       }
 
-      if (row.price_ready === true && qStatus === 'not_sent') priceReadyNotSent++;
-
-      if (srcType === 'india' && ['sent', 'waiting_reply', 'partial_received'].includes(srcStatus)) {
-        if (row.last_sourcing_sent_at && row.last_sourcing_sent_at < over7) indaOver7d++;
-        if (row.last_sourcing_sent_at && row.last_sourcing_sent_at < over15) indaOver15d++;
+      if (!closed && row.price_ready === true && (row.quote_status || 'not_sent') === 'not_sent') {
+        readyForSalesNotSent += 1;
       }
-
-      if (['sent', 'follow_up_due'].includes(qStatus)) followUpDue++;
-      if (qStatus === 'won') wonCount++;
-      if (qStatus === 'lost') lostCount++;
     }
 
-    setCrm({
-      newNotSent,
-      reminderDue,
-      waitingReply,
-      partialReceived,
-      docsPending,
-      needKunal,
-      priceReadyNotSent,
-      indaOver7d,
-      indaOver15d,
-      followUpDue,
-      wonCount,
-      lostCount,
+    setCounts({
+      indiaPricePending,
+      dailyReminderDue,
+      waitingSupplierReply,
+      priceReceivedDocsPending,
+      needKunalPricing,
+      readyForSalesNotSent,
+      lastReminderSentAt: (runRes.data as { completed_at?: string | null } | null)?.completed_at || null,
     });
-    setLegacy({ parserReviewPending: (!parserRes.error && parserRes.count) || 0 });
-    setLoading(false);
     setLoading(false);
   }, []);
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const openSourcingFilter = (anviFilter: 'india_price_pending' | 'reminder_due' | 'waiting_reply' | 'docs_pending') => {
+    setNavigationData({ anviFilter });
+    setCurrentPage('sourcing-outbox');
+  };
+
+  const lastReminderLabel = counts.lastReminderSentAt
+    ? `Last sent ${new Date(counts.lastReminderSentAt).toLocaleString('en-GB', {
+        day: '2-digit',
+        month: 'short',
+        hour: '2-digit',
+        minute: '2-digit',
+      })}`
+    : 'Scheduled daily 09:00 WIB';
 
   return (
     <Layout>
-      <div className="p-4 md:p-6">
-        <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
+      <div className="p-4 md:p-6 max-w-6xl">
+        <div className="flex items-center justify-between mb-4 flex-wrap gap-2">
           <div>
-            <h1 className="text-lg font-semibold text-gray-900">{t('pricing.overviewTitle')}</h1>
-            <p className="text-xs text-gray-500 mt-0.5">{t('pricing.overviewSubtitle')}</p>
+            <div className="flex items-center gap-2">
+              <h1 className="text-lg font-semibold text-gray-900">Pricing Overview</h1>
+              <span className="text-[11px] font-medium px-2 py-0.5 rounded bg-slate-100 text-slate-600">
+                All-time open queues
+              </span>
+            </div>
+            <p className="text-xs text-gray-500 mt-0.5">All-time open sourcing and pricing queues matching the Sourcing Sheet and Kunal Pricing.</p>
           </div>
-          <button onClick={load} disabled={loading}
-            className="flex items-center gap-1.5 px-2.5 py-1 text-xs border border-gray-200 rounded hover:bg-gray-50 disabled:opacity-50">
-            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} /> {t('common.refresh')}
+          <button
+            onClick={load}
+            disabled={loading}
+            className="flex items-center gap-1.5 px-2.5 py-1 text-xs border border-gray-200 rounded hover:bg-gray-50 disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} /> Refresh
           </button>
         </div>
 
-        {/* Sourcing / sales-head section */}
         {showAnvi && (
-          <div className="mb-4">
-            <p className="text-[11px] uppercase tracking-wide text-gray-500 font-semibold mb-1.5">{t('pricing.sourcing')}</p>
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
-              <Card icon={Mail} label={t('pricing.newNotSent')} value={crm.newNotSent}
-                color="bg-blue-100 text-blue-700"
-                description="Inquiries not yet sent to India/China"
-                onClick={canRouteToInternal ? () => setCurrentPage('sourcing-outbox') : undefined} />
-              <Card icon={Clock} label={t('pricing.reminderDue')} value={crm.reminderDue}
+          <div className="mb-5">
+            <p className="text-[11px] uppercase tracking-wide text-gray-500 font-semibold mb-2">Supplier Sourcing</p>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <Card
+                icon={AlertCircle}
+                label="Price Pending — India"
+                value={counts.indiaPricePending}
                 color="bg-amber-100 text-amber-700"
-                description={`Stale >${REMINDER_AGE_DAYS}d, no reply yet`}
-                onClick={canRouteToInternal ? () => setCurrentPage('sourcing-outbox') : undefined} />
-              <Card icon={Inbox} label={t('pricing.waitingReply')} value={crm.waitingReply}
-                color="bg-purple-100 text-purple-700"
-                description="Sent / waiting for source price" />
-              <Card icon={FileText} label={t('pricing.partialReceived')} value={crm.partialReceived}
-                color="bg-indigo-100 text-indigo-700"
-                description="Some products replied, others pending" />
-              <Card icon={FileText} label={t('pricing.docsPending')} value={crm.docsPending}
+                description="Sent to India, awaiting supplier price"
+                onClick={() => openSourcingFilter('india_price_pending')}
+              />
+              <Card
+                icon={Clock}
+                label="Reminder Due"
+                value={counts.dailyReminderDue}
                 color="bg-orange-100 text-orange-700"
-                description="Waiting for COA / MSDS" />
-              <Card icon={CheckCircle2} label="Kunal price pending" value={crm.needKunal}
-                color="bg-pink-100 text-pink-700"
-                description="Source received, waiting for Kunal"
-                onClick={canRouteToInternal ? () => setCurrentPage('pricing-worksheet') : undefined} />
+                description={lastReminderLabel}
+                onClick={() => openSourcingFilter('reminder_due')}
+              />
+              <Card
+                icon={FileText}
+                label="Price Received — Documents Pending"
+                value={counts.priceReceivedDocsPending}
+                color="bg-purple-100 text-purple-700"
+                description="Supplier price received, COA/MSDS pending"
+                onClick={() => openSourcingFilter('docs_pending')}
+              />
             </div>
           </div>
         )}
 
-        {/* Kunal / admin section */}
         {showKunal && (
           <div className="mb-4">
-            <p className="text-[11px] uppercase tracking-wide text-gray-500 font-semibold mb-1.5">Pricing / Kunal</p>
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
-              <Card icon={DollarSign} label="Need my price" value={crm.needKunal}
-                color="bg-purple-100 text-purple-700"
-                description="Inquiries waiting for purchase/selling"
-                onClick={canRouteToInternal ? () => setCurrentPage('pricing-worksheet') : undefined} />
-              <Card icon={Send} label="Ready, not sent" value={crm.priceReadyNotSent}
-                color="bg-green-100 text-green-700"
-                description="Price ready but quote not sent"
-                onClick={() => setCurrentPage('crm')} />
-              <Card icon={Clock} label="India >7d" value={crm.indaOver7d}
-                color="bg-orange-100 text-orange-700"
-                description="India sourcing pending over a week" />
-              <Card icon={AlertCircle} label="India >15d" value={crm.indaOver15d}
-                color="bg-red-100 text-red-700"
-                description="Critical — over two weeks pending" />
-              <Card icon={Inbox} label="Quote follow-up" value={crm.followUpDue}
+            <p className="text-[11px] uppercase tracking-wide text-gray-500 font-semibold mb-2">Kunal Pricing</p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <Card
+                icon={DollarSign}
+                label="Need Kunal Pricing"
+                value={counts.needKunalPricing}
                 color="bg-indigo-100 text-indigo-700"
-                description="Quote sent, awaiting customer reply" />
-              <Card icon={CheckCircle2} label="Won / Lost" value={crm.wonCount + crm.lostCount}
-                color="bg-gray-100 text-gray-700"
-                description={`${crm.wonCount} won · ${crm.lostCount} lost`} />
+                description="Supplier replies ready for Kunal review & save"
+                onClick={() => setCurrentPage('pricing-worksheet')}
+              />
+              <Card
+                icon={Send}
+                label="Ready for Sales — Price Ready, Not Sent"
+                value={counts.readyForSalesNotSent}
+                color="bg-emerald-100 text-emerald-700"
+                description="Saved by Kunal, awaiting Sales quotation (all-time)"
+                onClick={() => {
+                  setNavigationData({
+                    crmTab: 'inquiries',
+                    crmInquiryFilter: 'price_ready',
+                    crmDatePreset: 'all',
+                  });
+                  setCurrentPage('crm');
+                }}
+              />
             </div>
-          </div>
-        )}
-
-        {/* Legacy / parser section */}
-        {showKunal && (
-          <div className="mb-2">
-            <p className="text-[11px] uppercase tracking-wide text-gray-500 font-semibold mb-1.5">Parser</p>
-            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
-              <Card icon={Inbox} label="Parser review" value={legacy.parserReviewPending}
-                color="bg-indigo-100 text-indigo-700"
-                description="AI-parsed replies awaiting review"
-                onClick={() => setCurrentPage('pricing-parser-review')} />
-            </div>
-          </div>
-        )}
-
-        {!loading && crm.newNotSent + crm.reminderDue + crm.needKunal + crm.priceReadyNotSent + crm.followUpDue + legacy.parserReviewPending === 0 && (
-          <div className="bg-gray-50 border border-gray-200 rounded-md px-3 py-2 text-xs text-gray-600 flex items-start gap-2">
-            <AlertCircle className="w-3.5 h-3.5 text-gray-400 mt-0.5 flex-shrink-0" />
-            <span>Nothing pending right now. New work will appear here automatically.</span>
           </div>
         )}
       </div>

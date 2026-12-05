@@ -1,0 +1,1 @@
+UPDATE public.import_data SET date = make_date(2000 + EXTRACT(DAY FROM (date - INTERVAL '27 days'))::int, EXTRACT(MONTH FROM (date - INTERVAL '27 days'))::int, EXTRACT(YEAR FROM (date - INTERVAL '27 days'))::int - 2000) WHERE created_at >= '2026-10-07 11:13:19+00' AND created_at <= '2026-10-07 11:13:41+00';;

@@ -8,13 +8,10 @@ import {
   AlertCircle,
   CheckCircle2,
   Clock,
-  Download,
   Eye,
   FileText,
-  Loader,
   Mail,
   Maximize2,
-  Paperclip,
   RefreshCw,
   Search,
   Send,
@@ -35,15 +32,17 @@ import { aiImproveEmail, extractProtectedTokens } from '../services/aiEmailAssis
 import { buildIndiaRfqEmail, buildIndiaRfqSubject } from '../utils/emailFormatting';
 import { FALLBACK_COMPANY, type CompanySnapshot } from '../types/company';
 import { GmailLikeComposer } from '../components/crm/GmailLikeComposer';
-import { deriveSourcingRoute, getOperationalStatus, calculateSourcingAging } from '../utils/sourcingWorkflowStatus';
+import { deriveSourcingRoute } from '../utils/sourcingWorkflowStatus';
 import {
-  findInquiryCandidates,
-  parseSourceReplyEmail,
-  saveSourceReplyRow,
-  type InquiryCandidate,
-  type ParsedSourceRow,
-  type SourceType,
-} from '../services/sourceReplyParser';
+  calculateOriginalSourcingAgingDays,
+  deriveSourcingRouteSimple,
+  getAnviPriceStatus,
+  hasReceivedSupplierPrice,
+  isAnviDocsPending,
+  isEligibleForDailyIndiaReminder,
+  isInquiryClosedOrWonLost,
+  type AnviPriceStatus,
+} from '../utils/sourcingSheetStatus';
 
 interface Inquiry {
   id: string;
@@ -83,6 +82,13 @@ interface Inquiry {
   email_subject: string | null;
   mail_subject: string | null;
   created_at: string;
+  supplier_price?: number | null;
+  supplier_currency?: string | null;
+  has_pricing_option_price?: boolean;
+  has_coa_doc?: boolean;
+  has_msds_doc?: boolean;
+  last_supplier_response?: string | null;
+  last_supplier_response_at?: string | null;
 }
 
 interface SourceDraft {
@@ -94,103 +100,36 @@ interface SourceDraft {
   remark: string;
 }
 
-type TabKey = 'new' | 'reminder' | 'partial' | 'docs' | 'all';
-type SectionKey = 'ai' | 'sheet' | 'preview';
+type TabKey = 'price_pending' | 'reminder_due' | 'waiting_reply' | 'docs_pending' | 'all';
+type SectionKey = 'sheet' | 'preview';
 type RouteFilter = 'all' | 'india' | 'china' | 'local';
 type MissingFilter = 'all' | 'price' | 'docs';
 
-type AiMailType =
-  | 'Supplier Price Reply'
-  | 'India Office Query / Revert Needed'
-  | 'Document / Certificate Received'
-  | 'Customer Inquiry'
-  | 'General / No Action'
-  | 'Needs Review';
-
-interface GmailReviewMessage {
-  messageId: string;
-  threadId: string | null;
-  from: string;
-  to?: string;
-  subject: string;
-  date: string;
-  snippet: string;
-  body?: string;
-  hasAttachments: boolean;
-  attachments?: Array<{ filename: string; mimeType: string; size: number; attachmentId: string }>;
-}
-
-interface AiMailReviewRow extends GmailReviewMessage {
-  aiType: AiMailType;
-  product: string | null;
-  matchedInquiryNumber: string | null;
-  aceerpNo: string | null;
-  summary: string;
-  suggestedAction: string;
-  confidence: number;
-  extractedQuestion: string | null;
-  documentType: 'COA' | 'MSDS' | 'COC' | 'GMP' | 'ISO' | 'DMF' | 'OTHER' | null;
-  make: string | null;
-  sourceTypeHint: SourceType;
-  candidates: InquiryCandidate[];
-  selectedInquiryId: string | null;
-  reviewed: boolean;
-}
-
-interface AiReviewDraft {
-  question: string;
-  documentType: DocumentType;
-  notes: string;
-  product: string;
-  make: string;
-  displayFileName: string;
-  attachmentId: string;
-}
-
-type DocumentType = 'COA' | 'MSDS' | 'COC' | 'GMP' | 'ISO' | 'DMF' | 'SPEC' | 'OTHER';
-
-interface SourceExtractionRow extends ParsedSourceRow {
-  selectedInquiryId: string | null;
-  candidates: InquiryCandidate[];
-  saved?: boolean;
-  saveError?: string | null;
-}
-
-interface ReplyDraft {
-  open: boolean;
-  to: string;
-  subject: string;
-  body: string;
-  sending: boolean;
-}
-
-const REMINDER_DAYS = 3;
-
 const tabs: Array<{ key: TabKey; label: string }> = [
-  { key: 'new', label: 'New Not Sent' },
-  { key: 'reminder', label: 'Reminder Due' },
-  { key: 'partial', label: 'Partial Received' },
-  { key: 'docs', label: 'Docs Pending' },
-  { key: 'all', label: 'All Pending' },
+  { key: 'price_pending', label: 'Price Pending' },
+  { key: 'reminder_due', label: 'Daily Reminder Due' },
+  { key: 'waiting_reply', label: 'Waiting Supplier Reply' },
+  { key: 'docs_pending', label: 'Price Received — Docs Pending' },
+  { key: 'all', label: 'All Sent' },
 ];
 
 const ANVI_COLUMNS: TableColumn[] = [
   { key: 'select', label: '', width: 44, minWidth: 44, required: true },
-  { key: 'inquiry', label: 'Inquiry No', width: 130, minWidth: 110, required: true },
-  { key: 'aceerp', label: 'AC ERP#', width: 110, minWidth: 90 },
-  { key: 'customer', label: 'Customer', width: 160, minWidth: 120 },
-  { key: 'product', label: 'Product', width: 190, minWidth: 130, required: true },
-  { key: 'spec', label: 'Spec', width: 170, minWidth: 110 },
-  { key: 'mail_subject', label: 'Inquiry Subject', width: 180, minWidth: 120 },
-  { key: 'qty', label: 'Qty', width: 80, minWidth: 60 },
-  { key: 'preferred', label: 'Preferred Make', width: 150, minWidth: 110 },
-  { key: 'route', label: 'Route', width: 90, minWidth: 70 },
-  { key: 'status', label: 'Status', width: 120, minWidth: 90 },
-  { key: 'pending', label: 'Pending', width: 130, minWidth: 90 },
-  { key: 'aging', label: 'Aging', width: 80, minWidth: 70 },
-  { key: 'reminder', label: 'Reminder #', width: 90, minWidth: 80 },
-  { key: 'lastSent', label: 'Last Sent', width: 110, minWidth: 90 },
-  { key: 'created', label: 'Created', width: 110, minWidth: 90 },
+  { key: 'inquiry', label: 'Inquiry No', width: 125, minWidth: 105, required: true },
+  { key: 'customer', label: 'Customer', width: 165, minWidth: 120 },
+  { key: 'product', label: 'Product', width: 185, minWidth: 135, required: true },
+  { key: 'spec', label: 'Specification', width: 150, minWidth: 110 },
+  { key: 'qty', label: 'Qty', width: 85, minWidth: 65 },
+  { key: 'preferred', label: 'Preferred Make', width: 145, minWidth: 110 },
+  { key: 'route', label: 'Route', width: 80, minWidth: 70 },
+  { key: 'sentAt', label: 'Original RFQ Sent', width: 155, minWidth: 135 },
+  { key: 'aging', label: 'Aging (Days)', width: 115, minWidth: 105 },
+  { key: 'reminder', label: 'Reminder Count', width: 130, minWidth: 115 },
+  { key: 'lastReminder', label: 'Last Reminder Sent', width: 155, minWidth: 135 },
+  { key: 'supplierPrice', label: 'Supplier Price', width: 125, minWidth: 105 },
+  { key: 'priceStatus', label: 'Price Status', width: 220, minWidth: 170 },
+  { key: 'docStatus', label: 'Document Status', width: 135, minWidth: 110 },
+  { key: 'lastResponse', label: 'Last Supplier Response', width: 190, minWidth: 140 },
   { key: 'actions', label: '', width: 120, minWidth: 105, required: true },
 ];
 
@@ -210,102 +149,42 @@ function deriveSourceType(i: Pick<Inquiry, 'source_type' | 'supplier_name'>): 'i
   return normalizeSourceRoute(i.source_type);
 }
 
-function ageDays(iso: string | null): number {
-  if (!iso) return 0;
-  const ms = Date.now() - new Date(iso).getTime();
-  return Number.isFinite(ms) ? Math.max(0, Math.floor(ms / 86400000)) : 0;
+function formatDateTime(value: string | null | undefined): string {
+  if (!value) return '-';
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return '-';
+  return d.toLocaleString('en-GB', {
+    timeZone: 'Asia/Jakarta',
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
 }
 
-function lastContactAge(row: Inquiry): number {
-  return Math.max(ageDays(row.last_sourcing_sent_at), ageDays(row.last_reminder_sent_at));
-}
-
-function isCompleted(row: Inquiry): boolean {
-  return row.source_status === 'received'
-    || row.source_status === 'unavailable'
-    || row.quote_status === 'won'
-    || row.quote_status === 'lost'
-    || row.pipeline_status === 'won'
-    || row.pipeline_status === 'lost';
-}
-
-function pendingLabel(row: Inquiry): string {
-  const parts: string[] = [];
-  // Price pending: kunal not entered, or no purchase/offered price
-  const priceNeeded = row.price_required !== false; // default true
-  if (priceNeeded && (row.kunal_price_status === 'pending' || !row.purchase_price || !row.offered_price)) parts.push('Price');
-  // COA pending
-  if (row.coa_required && !row.coa_sent_at) parts.push('COA');
-  // Sample pending
-  if (row.sample_required && !row.sample_sent_at) parts.push('Sample');
-  // Agency letter pending
-  if (row.agency_letter_required && !row.agency_letter_sent_at) parts.push('Agency Letter');
-  // Others pending
-  if (row.others_required && !row.others_sent_at) parts.push('Others');
-  // Document status (sourcing side)
-  if (!parts.length && (row.document_status === 'pending' || row.document_status === 'partial')) parts.push('Docs');
-  if (row.source_status === 'partial_received') parts.push('Partial reply');
-  return parts.join(' + ') || 'Reply';
-}
-
-function intelligenceBadges(row: Inquiry): string[] {
-  const badges: string[] = [];
-  const noteText = `${row.remarks || ''} ${row.kunal_pricing_note || ''}`.toLowerCase();
-  if (row.source_status === 'received' || row.source_status === 'partial_received') badges.push('Price reply received');
-  if (noteText.includes('india query:')) badges.push('Query from India');
-  if (row.document_status === 'received') badges.push('Documents received');
-  if (noteText.includes('needs review') || noteText.includes('ai mail review')) badges.push('Needs review');
-  return badges.slice(0, 3);
-}
-
-function formatDate(value: string | null): string {
-  return value ? new Date(value).toLocaleDateString('en-GB') : '-';
-}
-
-function extractEmailAddress(value: string): string {
-  const match = value.match(/<([^>]+)>/);
-  return (match?.[1] || value).trim();
-}
-
-function shouldSkipEmail(message: GmailReviewMessage): boolean {
-  const haystack = `${message.from} ${message.subject} ${message.snippet} ${message.body || ''}`.toLowerCase();
-  return [
-    'google flights',
-    'bank',
-    'newsletter',
-    'verification code',
-    'verify your',
-    'feedback',
-    'marketing',
-    'promotion',
-    'unsubscribe',
-  ].some(term => haystack.includes(term));
-}
-
-function sourcingPriority(message: GmailReviewMessage): number {
-  const haystack = `${message.from} ${message.to || ''} ${message.subject} ${message.snippet} ${message.body || ''}`.toLowerCase();
-  let score = 0;
-  [
-    'sonal', 'aanvi', 'anvi', 'kunal', 'sales@avira.co.id', 'sales@sapharmajaya.co.id',
-  ].forEach(term => { if (haystack.includes(term)) score += 5; });
-  [
-    'sourcing', 'permintaan', 'npd', 'alt', 'reform', 'inquiry',
-  ].forEach(term => { if (haystack.includes(term)) score += 3; });
-  [
-    'inr', 'price', 'rate', 'kg', 'coa', 'msds', 'gmp', 'make', 'manufacturer',
-    'source', 'availability', 'lead time', 'target price', 'quantity', 'specification',
-  ].forEach(term => { if (haystack.includes(term)) score += 2; });
-  if (message.hasAttachments) score += 3;
-  return score;
+function priceStatusBadgeClass(status: AnviPriceStatus): string {
+  switch (status) {
+    case 'Price Pending':
+      return 'bg-amber-50 text-amber-800 border-amber-200';
+    case 'Price Received — Awaiting COA':
+    case 'Price Received — Awaiting MSDS':
+    case 'Price Received — Other Documents Pending':
+      return 'bg-orange-50 text-orange-800 border-orange-200';
+    case 'Price Received — Documents Complete':
+      return 'bg-emerald-50 text-emerald-800 border-emerald-200';
+    case 'Not Available':
+      return 'bg-rose-50 text-rose-700 border-rose-200';
+  }
 }
 
 export function SourcingOutbox() {
   const { profile } = useAuth();
-  const { setCurrentPage, setNavigationData } = useNavigation();
+  const { setCurrentPage, navigationData, setNavigationData } = useNavigation();
   const isManager = profile?.role === 'admin' || profile?.role === 'manager';
   const canRouteToKunal = profile?.role === 'admin' || profile?.role === 'manager' || profile?.role === 'sales';
-  const [section, setSection] = useState<SectionKey>('ai');
-  const [tab, setTab] = useState<TabKey>('new');
+  const [section, setSection] = useState<SectionKey>('sheet');
+  const [tab, setTab] = useState<TabKey>('price_pending');
   const [inquiries, setInquiries] = useState<Inquiry[]>([]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [loading, setLoading] = useState(true);
@@ -331,36 +210,7 @@ export function SourcingOutbox() {
   const [savingSource, setSavingSource] = useState(false);
   const [columnsOpen, setColumnsOpen] = useState(false);
   const table = useColumnPreferences('anvi_sourcing_table', ANVI_COLUMNS);
-  const [aiScanning, setAiScanning] = useState(false);
-  const [aiRows, setAiRows] = useState<AiMailReviewRow[]>([]);
-  const [aiScanError, setAiScanError] = useState<string | null>(null);
-  const [aiReviewRow, setAiReviewRow] = useState<AiMailReviewRow | null>(null);
-  const [aiReviewDraft, setAiReviewDraft] = useState<AiReviewDraft>({
-    question: '',
-    documentType: 'OTHER',
-    notes: '',
-    product: '',
-    make: '',
-    displayFileName: '',
-    attachmentId: '',
-  });
-  const [aiSaving, setAiSaving] = useState(false);
-  const [gmailQuery, setGmailQuery] = useState('newer_than:30d');
-  const [gmailScanLimit, setGmailScanLimit] = useState(50);
-  const [aiSearch, setAiSearch] = useState('');
-  const [aiTypeFilter, setAiTypeFilter] = useState<'all' | AiMailType>('all');
-  const [selectedAiMessageId, setSelectedAiMessageId] = useState<string | null>(null);
-  const [analyzingId, setAnalyzingId] = useState<string | null>(null);
-  const [sourceExtractionRows, setSourceExtractionRows] = useState<SourceExtractionRow[]>([]);
-  const [sourceSaving, setSourceSaving] = useState(false);
   const [companyCo, setCompanyCo] = useState<CompanySnapshot>(FALLBACK_COMPANY);
-  const [replyDraft, setReplyDraft] = useState<ReplyDraft>({
-    open: false,
-    to: '',
-    subject: '',
-    body: '',
-    sending: false,
-  });
 
   // Per-route editable recipients used by the preview modal.
   const [routeRecipients, setRouteRecipients] = useState<Record<SourcingRoute, RouteRecipients>>({
@@ -421,20 +271,111 @@ export function SourcingOutbox() {
     }
   }, [previewOpen]);
 
+  useEffect(() => {
+    const f = navigationData?.anviFilter as string | undefined;
+    if (!f) return;
+    setSection('sheet');
+    if (f === 'india_price_pending') {
+      setTab('price_pending');
+      setRouteFilter('india');
+    } else if (f === 'reminder_due') {
+      setTab('reminder_due');
+      setRouteFilter('india');
+    } else if (f === 'waiting_reply') {
+      setTab('waiting_reply');
+      setRouteFilter('all');
+    } else if (f === 'docs_pending') {
+      setTab('docs_pending');
+      setRouteFilter('all');
+    }
+  }, [navigationData]);
+
   const load = useCallback(async () => {
     setLoading(true);
     const { data, error } = await supabase
       .from('crm_inquiries')
       .select('id,inquiry_number,aceerp_no,company_name,product_name,specification,quantity,delivery_date,supplier_name,source_type,source_status,document_status,kunal_price_status,quote_status,pipeline_status,purchase_price,offered_price,price_ready,reminder_count,last_sourcing_sent_at,last_reminder_sent_at,kunal_pricing_requested_at,kunal_pricing_note,remarks,coa_required,coa_sent_at,sample_required,sample_sent_at,price_required,price_sent_at,agency_letter_required,agency_letter_sent_at,others_required,others_sent_at,email_subject,mail_subject,created_at')
-      .order('created_at', { ascending: false })
+      .not('last_sourcing_sent_at', 'is', null)
+      .order('last_sourcing_sent_at', { ascending: false })
       .limit(500);
 
     if (error) {
       showToast({ type: 'error', title: 'Could not load sourcing rows', message: error.message });
       setInquiries([]);
-    } else {
-      setInquiries((data as Inquiry[]) || []);
+      setSelected(new Set());
+      setLoading(false);
+      return;
     }
+
+    const baseRows = (data as Inquiry[]) || [];
+    const inqIds = baseRows.map(r => r.id);
+    if (inqIds.length > 0) {
+      const [optRes, docRes, revRes] = await Promise.all([
+        supabase
+          .from('crm_inquiry_pricing_options')
+          .select('inquiry_id,source_price,source_currency,is_selected,created_at')
+          .in('inquiry_id', inqIds)
+          .order('created_at', { ascending: false }),
+        supabase
+          .from('crm_product_documents')
+          .select('inquiry_id,document_type')
+          .in('inquiry_id', inqIds),
+        supabase
+          .from('kunal_ai_email_reviews')
+          .select('matched_inquiry_id,email_date,ai_type,summary')
+          .in('matched_inquiry_id', inqIds)
+          .order('email_date', { ascending: false }),
+      ]);
+
+      const optByInq = new Map<string, { price: number | null; currency: string | null; hasPrice: boolean; at: string | null }>();
+      for (const o of (optRes.data || []) as Array<{ inquiry_id: string; source_price: number | null; source_currency: string | null; is_selected: boolean | null; created_at: string }>) {
+        const prev = optByInq.get(o.inquiry_id);
+        const hasP = o.source_price !== null && Number(o.source_price) > 0;
+        if (!prev || (o.is_selected && hasP)) {
+          optByInq.set(o.inquiry_id, {
+            price: hasP ? Number(o.source_price) : prev?.price ?? null,
+            currency: o.source_currency || prev?.currency || 'INR',
+            hasPrice: Boolean(prev?.hasPrice || hasP),
+            at: prev?.at || o.created_at,
+          });
+        } else if (hasP && !prev.hasPrice) {
+          prev.hasPrice = true;
+          prev.price = Number(o.source_price);
+          prev.currency = o.source_currency || prev.currency;
+        }
+      }
+
+      const docsByInq = new Map<string, Set<string>>();
+      for (const d of (docRes.data || []) as Array<{ inquiry_id: string; document_type: string | null }>) {
+        if (!docsByInq.has(d.inquiry_id)) docsByInq.set(d.inquiry_id, new Set());
+        if (d.document_type) docsByInq.get(d.inquiry_id)!.add(d.document_type.toUpperCase());
+      }
+
+      const revByInq = new Map<string, { at: string; summary: string }>();
+      for (const rv of (revRes.data || []) as Array<{ matched_inquiry_id: string; email_date: string; ai_type: string; summary: string | null }>) {
+        if (!revByInq.has(rv.matched_inquiry_id)) {
+          revByInq.set(rv.matched_inquiry_id, {
+            at: rv.email_date,
+            summary: rv.summary || rv.ai_type || 'Reply received',
+          });
+        }
+      }
+
+      for (const row of baseRows) {
+        const opt = optByInq.get(row.id);
+        const docTypes = docsByInq.get(row.id);
+        const rev = revByInq.get(row.id);
+        row.has_pricing_option_price = Boolean(opt?.hasPrice);
+        row.supplier_price = opt?.price ?? (row.purchase_price && row.purchase_price > 0 ? row.purchase_price : null);
+        row.supplier_currency = opt?.currency || (row.purchase_price && row.purchase_price > 0 ? 'USD' : null);
+        row.has_coa_doc = Boolean(row.coa_sent_at || docTypes?.has('COA'));
+        row.has_msds_doc = Boolean(docTypes?.has('MSDS'));
+        row.last_supplier_response_at = rev?.at || opt?.at || null;
+        row.last_supplier_response = rev?.summary || (opt?.hasPrice ? 'Price option recorded' : null);
+      }
+    }
+
+    setInquiries(baseRows);
     setSelected(new Set());
     setLoading(false);
   }, []);
@@ -454,24 +395,28 @@ export function SourcingOutbox() {
   const visibleRows = useMemo(() => {
     const term = search.trim().toLowerCase();
     return inquiries.filter(row => {
-      const route = deriveSourceType(row);
-      const age = lastContactAge(row);
-      const status = row.source_status || 'not_sent';
-      const docsPending = row.document_status === 'pending' || row.document_status === 'partial';
-      const priceMissing = !row.purchase_price || !row.offered_price || row.kunal_price_status === 'pending';
+      const route = deriveSourcingRouteSimple(row);
+      const age = calculateOriginalSourcingAgingDays(row.last_sourcing_sent_at);
+      const priceStatus = getAnviPriceStatus(row);
+      const priceReceived = hasReceivedSupplierPrice(row);
+      const docsPending = isAnviDocsPending(row);
+      const closed = isInquiryClosedOrWonLost(row);
 
-      if (isCompleted(row) && tab !== 'all') return false;
-      if (tab === 'new' && status !== 'not_sent') return false;
-      if (tab === 'reminder' && !(['sent', 'waiting_reply', 'partial_received'].includes(status) && age >= REMINDER_DAYS)) return false;
-      if (tab === 'partial' && status !== 'partial_received') return false;
-      if (tab === 'docs' && !docsPending) return false;
-      if (tab === 'all' && isCompleted(row)) return false;
+      if (tab === 'price_pending') {
+        if (closed || row.source_status === 'unavailable' || priceReceived) return false;
+      } else if (tab === 'reminder_due') {
+        if (!isEligibleForDailyIndiaReminder(row)) return false;
+      } else if (tab === 'waiting_reply') {
+        if (closed || row.source_status === 'unavailable' || priceReceived) return false;
+      } else if (tab === 'docs_pending') {
+        if (closed || !docsPending) return false;
+      }
 
       if (routeFilter !== 'all' && route !== routeFilter) return false;
       if (customerFilter !== 'all' && row.company_name !== customerFilter) return false;
-      if (statusFilter !== 'all' && status !== statusFilter) return false;
+      if (statusFilter !== 'all' && priceStatus !== statusFilter) return false;
       if (agingFilter !== 'all' && age < Number(agingFilter)) return false;
-      if (missingFilter === 'price' && !priceMissing) return false;
+      if (missingFilter === 'price' && priceReceived) return false;
       if (missingFilter === 'docs' && !docsPending) return false;
 
       if (term) {
@@ -495,40 +440,19 @@ export function SourcingOutbox() {
 
   const sendableRows = useMemo(() => {
     return selectedRows.filter(row => {
-      const route = deriveSourceType(row);
-      return (route === 'india' || route === 'china') && !isCompleted(row);
+      const route = deriveSourcingRouteSimple(row);
+      return (route === 'india' || route === 'china') && !isInquiryClosedOrWonLost(row);
     });
   }, [selectedRows]);
 
   const groups = useMemo(() => {
     const grouped: Record<'india' | 'china', Inquiry[]> = { india: [], china: [] };
     for (const row of sendableRows) {
-      const route = deriveSourceType(row);
+      const route = deriveSourcingRouteSimple(row);
       if (route === 'india' || route === 'china') grouped[route].push(row);
     }
     return grouped;
   }, [sendableRows]);
-
-  const filteredAiRows = useMemo(() => {
-    const term = aiSearch.trim().toLowerCase();
-    return aiRows.filter(row => {
-      if (aiTypeFilter !== 'all' && row.aiType !== aiTypeFilter) return false;
-      if (!term) return true;
-      const haystack = [
-        row.from,
-        row.subject,
-        row.product,
-        row.summary,
-        row.suggestedAction,
-        row.matchedInquiryNumber,
-      ].filter(Boolean).join(' ').toLowerCase();
-      return haystack.includes(term);
-    });
-  }, [aiRows, aiSearch, aiTypeFilter]);
-
-  const selectedAiRow = useMemo(() => {
-    return aiRows.find(row => row.messageId === selectedAiMessageId) || filteredAiRows[0] || null;
-  }, [aiRows, filteredAiRows, selectedAiMessageId]);
 
   const toggle = (id: string) => {
     setSelected(prev => {
@@ -542,364 +466,10 @@ export function SourcingOutbox() {
   const selectFilteredRows = () => setSelected(new Set(visibleRows.map(row => row.id)));
   const clearSelection = () => setSelected(new Set());
 
+
   const openInquiry = (id: string) => {
     setNavigationData({ crmInquiryId: id, returnTo: 'sourcing-outbox' });
     setCurrentPage('crm');
-  };
-
-  const matchReviewCandidates = async (row: {
-    matchedInquiryNumber?: string | null;
-    aceerpNo?: string | null;
-    product?: string | null;
-  }) => {
-    const candidates = await findInquiryCandidates({
-      inquiry_number: row.matchedInquiryNumber || null,
-      aceerp_no: row.aceerpNo || null,
-      product_name: row.product || undefined,
-    });
-    return candidates;
-  };
-
-  const scanGmail = async () => {
-    setAiScanning(true);
-    setAiScanError(null);
-    try {
-      const { data: listData, error: listError } = await supabase.functions.invoke('gmail-inbox-list', {
-        body: {
-          account: 'crm',
-          emailAddress: 'sales@avira.co.id',
-          query: gmailQuery.trim() || 'newer_than:30d',
-          maxResults: gmailScanLimit,
-        },
-      });
-      if (listError || !listData?.success) {
-        const code = listData?.code || '';
-        if (code === 'NO_GMAIL_CONNECTED') throw new Error('No Gmail connected. Connect sales@avira.co.id in Settings first.');
-        throw new Error(listData?.error || listError?.message || 'Could not scan Gmail.');
-      }
-
-      const listMessages = ((listData.messages || []) as GmailReviewMessage[]).slice(0, gmailScanLimit);
-      if (listMessages.length === 0) {
-        setAiRows([]);
-        showToast({ type: 'info', title: 'No recent emails', message: 'No Gmail messages found for review.' });
-        return;
-      }
-
-      const messagesRaw = await Promise.all(listMessages.map(async message => {
-        const { data } = await supabase.functions.invoke('gmail-inbox-message', {
-          body: {
-            messageId: message.messageId,
-            account: 'crm',
-            emailAddress: 'sales@avira.co.id',
-          },
-        });
-        return {
-          ...message,
-          body: data?.message?.body || message.snippet,
-          attachments: data?.message?.attachments || [],
-          hasAttachments: data?.message?.hasAttachments ?? message.hasAttachments,
-        } as GmailReviewMessage;
-      }));
-      const messages = messagesRaw
-        .filter(message => !shouldSkipEmail(message))
-        .sort((a, b) => sourcingPriority(b) - sourcingPriority(a))
-        .slice(0, gmailScanLimit);
-
-      const { data: classifyData, error: classifyError } = await supabase.functions.invoke('classify-sourcing-email', {
-        body: { emails: messages },
-      });
-      if (classifyError || !classifyData?.success) {
-        throw new Error(classifyData?.error || classifyError?.message || 'AI classification failed.');
-      }
-
-      const classified = (classifyData.results || []) as Array<Omit<AiMailReviewRow, keyof GmailReviewMessage | 'candidates' | 'selectedInquiryId' | 'reviewed'> & Pick<GmailReviewMessage, 'messageId' | 'threadId'>>;
-      const rows = await Promise.all(messages.map(async message => {
-        const result = classified.find(item => item.messageId === message.messageId);
-        const candidates = await matchReviewCandidates({
-          matchedInquiryNumber: result?.matchedInquiryNumber || null,
-          aceerpNo: result?.aceerpNo || null,
-          product: result?.product || message.subject,
-        });
-        return {
-          ...message,
-          aiType: (result?.aiType || 'Needs Review') as AiMailType,
-          product: result?.product || null,
-          matchedInquiryNumber: result?.matchedInquiryNumber || candidates[0]?.inquiry_number || null,
-          aceerpNo: result?.aceerpNo || candidates[0]?.aceerp_no || null,
-          summary: result?.summary || message.snippet || '-',
-          suggestedAction: result?.suggestedAction || 'Review this email.',
-          confidence: typeof result?.confidence === 'number' ? result.confidence : 0.5,
-          extractedQuestion: result?.extractedQuestion || null,
-          documentType: result?.documentType || null,
-          make: result?.make || null,
-          sourceTypeHint: result?.sourceTypeHint || 'india',
-          candidates,
-          selectedInquiryId: candidates[0]?.id || null,
-          reviewed: false,
-        } as AiMailReviewRow;
-      }));
-      setAiRows(rows);
-      setSelectedAiMessageId(rows[0]?.messageId || null);
-      setSourceExtractionRows([]);
-      showToast({ type: 'success', title: 'Gmail scan complete', message: `${rows.length} email${rows.length !== 1 ? 's' : ''} ready for review.` });
-    } catch (error) {
-      const message = error instanceof Error ? error.message : 'Gmail scan failed.';
-      setAiScanError(message);
-      showToast({ type: 'error', title: 'Scan failed', message });
-    } finally {
-      setAiScanning(false);
-    }
-  };
-
-  const openAiReview = (row: AiMailReviewRow) => {
-    setAiReviewRow(row);
-    setAiReviewDraft({
-      question: row.extractedQuestion || '',
-      documentType: row.documentType || 'OTHER',
-      notes: row.aiType === 'Document / Certificate Received'
-        ? `${row.documentType || 'Certificate'} received${row.product ? ` for ${row.product}` : ''}${row.make ? ` / ${row.make}` : ''}`
-        : row.summary || '',
-      product: row.product || row.candidates[0]?.product_name || '',
-      make: row.make || '',
-      displayFileName: row.attachments?.[0]?.filename || '',
-      attachmentId: row.attachments?.[0]?.attachmentId || '',
-    });
-  };
-
-  const updateSourceExtractionRow = (index: number, patch: Partial<SourceExtractionRow>) => {
-    setSourceExtractionRows(current => current.map((row, idx) => idx === index ? { ...row, ...patch } : row));
-  };
-
-  const analyzeEmail = async (row: AiMailReviewRow | null) => {
-    if (!row) return;
-    setAnalyzingId(row.messageId);
-    setSourceExtractionRows([]);
-    try {
-      if (row.aiType === 'Supplier Price Reply') {
-        const result = await parseSourceReplyEmail({
-          emailSubject: row.subject,
-          emailBody: row.body || row.snippet,
-          fromEmail: row.from,
-          receivedAt: row.date,
-          gmailMessageId: row.messageId,
-          gmailThreadId: row.threadId,
-          sourceTypeHint: row.sourceTypeHint || 'india',
-        });
-        if (!result.success) throw new Error(result.error || 'Source reply extraction failed.');
-        const extracted = await Promise.all(result.rows.map(async parsed => {
-          const candidates = await findInquiryCandidates({
-            inquiry_number: parsed.inquiry_number || row.matchedInquiryNumber,
-            aceerp_no: parsed.aceerp_no || row.aceerpNo,
-            product_name: parsed.product_name || row.product || undefined,
-          });
-          return {
-            ...parsed,
-            selectedInquiryId: candidates[0]?.id || row.selectedInquiryId || null,
-            candidates,
-            saved: false,
-            saveError: null,
-          } as SourceExtractionRow;
-        }));
-        setSourceExtractionRows(extracted);
-        if (extracted.length === 0) {
-          showToast({ type: 'info', title: 'No source rows found', message: 'No supplier price rows were extracted. You can still use Source Details manually.' });
-        }
-      } else {
-        openAiReview(row);
-      }
-    } catch (error) {
-      showToast({ type: 'error', title: 'Analyze failed', message: error instanceof Error ? error.message : 'Could not analyze email.' });
-    } finally {
-      setAnalyzingId(null);
-    }
-  };
-
-  const saveSourceExtraction = async () => {
-    if (!isManager || !selectedAiRow || sourceExtractionRows.length === 0) return;
-    setSourceSaving(true);
-    let saved = 0;
-    const next = [...sourceExtractionRows];
-    for (let i = 0; i < next.length; i += 1) {
-      const row = next[i];
-      if (row.saved || !row.selectedInquiryId || !row.product_name.trim()) continue;
-      const result = await saveSourceReplyRow({
-        inquiryId: row.selectedInquiryId,
-        sourceType: selectedAiRow.sourceTypeHint || 'india',
-        row,
-        gmailMessageId: selectedAiRow.messageId,
-        gmailThreadId: selectedAiRow.threadId,
-        parserConfidence: row.confidence,
-        actorId: profile?.id || null,
-      });
-      if (result.ok) {
-        next[i] = { ...row, saved: true, saveError: null };
-        saved += 1;
-      } else {
-        next[i] = { ...row, saveError: result.error || 'Save failed' };
-      }
-    }
-    setSourceExtractionRows(next);
-    setSourceSaving(false);
-    if (saved > 0) {
-      setAiRows(current => current.map(row => row.messageId === selectedAiRow.messageId ? { ...row, reviewed: true } : row));
-      showToast({ type: 'success', title: 'Source reply saved', message: `${saved} source option${saved !== 1 ? 's' : ''} saved for Kunal Pricing.` });
-      await load();
-    }
-  };
-
-  const markNoAction = (row: AiMailReviewRow | null) => {
-    if (!row) return;
-    setAiRows(current => current.map(item => item.messageId === row.messageId ? {
-      ...item,
-      aiType: 'General / No Action',
-      suggestedAction: 'Marked no action by user.',
-      reviewed: true,
-    } : item));
-    setSourceExtractionRows([]);
-  };
-
-  const openReply = (row: AiMailReviewRow | null) => {
-    if (!row) return;
-    setReplyDraft({
-      open: true,
-      to: extractEmailAddress(row.from),
-      subject: /^re:/i.test(row.subject) ? row.subject : `Re: ${row.subject}`,
-      body: `Hi,\n\n\n\nRegards,\n${profile?.full_name || ''}`,
-      sending: false,
-    });
-  };
-
-  const sendReply = async () => {
-    if (!replyDraft.to.trim()) {
-      showToast({ type: 'error', title: 'Missing recipient', message: 'Enter a recipient email.' });
-      return;
-    }
-    setReplyDraft(current => ({ ...current, sending: true }));
-    try {
-      const { data: session } = await supabase.auth.getSession();
-      if (!session.session) throw new Error('No active session');
-      const response = await fetch(`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/send-bulk-email`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${session.session.access_token}`,
-        },
-        body: JSON.stringify({
-          allowFallback: true,
-          workflowType: 'crm_bulk_email',
-          toEmails: [replyDraft.to.trim()],
-          subject: replyDraft.subject,
-          body: replyDraft.body.replace(/\n/g, '<br/>'),
-          isHtml: true,
-        }),
-      });
-      const result = await response.json().catch(() => ({}));
-      if (!response.ok || !result.success) throw new Error(result.error || `HTTP ${response.status}`);
-      showToast({ type: 'success', title: 'Reply sent', message: `Sent to ${replyDraft.to}.` });
-      setReplyDraft({ open: false, to: '', subject: '', body: '', sending: false });
-    } catch (error) {
-      showToast({ type: 'error', title: 'Reply failed', message: error instanceof Error ? error.message : 'Could not send reply.' });
-      setReplyDraft(current => ({ ...current, sending: false }));
-    }
-  };
-
-  const saveAiReview = async () => {
-    if (!aiReviewRow || !aiReviewRow.selectedInquiryId || !isManager) return;
-    setAiSaving(true);
-    const now = new Date();
-    const stamp = now.toLocaleString('en-GB');
-    const { data: inquiry, error: fetchError } = await supabase
-      .from('crm_inquiries')
-      .select('remarks,kunal_pricing_note,document_status')
-      .eq('id', aiReviewRow.selectedInquiryId)
-      .maybeSingle();
-
-    if (fetchError) {
-      setAiSaving(false);
-      showToast({ type: 'error', title: 'Could not load inquiry', message: fetchError.message });
-      return;
-    }
-
-    const existingRemarks = (inquiry?.remarks || '').trim();
-    const noteLine = aiReviewRow.aiType === 'India Office Query / Revert Needed'
-      ? `[${stamp}] India query: ${aiReviewDraft.question || aiReviewRow.summary}`
-      : `[${stamp}] ${aiReviewDraft.documentType} received for ${aiReviewDraft.product || aiReviewRow.product || 'inquiry'}${aiReviewDraft.make ? ` / ${aiReviewDraft.make}` : ''} from email "${aiReviewRow.subject}"`;
-    const nextRemarks = [existingRemarks, noteLine].filter(Boolean).join('\n');
-
-    const patch: Record<string, unknown> = {
-      remarks: nextRemarks,
-      updated_at: new Date().toISOString(),
-    };
-    if (aiReviewRow.aiType === 'Document / Certificate Received') {
-      patch.document_status = inquiry?.document_status === 'partial' ? 'partial' : 'received';
-    }
-    if (aiReviewRow.aiType === 'India Office Query / Revert Needed') {
-      patch.kunal_pricing_note = [inquiry?.kunal_pricing_note, noteLine].filter(Boolean).join('\n');
-    }
-
-    const { error: updateError } = await supabase
-      .from('crm_inquiries')
-      .update(patch)
-      .eq('id', aiReviewRow.selectedInquiryId);
-
-    if (updateError) {
-      setAiSaving(false);
-      showToast({ type: 'error', title: 'Save failed', message: updateError.message });
-      return;
-    }
-
-    if (aiReviewRow.aiType === 'Document / Certificate Received' && aiReviewDraft.attachmentId) {
-      const attachment = aiReviewRow.attachments?.find(att => att.attachmentId === aiReviewDraft.attachmentId);
-      const { data: attachmentData, error: attachmentError } = await supabase.functions.invoke('gmail-attachment-save', {
-        body: {
-          messageId: aiReviewRow.messageId,
-          threadId: aiReviewRow.threadId,
-          attachmentId: aiReviewDraft.attachmentId,
-          originalFileName: attachment?.filename || aiReviewDraft.displayFileName || 'document',
-          displayFileName: aiReviewDraft.displayFileName || attachment?.filename || 'document',
-          mimeType: attachment?.mimeType || 'application/octet-stream',
-          inquiryId: aiReviewRow.selectedInquiryId,
-          productName: aiReviewDraft.product || aiReviewRow.product || 'product',
-          make: aiReviewDraft.make || aiReviewRow.make || null,
-          documentType: aiReviewDraft.documentType,
-          sourceEmailSubject: aiReviewRow.subject,
-        },
-      });
-      if (attachmentError || !attachmentData?.success) {
-        setAiSaving(false);
-        showToast({ type: 'error', title: 'Attachment save failed', message: attachmentData?.error || attachmentData?.code || attachmentError?.message || 'Could not save Gmail attachment.' });
-        return;
-      }
-    }
-
-    await Promise.resolve(supabase.from('email_inquiry_links').insert({
-      gmail_message_id: aiReviewRow.messageId,
-      gmail_thread_id: aiReviewRow.threadId,
-      inquiry_id: aiReviewRow.selectedInquiryId,
-      link_type: 'generic',
-      parser_confidence: aiReviewRow.confidence,
-      created_by: profile?.id || null,
-    })).catch(() => {});
-
-    await Promise.resolve(supabase.from('crm_inquiry_timeline').insert({
-      inquiry_id: aiReviewRow.selectedInquiryId,
-      event_type: aiReviewRow.aiType === 'Document / Certificate Received' ? 'document_received_from_email' : 'india_query_received',
-      actor_id: profile?.id || null,
-      actor_name: profile?.full_name || profile?.username || null,
-      description: noteLine,
-      metadata: {
-        gmail_message_id: aiReviewRow.messageId,
-        gmail_thread_id: aiReviewRow.threadId,
-        ai_type: aiReviewRow.aiType,
-        document_type: aiReviewDraft.documentType,
-      },
-    })).catch(() => {});
-
-    setAiRows(current => current.map(row => row.messageId === aiReviewRow.messageId ? { ...row, reviewed: true } : row));
-    setAiReviewRow(null);
-    setAiSaving(false);
-    showToast({ type: 'success', title: 'Review saved', message: aiReviewRow.aiType === 'Document / Certificate Received' ? 'Document note linked to inquiry.' : 'India query added to inquiry notes.' });
-    await load();
   };
 
   const openSourceModal = (row: Inquiry) => {
@@ -1028,7 +598,7 @@ export function SourcingOutbox() {
     if (reminderRows.length > 0) {
       sections.push('\nReminder');
       sections.push(reminderRows.map(row =>
-        `- ${row.aceerp_no || '-'} | ${row.inquiry_number} | ${row.product_name} | Pending ${lastContactAge(row)}d | Reminder #${(row.reminder_count ?? 0) + 1} | Pending: ${pendingLabel(row)}`
+        `- ${row.aceerp_no || '-'} | ${row.inquiry_number} | ${row.product_name} | Pending ${calculateOriginalSourcingAgingDays(row.last_sourcing_sent_at)}d | Reminder #${(row.reminder_count ?? 0) + 1} | Status: ${getAnviPriceStatus(row)}`
       ).join('\n'));
     }
 
@@ -1295,8 +865,8 @@ export function SourcingOutbox() {
       <div className="p-4 md:p-6">
         <div className="flex items-center justify-between mb-3 flex-wrap gap-2">
           <div>
-            <h1 className="text-lg font-semibold text-gray-900">Anvi Sourcing</h1>
-            <p className="text-xs text-gray-500 mt-0.5">Work directly from CRM inquiry rows. India and China emails are grouped separately before send.</p>
+            <h1 className="text-lg font-semibold text-gray-900">Supplier Sourcing</h1>
+            <p className="text-xs text-gray-500 mt-0.5">Operational Sourcing Sheet for sent India and China RFQs (Jakarta time).</p>
           </div>
           <button onClick={load} className="p-1.5 rounded hover:bg-gray-100 text-gray-500" title="Refresh">
             <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
@@ -1309,7 +879,6 @@ export function SourcingOutbox() {
 
         <div className="mb-3 bg-white border border-gray-200 rounded-lg px-2 py-1.5 flex flex-wrap gap-1.5">
           {[
-            ['ai', 'AI Mail Review'],
             ['sheet', 'Sourcing Sheet'],
             ['preview', 'Preview & Send'],
           ].map(([key, label]) => (
@@ -1322,338 +891,6 @@ export function SourcingOutbox() {
             </button>
           ))}
         </div>
-
-        {section === 'ai' && (
-          <div className="bg-white border border-gray-200 rounded-lg overflow-hidden mb-3">
-            <div className="px-3 py-2 bg-gray-50 border-b border-gray-200 flex items-center justify-between gap-2 flex-wrap">
-              <div>
-                <h2 className="text-sm font-semibold text-gray-900">AI Mail Review</h2>
-                <p className="text-[11px] text-gray-500">Read Gmail, analyze one email, edit extracted data, then confirm save.</p>
-              </div>
-              <div className="flex items-center gap-2 flex-wrap">
-                <input name="gmail_query" aria-label="Gmail query, e.g. newer_than:30d"
-                  value={gmailQuery}
-                  onChange={e => setGmailQuery(e.target.value)}
-                  placeholder="Gmail query, e.g. newer_than:30d"
-                  className="w-64 max-w-full border border-gray-200 rounded px-2 py-1 text-xs"
-                />
-                <select name="gmail_scan_limit" aria-label="Gmail Scan Limit"
-                  value={gmailScanLimit}
-                  onChange={e => setGmailScanLimit(Number(e.target.value))}
-                  className="border border-gray-200 rounded px-2 py-1 text-xs"
-                >
-                  {[25, 50, 100].map(limit => <option key={limit} value={limit}>{limit} emails</option>)}
-                </select>
-              <button
-                onClick={scanGmail}
-                disabled={aiScanning}
-                className="flex items-center gap-1.5 px-3 py-1.5 text-xs bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-50"
-              >
-                {aiScanning ? <Loader className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
-                Scan Gmail
-              </button>
-              </div>
-            </div>
-            {aiScanError && (
-              <div className="m-3 text-xs bg-amber-50 border border-amber-200 text-amber-800 rounded px-3 py-2">
-                {aiScanError}
-              </div>
-            )}
-            {aiRows.length === 0 && !aiScanning ? (
-              <div className="py-10 text-center text-sm text-gray-500">
-                No scanned emails yet. Click Scan Gmail to review recent supplier and sourcing messages.
-              </div>
-            ) : (
-              <div className="space-y-3 p-3">
-                <div className="border border-gray-200 rounded overflow-hidden bg-white">
-                  <div className="px-3 py-2 bg-gray-50 border-b border-gray-200 flex items-center justify-between">
-                    <div>
-                      <h3 className="text-xs font-semibold text-gray-900">AI Extraction Queue</h3>
-                      <p className="text-[11px] text-gray-500">Main decision list. Review rows here, then read the original email below.</p>
-                    </div>
-                    <span className="text-[11px] text-gray-500">{filteredAiRows.length} shown</span>
-                  </div>
-                  <div className="overflow-x-auto max-h-[260px] overflow-y-auto">
-                    <table className="w-full table-fixed text-xs">
-                      <thead className="sticky top-0 z-10 bg-gray-100 border-b border-gray-300">
-                        <tr>
-                          {[
-                            ['Date', 'w-[92px]'],
-                            ['From', 'w-[170px]'],
-                            ['Subject', 'w-[220px]'],
-                            ['AI Type', 'w-[170px]'],
-                            ['Matched Inquiry', 'w-[180px]'],
-                            ['Product', 'w-[180px]'],
-                            ['Summary', 'w-[240px]'],
-                            ['Suggested Action', 'w-[220px]'],
-                            ['Confidence', 'w-[90px]'],
-                            ['Review', 'w-[90px]'],
-                          ].map(([label, width]) => (
-                            <th key={label} className={`${width} px-2 py-1.5 text-left text-[10px] font-bold uppercase text-gray-700 border-r border-gray-300 whitespace-nowrap`}>
-                              {label}
-                            </th>
-                          ))}
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-gray-100">
-                        {filteredAiRows.map(row => (
-                          <tr key={row.messageId} className={`hover:bg-blue-50 ${selectedAiRow?.messageId === row.messageId ? 'bg-blue-50' : row.reviewed ? 'bg-green-50/40' : ''}`}>
-                            <td className="px-2 py-1 border-r border-gray-200 whitespace-nowrap">{formatDate(row.date)}</td>
-                            <td className="px-2 py-1 border-r border-gray-200 truncate" title={row.from}>{row.from || '-'}</td>
-                            <td className="px-2 py-1 border-r border-gray-200 truncate" title={row.subject}>
-                              <button onClick={() => setSelectedAiMessageId(row.messageId)} className="text-left hover:underline">
-                                {row.subject || '(No subject)'} {row.hasAttachments ? <Paperclip className="w-3 h-3 inline text-gray-400" /> : null}
-                              </button>
-                            </td>
-                            <td className="px-2 py-1 border-r border-gray-200">
-                              <span className={`inline-flex px-1.5 py-0.5 rounded text-[10px] font-medium ${
-                                row.aiType === 'Supplier Price Reply' ? 'bg-emerald-50 text-emerald-700'
-                                  : row.aiType === 'India Office Query / Revert Needed' ? 'bg-amber-50 text-amber-700'
-                                  : row.aiType === 'Document / Certificate Received' ? 'bg-sky-50 text-sky-700'
-                                  : 'bg-slate-50 text-slate-700'
-                              }`}>{row.aiType}</span>
-                            </td>
-                            <td className="px-2 py-1 border-r border-gray-200">
-                              {row.candidates.length > 0 ? (
-                                <select name="selectedInquiryId" aria-label="SelectedInquiryId"
-                                  value={row.selectedInquiryId || ''}
-                                  onChange={e => setAiRows(current => current.map(item => item.messageId === row.messageId ? { ...item, selectedInquiryId: e.target.value || null } : item))}
-                                  className="w-full border border-gray-200 rounded px-1 py-0.5 text-[11px]"
-                                >
-                                  <option value="">Needs product link</option>
-                                  {row.candidates.map(candidate => (
-                                    <option key={candidate.id} value={candidate.id}>
-                                      {candidate.inquiry_number} · {candidate.product_name}
-                                    </option>
-                                  ))}
-                                </select>
-                              ) : <span className="text-amber-700">Needs product link</span>}
-                            </td>
-                            <td className="px-2 py-1 border-r border-gray-200 truncate" title={row.product || ''}>{row.product || '-'}</td>
-                            <td className="px-2 py-1 border-r border-gray-200 truncate" title={row.summary}>{row.summary}</td>
-                            <td className="px-2 py-1 border-r border-gray-200 truncate" title={row.suggestedAction}>{row.suggestedAction}</td>
-                            <td className="px-2 py-1 border-r border-gray-200 whitespace-nowrap">{Math.round(row.confidence * 100)}%</td>
-                            <td className="px-2 py-1 whitespace-nowrap">
-                              <button
-                                onClick={() => {
-                                  setSelectedAiMessageId(row.messageId);
-                                  if (row.aiType === 'Supplier Price Reply') analyzeEmail(row);
-                                  else openAiReview(row);
-                                }}
-                                className="px-2 py-1 text-[11px] border border-gray-200 rounded hover:bg-white"
-                              >
-                                {row.reviewed ? 'Reviewed' : 'Review'}
-                              </button>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-
-                <div className="border border-gray-200 rounded overflow-hidden bg-white">
-                  <div className="px-3 py-2 bg-gray-50 border-b border-gray-200">
-                    <h3 className="text-xs font-semibold text-gray-900">Gmail Inbox View</h3>
-                  </div>
-              <div className="grid lg:grid-cols-[320px_minmax(0,1fr)] h-[680px]">
-                <div className="border-r border-gray-200 bg-gray-50/40 flex flex-col min-h-[620px]">
-                  <div className="p-2 border-b border-gray-200 space-y-2">
-                    <div className="relative">
-                      <Search className="w-3.5 h-3.5 text-gray-400 absolute left-2 top-1.5" />
-                      <input name="ai_search" aria-label="Search sender, subject, product"
-                        value={aiSearch}
-                        onChange={e => setAiSearch(e.target.value)}
-                        placeholder="Search sender, subject, product"
-                        className="pl-7 pr-2 py-1 text-xs border border-gray-200 rounded w-full"
-                      />
-                    </div>
-                    <select name="ai_type_filter" aria-label="Ai Type Filter" value={aiTypeFilter} onChange={e => setAiTypeFilter(e.target.value as typeof aiTypeFilter)}
-                      className="w-full text-xs border border-gray-200 rounded px-2 py-1">
-                      <option value="all">All AI types</option>
-                      <option value="Supplier Price Reply">Supplier Price Reply</option>
-                      <option value="India Office Query / Revert Needed">India Query / Revert Needed</option>
-                      <option value="Document / Certificate Received">Documents / Certificates</option>
-                      <option value="Needs Review">Needs Review</option>
-                      <option value="General / No Action">No Action</option>
-                    </select>
-                  </div>
-                  <div className="overflow-y-auto flex-1 min-h-0">
-                    {filteredAiRows.map(row => (
-                      <button
-                        key={row.messageId}
-                        onClick={() => {
-                          setSelectedAiMessageId(row.messageId);
-                          setSourceExtractionRows([]);
-                        }}
-                        className={`w-full text-left px-3 py-2 border-b border-gray-100 hover:bg-white ${selectedAiRow?.messageId === row.messageId ? 'bg-white border-l-2 border-l-blue-600' : ''}`}
-                      >
-                        <div className="flex items-center gap-2">
-                          <span className="font-medium text-xs text-gray-900 truncate flex-1">{row.from || '-'}</span>
-                          {row.hasAttachments && <Paperclip className="w-3 h-3 text-gray-400" />}
-                          <span className="text-[10px] text-gray-500 whitespace-nowrap">{formatDate(row.date)}</span>
-                        </div>
-                        <div className="text-xs text-gray-700 truncate mt-0.5">{row.subject || '(No subject)'}</div>
-                        <div className="flex items-center gap-1 mt-1">
-                          <span className={`inline-flex px-1.5 py-0.5 rounded text-[10px] font-medium ${
-                            row.aiType === 'Supplier Price Reply' ? 'bg-emerald-50 text-emerald-700'
-                              : row.aiType === 'India Office Query / Revert Needed' ? 'bg-amber-50 text-amber-700'
-                              : row.aiType === 'Document / Certificate Received' ? 'bg-sky-50 text-sky-700'
-                              : 'bg-slate-50 text-slate-700'
-                          }`}>{row.aiType}</span>
-                          {row.reviewed && <span className="text-[10px] text-green-700">reviewed</span>}
-                        </div>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="flex flex-col min-w-0 min-h-0">
-                  {selectedAiRow ? (
-                    <>
-                      <div className="border-b border-gray-200 p-3">
-                        <div className="flex items-start justify-between gap-3">
-                          <div className="min-w-0">
-                            <h3 className="text-sm font-semibold text-gray-900 truncate">{selectedAiRow.subject}</h3>
-                            <p className="text-[11px] text-gray-500 mt-0.5">From: {selectedAiRow.from} · {selectedAiRow.date}</p>
-                            <p className="text-[11px] text-gray-500">To: {selectedAiRow.to || '-'}</p>
-                          </div>
-                          <div className="flex items-center gap-2 flex-wrap justify-end">
-                            <button onClick={() => openReply(selectedAiRow)}
-                              className="px-3 py-1.5 text-xs border border-gray-200 rounded hover:bg-gray-50">
-                              Reply
-                            </button>
-                            <button disabled
-                              className="px-3 py-1.5 text-xs border border-gray-200 rounded text-gray-400 cursor-not-allowed"
-                              title="Forward can be added safely once attachment forwarding is defined.">
-                              Forward
-                            </button>
-                            <button onClick={() => analyzeEmail(selectedAiRow)} disabled={analyzingId === selectedAiRow.messageId}
-                              className="flex items-center gap-1.5 px-3 py-1.5 text-xs bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-50">
-                              {analyzingId === selectedAiRow.messageId ? <Loader className="w-3.5 h-3.5 animate-spin" /> : <Sparkles className="w-3.5 h-3.5" />}
-                              Analyze This Email
-                            </button>
-                            <button onClick={() => markNoAction(selectedAiRow)}
-                              className="px-3 py-1.5 text-xs border border-gray-200 rounded hover:bg-gray-50">
-                              Mark No Action
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-
-                      <div className="grid xl:grid-cols-[minmax(0,1fr)_430px] flex-1 min-h-0">
-                        <div className="p-3 overflow-y-auto min-h-0 h-full">
-                          <div className="text-[11px] text-gray-500 mb-2">Full email body</div>
-                          <pre className="whitespace-pre-wrap text-xs text-gray-800 font-sans bg-white border border-gray-200 rounded p-3 min-h-[360px] max-h-[470px] overflow-auto">
-                            {selectedAiRow.body || selectedAiRow.snippet || 'No body returned for this email.'}
-                          </pre>
-                          <div className="mt-3">
-                            <div className="text-[11px] text-gray-500 mb-1">Attachments</div>
-                            {selectedAiRow.attachments && selectedAiRow.attachments.length > 0 ? (
-                              <div className="space-y-1">
-                                {selectedAiRow.attachments.map(att => (
-                                  <div key={att.attachmentId} className="flex items-center gap-2 text-xs border border-gray-200 rounded px-2 py-1">
-                                    <Paperclip className="w-3.5 h-3.5 text-gray-400" />
-                                    <span className="font-medium text-gray-800 flex-1 truncate">{att.filename}</span>
-                                    <span className="text-gray-500">{att.mimeType}</span>
-                                    <span className="text-gray-500">{att.size ? `${Math.round(att.size / 1024)} KB` : '-'}</span>
-                                    <button disabled className="inline-flex items-center gap-1 text-gray-400 cursor-not-allowed" title="Available after confirm save uploads the private document">
-                                      <Eye className="w-3 h-3" /> View
-                                    </button>
-                                    <button disabled className="inline-flex items-center gap-1 text-gray-400 cursor-not-allowed" title="Available after confirm save uploads the private document">
-                                      <Download className="w-3 h-3" /> Download
-                                    </button>
-                                  </div>
-                                ))}
-                              </div>
-                            ) : (
-                              <div className="text-xs text-gray-500 border border-gray-200 rounded px-2 py-2">No attachments found.</div>
-                            )}
-                          </div>
-                        </div>
-
-                        <div className="border-l border-gray-200 bg-gray-50/40 p-3 overflow-y-auto min-h-0 h-full">
-                          <h3 className="text-xs font-semibold text-gray-900 mb-2">Extraction Review</h3>
-                          {selectedAiRow.aiType === 'Supplier Price Reply' ? (
-                            <div className="space-y-2">
-                              {sourceExtractionRows.length === 0 ? (
-                                <div className="text-xs text-gray-500 border border-gray-200 rounded bg-white p-3">
-                                  Click Analyze This Email to extract source price rows.
-                                </div>
-                              ) : (
-                                <>
-                                  {sourceExtractionRows.map((row, idx) => (
-                                    <div key={idx} className="bg-white border border-gray-200 rounded p-2 space-y-1.5">
-                                      <select name="selectedInquiryId" aria-label="SelectedInquiryId" value={row.selectedInquiryId || ''}
-                                        onChange={e => updateSourceExtractionRow(idx, { selectedInquiryId: e.target.value || null })}
-                                        className="w-full border border-gray-200 rounded px-2 py-1 text-xs">
-                                        <option value="">Matched Inquiry No</option>
-                                        {row.candidates.map(candidate => (
-                                          <option key={candidate.id} value={candidate.id}>
-                                            {candidate.inquiry_number} · {candidate.aceerp_no || '-'} · {candidate.product_name}
-                                          </option>
-                                        ))}
-                                      </select>
-                                      <div className="grid grid-cols-2 gap-1.5">
-                                        <input name="aceerp_no" aria-label="AC ERP#" value={row.aceerp_no || ''} onChange={e => updateSourceExtractionRow(idx, { aceerp_no: e.target.value || null })} placeholder="AC ERP#" className="border border-gray-200 rounded px-2 py-1 text-xs" />
-                                        <input name="quantity" aria-label="Qty" value={row.quantity || ''} onChange={e => updateSourceExtractionRow(idx, { quantity: e.target.value || null })} placeholder="Qty" className="border border-gray-200 rounded px-2 py-1 text-xs" />
-                                      </div>
-                                      <input name="product_name" aria-label="Product" value={row.product_name} onChange={e => updateSourceExtractionRow(idx, { product_name: e.target.value })} placeholder="Product" className="w-full border border-gray-200 rounded px-2 py-1 text-xs" />
-                                      <div className="grid grid-cols-2 gap-1.5">
-                                        <input name="offered_make" aria-label="Offered Make / Manufacturer" value={row.offered_make || ''} onChange={e => updateSourceExtractionRow(idx, { offered_make: e.target.value || null })} placeholder="Offered Make / Manufacturer" className="border border-gray-200 rounded px-2 py-1 text-xs" />
-                                        <div className="flex gap-1">
-                                          <MoneyInput value={row.source_price} onChange={amount => updateSourceExtractionRow(idx, { source_price: amount || null })} placeholder="INR Rate / Source Price" className="min-w-0 flex-1 border border-gray-200 rounded px-2 py-1 text-xs" maximumFractionDigits={4} />
-                                          <select name="source_currency" aria-label="Source Currency" value={row.source_currency} onChange={e => updateSourceExtractionRow(idx, { source_currency: e.target.value })} className="w-16 border border-gray-200 rounded px-1 py-1 text-xs">
-                                            {['INR','USD','CNY','IDR','EUR','GBP'].map(currency => <option key={currency}>{currency}</option>)}
-                                          </select>
-                                        </div>
-                                      </div>
-                                      <div className="grid grid-cols-2 gap-1.5">
-                                        <select name="availability" aria-label="Availability" value={row.availability} onChange={e => updateSourceExtractionRow(idx, { availability: e.target.value as ParsedSourceRow['availability'] })} className="border border-gray-200 rounded px-2 py-1 text-xs">
-                                          {['available','partial','na'].map(value => <option key={value}>{value}</option>)}
-                                        </select>
-                                        <select name="document_status" aria-label="Document Status" value={row.document_status} onChange={e => updateSourceExtractionRow(idx, { document_status: e.target.value as ParsedSourceRow['document_status'] })} className="border border-gray-200 rounded px-2 py-1 text-xs">
-                                          {['pending','received','partial','not_required'].map(value => <option key={value}>{value}</option>)}
-                                        </select>
-                                      </div>
-                                      <input name="lead_time" aria-label="Availability / Lead Time" value={row.lead_time || ''} onChange={e => updateSourceExtractionRow(idx, { lead_time: e.target.value || null })} placeholder="Availability / Lead Time" className="w-full border border-gray-200 rounded px-2 py-1 text-xs" />
-                                      <textarea name="remark" aria-label="Remarks / India Comments" value={row.remark || ''} onChange={e => updateSourceExtractionRow(idx, { remark: e.target.value || null })} placeholder="Remarks / India Comments" className="w-full border border-gray-200 rounded px-2 py-1 text-xs min-h-[54px]" />
-                                      <div className="flex justify-between text-[10px] text-gray-500">
-                                        <span>Confidence {Math.round(row.confidence * 100)}%</span>
-                                        {row.saved && <span className="text-green-700">saved</span>}
-                                        {row.saveError && <span className="text-red-700">{row.saveError}</span>}
-                                      </div>
-                                    </div>
-                                  ))}
-                                  <button onClick={saveSourceExtraction} disabled={sourceSaving || !isManager}
-                                    className="w-full px-3 py-1.5 text-xs bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-50">
-                                    {sourceSaving ? 'Saving...' : 'Confirm Save Source Reply'}
-                                  </button>
-                                </>
-                              )}
-                            </div>
-                          ) : (
-                            <div className="text-xs text-gray-600 space-y-2">
-                              <p>{selectedAiRow.suggestedAction}</p>
-                              <button onClick={() => openAiReview(selectedAiRow)}
-                                className="w-full px-3 py-1.5 text-xs bg-blue-600 text-white rounded hover:bg-blue-700">
-                                Review & Save
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    </>
-                  ) : (
-                    <div className="p-8 text-center text-sm text-gray-500">Select an email to review.</div>
-                  )}
-                </div>
-              </div>
-                </div>
-              </div>
-            )}
-          </div>
-        )}
 
         {section === 'preview' && (
           <div className="bg-white border border-gray-200 rounded-lg p-4 mb-3">
@@ -1722,7 +959,14 @@ export function SourcingOutbox() {
               </select>
               <select name="status_filter" aria-label="Status Filter" value={statusFilter} onChange={e => setStatusFilter(e.target.value)} className="text-xs border border-gray-200 rounded px-2 py-1">
                 <option value="all">All status</option>
-                {['not_sent', 'sent', 'waiting_reply', 'partial_received', 'received', 'unavailable'].map(status => <option key={status} value={status}>{status}</option>)}
+                {[
+                  'Price Pending',
+                  'Price Received — Awaiting COA',
+                  'Price Received — Awaiting MSDS',
+                  'Price Received — Other Documents Pending',
+                  'Price Received — Documents Complete',
+                  'Not Available',
+                ].map(status => <option key={status} value={status}>{status}</option>)}
               </select>
               <select name="aging_filter" aria-label="Aging Filter" value={agingFilter} onChange={e => setAgingFilter(e.target.value)} className="text-xs border border-gray-200 rounded px-2 py-1">
                 <option value="all">Any age</option>
@@ -1812,7 +1056,7 @@ export function SourcingOutbox() {
                 <thead className="bg-gray-100 border-b border-gray-300 sticky top-0 z-10">
                   <tr>
                     {table.visibleColumns.map(column => (
-                      <th key={column.key} style={table.getCellStyle(column.key)} className="relative px-2 py-1.5 text-left text-[10px] font-bold text-gray-700 uppercase whitespace-nowrap border-r border-gray-300">
+                      <th key={column.key} style={table.getCellStyle(column.key)} className="relative px-2 py-1.5 text-left text-[10px] font-bold text-gray-700 uppercase whitespace-nowrap overflow-hidden text-ellipsis border-r border-gray-300">
                         {column.label}
                         <div className="absolute top-0 right-0 w-1 h-full cursor-col-resize hover:bg-blue-400" onMouseDown={event => table.startResize(column.key, event)} />
                       </th>
@@ -1821,8 +1065,23 @@ export function SourcingOutbox() {
                 </thead>
                 <tbody className="divide-y divide-gray-100">
                   {visibleRows.map(row => {
-                    const route = deriveSourceType(row);
-                    const lastSent = row.last_reminder_sent_at || row.last_sourcing_sent_at;
+                    const route = deriveSourcingRouteSimple(row);
+                    const agingDays = calculateOriginalSourcingAgingDays(row.last_sourcing_sent_at);
+                    const priceStatus = getAnviPriceStatus(row);
+                    const supplierPriceText =
+                      row.supplier_price !== null && row.supplier_price !== undefined && Number(row.supplier_price) > 0
+                        ? `${row.supplier_currency || 'INR'} ${Number(row.supplier_price).toLocaleString('en-US', { maximumFractionDigits: 2 })}`
+                        : '-';
+                    const docParts: string[] = [];
+                    if (row.has_coa_doc) docParts.push('COA ✓');
+                    else if (row.coa_required !== false) docParts.push('COA Pending');
+                    if (row.has_msds_doc) docParts.push('MSDS ✓');
+                    const docStatusText =
+                      row.document_status === 'received'
+                        ? 'Complete'
+                        : row.document_status === 'not_required'
+                          ? 'Not Required'
+                          : docParts.join(' · ') || 'Pending';
                     return (
                       <tr key={row.id} className="hover:bg-gray-50">
                         {table.isVisible('select') && <td style={table.getCellStyle('select')} className="px-2 py-1 border-r border-gray-200">
@@ -1832,72 +1091,34 @@ export function SourcingOutbox() {
                         {table.isVisible('inquiry') && <td style={table.getCellStyle('inquiry')} className="px-2 py-1 text-xs font-medium whitespace-nowrap border-r border-gray-200">
                           <button onClick={() => openInquiry(row.id)} className="text-blue-700 hover:underline">{row.inquiry_number}</button>
                         </td>}
-                        {table.isVisible('aceerp') && <td style={table.getCellStyle('aceerp')} className="px-2 py-1 text-xs text-gray-700 whitespace-nowrap border-r border-gray-200 truncate">{row.aceerp_no || '-'}</td>}
                         {table.isVisible('customer') && <td style={table.getCellStyle('customer')} className="px-2 py-1 text-xs text-gray-700 truncate border-r border-gray-200" title={row.company_name}>{row.company_name}</td>}
                         {table.isVisible('product') && <td style={table.getCellStyle('product')} className="px-2 py-1 text-xs font-medium text-gray-800 truncate border-r border-gray-200" title={row.product_name}>{row.product_name}</td>}
                         {table.isVisible('spec') && <td style={table.getCellStyle('spec')} className="px-2 py-1 text-xs text-gray-500 truncate border-r border-gray-200" title={row.specification || ''}>{row.specification || '-'}</td>}
-                        {table.isVisible('mail_subject') && <td style={table.getCellStyle('mail_subject')} className="px-2 py-1 text-xs text-gray-500 truncate border-r border-gray-200" title={(row.email_subject || row.mail_subject || '')}>{row.email_subject || row.mail_subject || '-'}</td>}
                         {table.isVisible('qty') && <td style={table.getCellStyle('qty')} className="px-2 py-1 text-xs text-gray-600 whitespace-nowrap border-r border-gray-200">{row.quantity || '-'}</td>}
                         {table.isVisible('preferred') && <td style={table.getCellStyle('preferred')} className="px-2 py-1 text-xs text-gray-700 truncate border-r border-gray-200" title={row.supplier_name || ''}>{row.supplier_name || '-'}</td>}
                         {table.isVisible('route') && <td style={table.getCellStyle('route')} className="px-2 py-1 border-r border-gray-200">
-                          <span className={`inline-flex px-1.5 py-0.5 rounded text-[10px] font-medium ${route === 'india' ? 'bg-orange-100 text-orange-700' : route === 'china' ? 'bg-red-100 text-red-700' : 'bg-green-100 text-green-700'}`}>{route || '-'}</span>
+                          <span className={`inline-flex px-1.5 py-0.5 rounded text-[10px] font-medium capitalize ${route === 'india' ? 'bg-orange-100 text-orange-700' : route === 'china' ? 'bg-red-100 text-red-700' : 'bg-green-100 text-green-700'}`}>{route}</span>
                         </td>}
-                        {table.isVisible('status') && (() => {
-                          const op = getOperationalStatus(row as any);
-                          return (
-                            <td style={table.getCellStyle('status')} className="px-2 py-1 text-xs whitespace-nowrap border-r border-gray-200">
-                              <span className={`inline-flex px-1.5 py-0.5 rounded text-[10px] font-semibold border ${op.badgeClass}`}>
-                                {op.label}
-                              </span>
-                            </td>
-                          );
-                        })()}
-                        {table.isVisible('pending') && <td style={table.getCellStyle('pending')} className="px-2 py-1 text-xs text-gray-600 border-r border-gray-200">
-                          {(() => {
-                            const op = getOperationalStatus(row as any);
-                            return (
-                              <div>
-                                <div className="whitespace-nowrap font-medium text-gray-800">{pendingLabel(row)}</div>
-                                {(op.priceBadge || op.coaBadge) && (
-                                  <div className="mt-0.5 flex flex-wrap gap-1">
-                                    {op.priceBadge && (
-                                      <span className={`inline-flex px-1.5 py-0.2 rounded text-[10px] font-medium border ${op.priceBadge.className}`}>
-                                        {op.priceBadge.label}
-                                      </span>
-                                    )}
-                                    {op.coaBadge && (
-                                      <span className={`inline-flex px-1.5 py-0.2 rounded text-[10px] font-medium border ${op.coaBadge.className}`}>
-                                        {op.coaBadge.label}
-                                      </span>
-                                    )}
-                                  </div>
-                                )}
-                                {intelligenceBadges(row).length > 0 && (
-                                  <div className="mt-0.5 flex flex-wrap gap-1">
-                                    {intelligenceBadges(row).map(badge => (
-                                      <span key={badge} className="inline-flex px-1.5 py-0.5 rounded bg-slate-100 text-[10px] text-slate-600">
-                                        {badge}
-                                      </span>
-                                    ))}
-                                  </div>
-                                )}
-                              </div>
-                            );
-                          })()}
+                        {table.isVisible('sentAt') && <td style={table.getCellStyle('sentAt')} className="px-2 py-1 text-xs text-gray-600 whitespace-nowrap border-r border-gray-200">{formatDateTime(row.last_sourcing_sent_at)}</td>}
+                        {table.isVisible('aging') && <td style={table.getCellStyle('aging')} className="px-2 py-1 text-xs font-semibold whitespace-nowrap border-r border-gray-200">
+                          <span className={agingDays > 7 ? 'text-red-600' : agingDays > 3 ? 'text-amber-600' : 'text-emerald-700'}>
+                            {agingDays}d
+                          </span>
                         </td>}
-                        {table.isVisible('aging') && (() => {
-                          const aging = calculateSourcingAging(row as any);
-                          return (
-                            <td style={table.getCellStyle('aging')} className="px-2 py-1 text-xs font-semibold whitespace-nowrap border-r border-gray-200">
-                              <span className={aging.days > 7 ? 'text-red-600' : aging.days > 3 ? 'text-amber-600' : 'text-emerald-700'}>
-                                {aging.formattedAging}
-                              </span>
-                            </td>
-                          );
-                        })()}
-                        {table.isVisible('reminder') && <td style={table.getCellStyle('reminder')} className="px-2 py-1 text-xs text-gray-600 whitespace-nowrap border-r border-gray-200">#{(row.reminder_count ?? 0) + 1}</td>}
-                        {table.isVisible('lastSent') && <td style={table.getCellStyle('lastSent')} className="px-2 py-1 text-xs text-gray-600 whitespace-nowrap border-r border-gray-200">{formatDate(lastSent)}</td>}
-                        {table.isVisible('created') && <td style={table.getCellStyle('created')} className="px-2 py-1 text-xs text-gray-600 whitespace-nowrap border-r border-gray-200">{formatDate(row.created_at)}</td>}
+                        {table.isVisible('reminder') && <td style={table.getCellStyle('reminder')} className="px-2 py-1 text-xs text-gray-700 text-center whitespace-nowrap border-r border-gray-200">{row.reminder_count ?? 0}</td>}
+                        {table.isVisible('lastReminder') && <td style={table.getCellStyle('lastReminder')} className="px-2 py-1 text-xs text-gray-600 whitespace-nowrap border-r border-gray-200">{formatDateTime(row.last_reminder_sent_at)}</td>}
+                        {table.isVisible('supplierPrice') && <td style={table.getCellStyle('supplierPrice')} className="px-2 py-1 text-xs font-mono text-gray-800 whitespace-nowrap border-r border-gray-200">{supplierPriceText}</td>}
+                        {table.isVisible('priceStatus') && <td style={table.getCellStyle('priceStatus')} className="px-2 py-1 text-xs whitespace-nowrap border-r border-gray-200">
+                          <span className={`inline-flex px-1.5 py-0.5 rounded text-[10px] font-semibold border ${priceStatusBadgeClass(priceStatus)}`}>
+                            {priceStatus}
+                          </span>
+                        </td>}
+                        {table.isVisible('docStatus') && <td style={table.getCellStyle('docStatus')} className="px-2 py-1 text-xs text-gray-700 truncate border-r border-gray-200" title={docStatusText}>{docStatusText}</td>}
+                        {table.isVisible('lastResponse') && <td style={table.getCellStyle('lastResponse')} className="px-2 py-1 text-xs text-gray-600 truncate border-r border-gray-200" title={row.last_supplier_response || ''}>
+                          {row.last_supplier_response_at
+                            ? `${formatDateTime(row.last_supplier_response_at)}${row.last_supplier_response ? ` · ${row.last_supplier_response}` : ''}`
+                            : '-'}
+                        </td>}
                         {table.isVisible('actions') && <td style={table.getCellStyle('actions')} className="px-2 py-1 text-xs whitespace-nowrap">
                           <button
                             onClick={() => openSourceModal(row)}
@@ -2050,182 +1271,6 @@ export function SourcingOutbox() {
               </div>
               <div className="overflow-auto p-6 flex-1">
                 <div dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(bodyOverride[fullscreenRoute] ?? previewBodies[fullscreenRoute] ?? '') }} />
-              </div>
-            </div>
-          </div>
-        )}
-
-        {aiReviewRow && (
-          <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
-            <div className="bg-white rounded-lg shadow-xl max-w-2xl w-full overflow-hidden">
-              <div className="px-4 py-3 border-b border-gray-200 flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  {aiReviewRow.aiType === 'Document / Certificate Received' ? <FileText className="w-4 h-4 text-sky-600" /> : <AlertCircle className="w-4 h-4 text-amber-600" />}
-                  <div>
-                    <h2 className="text-sm font-semibold text-gray-900">{aiReviewRow.aiType}</h2>
-                    <p className="text-[11px] text-gray-500">{aiReviewRow.subject}</p>
-                  </div>
-                </div>
-                <button onClick={() => setAiReviewRow(null)} className="p-1 rounded hover:bg-gray-100"><X className="w-4 h-4" /></button>
-              </div>
-              <div className="p-4 space-y-3">
-                <SapRow>
-                  <FloatingField label="Matched Inquiry" span={6} filled={!!aiReviewRow.selectedInquiryId}>
-                    <select name="ai_review_row" aria-label="Ai Review Row"
-                      value={aiReviewRow.selectedInquiryId || ''}
-                      onChange={e => setAiReviewRow(row => row ? { ...row, selectedInquiryId: e.target.value || null } : row)}
-                      className={FLOAT_INPUT}
-                    >
-                      <option value="">Select inquiry</option>
-                      {aiReviewRow.candidates.map(candidate => (
-                        <option key={candidate.id} value={candidate.id}>
-                          {candidate.inquiry_number} · {candidate.product_name} · {candidate.company_name}
-                        </option>
-                      ))}
-                    </select>
-                  </FloatingField>
-                  <FloatingField label="Product" span={6} filled={!!aiReviewDraft.product}>
-                    <input name="ai_review_draft" aria-label="Ai Review Draft"
-                      value={aiReviewDraft.product}
-                      onChange={e => setAiReviewDraft(draft => ({ ...draft, product: e.target.value }))}
-                      className={FLOAT_INPUT}
-                    />
-                  </FloatingField>
-                </SapRow>
-
-                {aiReviewRow.aiType === 'India Office Query / Revert Needed' ? (
-                  <SapRow>
-                    <FloatingField label="Extracted question" span={12} textarea filled={!!aiReviewDraft.question}>
-                      <textarea name="ai_review_draft" aria-label="India query: Need quantity / specification..."
-                        value={aiReviewDraft.question}
-                        onChange={e => setAiReviewDraft(draft => ({ ...draft, question: e.target.value }))}
-                        rows={4}
-                        className={FLOAT_TEXTAREA}
-                        placeholder="India query: Need quantity / specification..."
-                      />
-                    </FloatingField>
-                  </SapRow>
-                ) : (
-                  <SapRow>
-                    <FloatingField label="Document type" span={4} filled={!!aiReviewDraft.documentType}>
-                      <select name="ai_review_draft" aria-label="Ai Review Draft"
-                        value={aiReviewDraft.documentType}
-                        onChange={e => setAiReviewDraft(draft => ({ ...draft, documentType: e.target.value as AiReviewDraft['documentType'] }))}
-                        className={FLOAT_INPUT}
-                      >
-                        {['COA', 'MSDS', 'COC', 'GMP', 'ISO', 'DMF', 'SPEC', 'OTHER'].map(type => <option key={type}>{type}</option>)}
-                      </select>
-                    </FloatingField>
-                    <FloatingField label="Make / Manufacturer" span={4} filled={!!aiReviewDraft.make}>
-                      <input name="ai_review_draft" aria-label="Ai Review Draft"
-                        value={aiReviewDraft.make}
-                        onChange={e => setAiReviewDraft(draft => ({ ...draft, make: e.target.value }))}
-                        className={FLOAT_INPUT}
-                      />
-                    </FloatingField>
-                    <FloatingField label="Rename file" span={4} filled={!!aiReviewDraft.displayFileName}>
-                      <input name="ai_review_draft" aria-label="Ai Review Draft"
-                        value={aiReviewDraft.displayFileName}
-                        onChange={e => setAiReviewDraft(draft => ({ ...draft, displayFileName: e.target.value }))}
-                        className={FLOAT_INPUT}
-                      />
-                    </FloatingField>
-                    <FloatingField label="Attachments" span={12} filled={!!aiReviewDraft.attachmentId}>
-                      <select name="ai_review_draft" aria-label="Ai Review Draft"
-                        value={aiReviewDraft.attachmentId}
-                        onChange={e => {
-                          const att = aiReviewRow.attachments?.find(item => item.attachmentId === e.target.value);
-                          setAiReviewDraft(draft => ({ ...draft, attachmentId: e.target.value, displayFileName: att?.filename || draft.displayFileName }));
-                        }}
-                        className={FLOAT_INPUT}
-                      >
-                        <option value="">No attachment selected</option>
-                        {(aiReviewRow.attachments || []).map(att => (
-                          <option key={att.attachmentId} value={att.attachmentId}>
-                            {att.filename || att.mimeType} {att.size ? `(${Math.round(att.size / 1024)} KB)` : ''}
-                          </option>
-                        ))}
-                      </select>
-                    </FloatingField>
-                  </SapRow>
-                )}
-
-                <SapRow>
-                  <FloatingField label="Note to append" span={12} textarea filled={!!aiReviewDraft.notes}>
-                    <textarea name="ai_review_draft" aria-label="Ai Review Draft"
-                      value={aiReviewDraft.notes}
-                      onChange={e => setAiReviewDraft(draft => ({ ...draft, notes: e.target.value }))}
-                      rows={3}
-                      className={FLOAT_TEXTAREA}
-                    />
-                  </FloatingField>
-                </SapRow>
-
-                <div className="text-[11px] text-gray-500 bg-gray-50 border border-gray-200 rounded px-3 py-2">
-                  Save appends to CRM remarks. For documents, the selected Gmail attachment is downloaded server-side, uploaded to private CRM document storage, and linked to the inquiry.
-                </div>
-              </div>
-              <div className="px-4 py-3 border-t border-gray-200 bg-gray-50 flex items-center justify-end gap-2">
-                <button onClick={() => setAiReviewRow(null)} className="px-3 py-1.5 text-xs border border-gray-200 rounded hover:bg-white">Cancel</button>
-                <button
-                  onClick={saveAiReview}
-                  disabled={aiSaving || !isManager || !aiReviewRow.selectedInquiryId}
-                  className="px-3 py-1.5 text-xs bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-50"
-                >
-                  {aiSaving ? 'Saving...' : 'Confirm & Save'}
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {replyDraft.open && (
-          <div className="fixed inset-0 bg-black/40 z-50 flex items-center justify-center p-4">
-            <div className="bg-white rounded-lg shadow-xl max-w-2xl w-full overflow-hidden">
-              <div className="px-4 py-3 border-b border-gray-200 flex items-center justify-between">
-                <div>
-                  <h2 className="text-sm font-semibold text-gray-900">Send reply email</h2>
-                  <p className="text-[11px] text-gray-500">Simple reply via connected Gmail/fallback. Nothing sends until you click Send.</p>
-                </div>
-                <button onClick={() => setReplyDraft({ open: false, to: '', subject: '', body: '', sending: false })} className="p-1 rounded hover:bg-gray-100">
-                  <X className="w-4 h-4" />
-                </button>
-              </div>
-              <div className="p-4 space-y-3">
-                <label className="block text-xs text-gray-600">
-                  To
-                  <input name="reply_draft" aria-label="Reply Draft"
-                    value={replyDraft.to}
-                    onChange={e => setReplyDraft(current => ({ ...current, to: e.target.value }))}
-                    className="mt-1 w-full border border-gray-300 rounded px-2 py-1 text-xs"
-                  />
-                </label>
-                <label className="block text-xs text-gray-600">
-                  Subject
-                  <input name="reply_draft" aria-label="Reply Draft"
-                    value={replyDraft.subject}
-                    onChange={e => setReplyDraft(current => ({ ...current, subject: e.target.value }))}
-                    className="mt-1 w-full border border-gray-300 rounded px-2 py-1 text-xs"
-                  />
-                </label>
-                <label className="block text-xs text-gray-600">
-                  Body
-                  <textarea name="reply_draft" aria-label="Reply Draft"
-                    value={replyDraft.body}
-                    onChange={e => setReplyDraft(current => ({ ...current, body: e.target.value }))}
-                    rows={10}
-                    className="mt-1 w-full border border-gray-300 rounded px-2 py-1 text-xs min-h-[180px]"
-                  />
-                </label>
-              </div>
-              <div className="px-4 py-3 border-t border-gray-200 bg-gray-50 flex items-center justify-end gap-2">
-                <button onClick={() => setReplyDraft({ open: false, to: '', subject: '', body: '', sending: false })} className="px-3 py-1.5 text-xs border border-gray-200 rounded hover:bg-white">
-                  Cancel
-                </button>
-                <button onClick={sendReply} disabled={replyDraft.sending}
-                  className="px-3 py-1.5 text-xs bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-50">
-                  {replyDraft.sending ? 'Sending...' : 'Send'}
-                </button>
               </div>
             </div>
           </div>

@@ -313,7 +313,8 @@ function applyStatusFilter(query: any, statusFilter: string) {
       return query
         .not('pipeline_status', 'in', '(won,lost)')
         .eq('price_ready', true)
-        .is('quote_sent_at', null);
+        .is('quote_sent_at', null)
+        .or('quote_status.is.null,quote_status.eq.not_sent');
     case 'quote_sent':
     case 'waiting_customer':
       return query

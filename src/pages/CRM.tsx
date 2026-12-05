@@ -212,8 +212,16 @@ export function CRM() {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, []);
 
-  // Handle external deep-link navigation (e.g. from Pricing Worksheet or Global Search)
+  // Handle external deep-link navigation (e.g. from Pricing Worksheet, Pricing Overview, or Global Search)
   useEffect(() => {
+    const requestedTab = navigationData?.crmTab;
+    if (requestedTab === 'inquiries' || navigationData?.crmInquiryFilter) {
+      setActiveTab('inquiries');
+      if (!navigationData?.crmInquiryFilter && !navigationData?.crmDatePreset) {
+        clearNavigationData();
+      }
+      return;
+    }
     const targetId = navigationData?.crmInquiryId;
     if (!targetId || typeof targetId !== 'string' || inquiries.length === 0) return;
     const target = inquiries.find((inquiry) => inquiry.id === targetId);

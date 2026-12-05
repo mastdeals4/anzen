@@ -46,9 +46,11 @@ export const DEFAULT_INDIA_TO = [
   'devansh@shubham.co.in',
 ];
 
+export const DEFAULT_INDIA_BCC = ['sales@avira.co.id'];
+
 function emptyRecipients(route: EmailRecipientRoute): RouteRecipients {
   if (route === 'india') {
-    return { route: 'india', to: [...DEFAULT_INDIA_TO], cc: [], bcc: [] };
+    return { route: 'india', to: [...DEFAULT_INDIA_TO], cc: [], bcc: [...DEFAULT_INDIA_BCC] };
   }
   return { route, to: [], cc: [], bcc: [] };
 }

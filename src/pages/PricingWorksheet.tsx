@@ -134,6 +134,9 @@ export interface InquiryPricingOptionItem {
   origin?: string;
   remark?: string;
   availability?: 'available' | 'partial' | 'na';
+  source_channel?: string;
+  submitted_by_email?: string | null;
+  submitted_at?: string | null;
 }
 
 export interface UnifiedPricingRow {
@@ -1074,6 +1077,9 @@ export function PricingWorksheet() {
             specification: opt.specification || inq.specification || '',
             remark: opt.remark || '',
             availability: (opt.availability as any) || 'available',
+            source_channel: opt.source_channel || 'manual',
+            submitted_by_email: opt.submitted_by_email || null,
+            submitted_at: opt.submitted_at || null,
           };
         });
 
@@ -4080,6 +4086,11 @@ export function PricingWorksheet() {
                                                 }`}
                                               >
                                                 Option {optLetter}: {opt.offered_make || 'Unknown'} • {opt.source_currency || 'INR'} {Number(opt.source_price || 0).toLocaleString()}
+                                                {opt.source_channel === 'supplier_sheet' && (
+                                                  <span className={`ml-1.5 px-1.5 py-0.2 rounded text-[10px] font-semibold ${isCurrent ? 'bg-blue-800 text-blue-100' : 'bg-emerald-100 text-emerald-800'}`}>
+                                                    Supplier Sheet{opt.submitted_at ? ` · ${new Date(opt.submitted_at).toLocaleDateString('en-GB', { day: '2-digit', month: 'short' })}` : ''}
+                                                  </span>
+                                                )}
                                                 {opt.selling_price ? ` → Quote: $${Number(opt.selling_price).toFixed(2)}` : ''}
                                                 {isCurrent ? ' ✓ Active' : ''}
                                               </button>

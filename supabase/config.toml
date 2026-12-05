@@ -425,6 +425,12 @@ verify_jwt = true
 [functions.sapj-gmail-agent]
 verify_jwt = false
 
+[functions.daily-sourcing-reminder]
+verify_jwt = false
+
+[functions.supplier-rfq-api]
+verify_jwt = false
+
 [edge_runtime]
 enabled = true
 # Supported request policies: `oneshot`, `per_worker`.

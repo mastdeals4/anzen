@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
-import { Mail, Save, X, AlertCircle, CheckCircle2, Lock, Plus, Pencil, Trash2 } from 'lucide-react';
+import { Mail, Save, X, AlertCircle, CheckCircle2, Lock, Plus, Pencil, Trash2, KeyRound, Copy, RefreshCw, ShieldOff } from 'lucide-react';
+import { supabase } from '../../../lib/supabase';
 import { useAuth } from '../../../contexts/AuthContext';
 import {
   DEFAULT_SENDER_DISPLAY_NAMES,
@@ -151,6 +152,17 @@ function EmailChipInput({
 export function CrmEmailRecipientSettings() {
   const { profile } = useAuth();
   const canEdit = profile?.role === 'admin' || profile?.role === 'manager';
+  const isAdmin = profile?.role === 'admin' || profile?.id === '1075a773-bb55-4296-bc71-af2eab9a0780';
+
+  const [supplierLinkUrl, setSupplierLinkUrl] = useState<string | null>(null);
+  const [supplierTokenMeta, setSupplierTokenMeta] = useState<{
+    token_prefix?: string;
+    expires_at?: string | null;
+    last_used_at?: string | null;
+  } | null>(null);
+  const [supplierExpiryDays, setSupplierExpiryDays] = useState<string>('');
+  const [supplierLinkBusy, setSupplierLinkBusy] = useState(false);
+  const [supplierLinkCopied, setSupplierLinkCopied] = useState(false);
 
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -185,6 +197,52 @@ export function CrmEmailRecipientSettings() {
       active = false;
     };
   }, []);
+
+  const callSupplierTokenAdmin = async (action: 'admin_status' | 'admin_generate' | 'admin_revoke') => {
+    const { data: sessionData } = await supabase.auth.getSession();
+    const jwt = sessionData.session?.access_token;
+    if (!jwt) return;
+    setSupplierLinkBusy(true);
+    try {
+      const base = (import.meta.env.VITE_SUPABASE_URL || '').replace(/\/+$/, '');
+      const resp = await fetch(`${base}/functions/v1/supplier-rfq-api`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${jwt}`,
+        },
+        body: JSON.stringify({
+          action,
+          expiresInDays: supplierExpiryDays ? Number(supplierExpiryDays) : null,
+        }),
+      });
+      const json = await resp.json().catch(() => ({}));
+      if (resp.ok && json?.success) {
+        if (action === 'admin_revoke') {
+          setSupplierLinkUrl(null);
+          setSupplierTokenMeta(null);
+          setStatusMessage({ type: 'success', text: 'India Supplier RFQ link revoked.' });
+        } else {
+          setSupplierLinkUrl(json.permanentUrl || null);
+          setSupplierTokenMeta(json.tokenMeta || null);
+          if (action === 'admin_generate') {
+            setStatusMessage({ type: 'success', text: 'New permanent India Supplier RFQ link generated.' });
+          }
+        }
+      } else if (action !== 'admin_status') {
+        setStatusMessage({ type: 'error', text: json?.error || 'Failed to update supplier link.' });
+      }
+    } finally {
+      setSupplierLinkBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (isAdmin) {
+      void callSupplierTokenAdmin('admin_status');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isAdmin]);
 
   const handleSave = async () => {
     if (!canEdit) return;
@@ -558,6 +616,87 @@ export function CrmEmailRecipientSettings() {
             </div>
           )}
         </div>
+
+        {isAdmin && (
+          <div className="border border-gray-200 rounded-md p-3 bg-gray-50/40 space-y-2.5">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-1.5">
+                <KeyRound className="w-3.5 h-3.5 text-blue-600" />
+                <span className="text-xs font-semibold text-gray-800">
+                  India Supplier Live RFQ Sheet — Permanent Access Link
+                </span>
+                <span className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${supplierLinkUrl ? 'bg-emerald-100 text-emerald-800' : 'bg-gray-200 text-gray-700'}`}>
+                  {supplierLinkUrl ? 'Active' : 'No Active Link'}
+                </span>
+              </div>
+              {supplierTokenMeta?.last_used_at && (
+                <span className="text-[11px] text-gray-500">
+                  Last opened: {new Date(supplierTokenMeta.last_used_at).toLocaleString('en-GB', { timeZone: 'Asia/Jakarta' })}
+                </span>
+              )}
+            </div>
+
+            <p className="text-[11px] text-gray-500">
+              One permanent tokenized link for the India team (no OTP or password required). Only a SHA-256 hash is stored in the database; revoking immediately blocks the old link.
+            </p>
+
+            {supplierLinkUrl && (
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  readOnly
+                  value={supplierLinkUrl}
+                  aria-label="Permanent India Supplier RFQ Link"
+                  className="flex-1 px-2.5 py-1.5 text-xs font-mono bg-white border border-gray-300 rounded text-gray-700"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard.writeText(supplierLinkUrl);
+                    setSupplierLinkCopied(true);
+                    setTimeout(() => setSupplierLinkCopied(false), 2000);
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs border border-gray-300 rounded bg-white hover:bg-gray-50 text-gray-700"
+                >
+                  <Copy className="w-3.5 h-3.5" />
+                  <span>{supplierLinkCopied ? 'Copied' : 'Copy'}</span>
+                </button>
+              </div>
+            )}
+
+            <div className="flex items-center gap-2 flex-wrap">
+              <input
+                type="number"
+                min="1"
+                value={supplierExpiryDays}
+                onChange={(e) => setSupplierExpiryDays(e.target.value)}
+                placeholder="Optional expiry (days)"
+                aria-label="Token expiry in days"
+                className="w-40 px-2.5 py-1 text-xs bg-white border border-gray-300 rounded"
+              />
+              <button
+                type="button"
+                disabled={supplierLinkBusy}
+                onClick={() => void callSupplierTokenAdmin('admin_generate')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium bg-blue-600 hover:bg-blue-700 text-white rounded disabled:opacity-50"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${supplierLinkBusy ? 'animate-spin' : ''}`} />
+                <span>{supplierLinkUrl ? 'Regenerate Link' : 'Generate Permanent Link'}</span>
+              </button>
+              {supplierLinkUrl && (
+                <button
+                  type="button"
+                  disabled={supplierLinkBusy}
+                  onClick={() => void callSupplierTokenAdmin('admin_revoke')}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-rose-300 text-rose-700 bg-white hover:bg-rose-50 rounded disabled:opacity-50"
+                >
+                  <ShieldOff className="w-3.5 h-3.5" />
+                  <span>Revoke Link</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

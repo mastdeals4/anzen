@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
+import { useNavigation } from '../../../contexts/NavigationContext';
 import { supabase } from '../../../lib/supabase';
 import { showToast } from '../../ToastNotification';
 import { CrmInquiryDrawer } from './CrmInquiryDrawer';
@@ -112,6 +113,7 @@ export function CrmInquiriesWorkspace({
   initialInquiryId,
 }: Props) {
   const [searchParams, setSearchParams] = useSearchParams();
+  const { navigationData, clearNavigationData } = useNavigation();
   const urlFilter = searchParams.get('filter')?.toLowerCase() ?? null;
   const initialFilter: InquiryFilter = (urlFilter ? normalizeCrmStatusFilter(urlFilter) : 'all') as InquiryFilter;
 
@@ -183,6 +185,21 @@ export function CrmInquiriesWorkspace({
   } = useCrmInquiries();
 
   const loadInquiries = () => refreshInquiries({ force: true });
+
+  // Apply external filter/date preset passed from Pricing Overview (e.g. Ready for Sales)
+  useEffect(() => {
+    const extFilter = navigationData?.crmInquiryFilter;
+    const extDatePreset = navigationData?.crmDatePreset;
+    if (!extFilter && !extDatePreset) return;
+    if (typeof extFilter === 'string' && extFilter.trim()) {
+      setQuickFilter(normalizeCrmStatusFilter(extFilter) as InquiryFilter);
+    }
+    if (typeof extDatePreset === 'string' && extDatePreset.trim()) {
+      setDatePreset(extDatePreset as any);
+    }
+    setPage(1);
+    clearNavigationData();
+  }, [clearNavigationData, navigationData, setDatePreset, setPage]);
 
   // Drawer state
   const [selectedInquiry, setSelectedInquiry] = useState<InquiryRow | null>(null);

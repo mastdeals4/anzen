@@ -384,9 +384,76 @@ function stripGrade(name: string): string {
 function productsMatch(a: string, b: string): { exact: boolean; fuzzy: boolean } {
   const na = normalizeProduct(a);
   const nb = normalizeProduct(b);
-  const exact = na === nb;
-  const fuzzy = !exact && (stripGrade(na) === stripGrade(nb) || (na.length > 3 && nb.includes(na)) || (nb.length > 3 && na.includes(nb)));
+  const ca = na.replace(/\s+/g, "");
+  const cb = nb.replace(/\s+/g, "");
+  const sa = stripGrade(na);
+  const sb = stripGrade(nb);
+  const sca = sa.replace(/\s+/g, "");
+  const scb = sb.replace(/\s+/g, "");
+  const exact = (na.length > 0 && na === nb) || (ca.length > 0 && ca === cb);
+  const fuzzy =
+    !exact &&
+    ((sa.length > 0 && sa === sb) ||
+      (sca.length > 0 && sca === scb) ||
+      (na.length > 3 && nb.includes(na)) ||
+      (nb.length > 3 && na.includes(nb)) ||
+      (ca.length > 3 && cb.includes(ca)) ||
+      (cb.length > 3 && ca.includes(cb)));
   return { exact, fuzzy };
+}
+
+function findMatchingPricingRowForDocument(
+  doc: { filename: string; matchedProduct?: string | null },
+  pricingRows: any[]
+): any | null {
+  if (!pricingRows || pricingRows.length === 0) return null;
+  const fLower = (doc.filename || "").toLowerCase();
+  const fCompact = fLower.replace(/[^a-z0-9]/g, "");
+
+  // 1. Direct match via LLM-provided matchedProduct
+  if (doc.matchedProduct) {
+    const byMatched = pricingRows.find((pr: any) => {
+      const m = productsMatch(pr.product_name || "", doc.matchedProduct || "");
+      return m.exact || m.fuzzy;
+    });
+    if (byMatched) return byMatched;
+  }
+
+  // 2. Score each pricing row using filename tokens + common chemical/salt aliases
+  let bestRow: any = null;
+  let bestScore = 0;
+  for (const pr of pricingRows) {
+    const pName = (pr.product_name || "").toLowerCase();
+    const pCompact = pName.replace(/[^a-z0-9]/g, "");
+    let score = 0;
+
+    const pWords = pName.split(/[^a-z0-9]+/).filter((w: string) => w.length >= 3);
+    for (const w of pWords) {
+      if (fLower.includes(w)) score += 2;
+    }
+    const mkWords = (pr.offered_make || "").toLowerCase().split(/[^a-z0-9]+/).filter((w: string) => w.length >= 3);
+    for (const w of mkWords) {
+      if (fLower.includes(w)) score += 1;
+    }
+
+    // Phosphate / hydrate chemical aliases (e.g. MSPM = Monobasic Sodium PO4.H2O, DSP Heptahydrate = Dibasic Sodium PO4.7H2O)
+    const isMonobasic = pName.includes("monobasic") || pName.includes("monosodium");
+    const isDibasic = pName.includes("dibasic") || pName.includes("disodium");
+    if (isMonobasic && (fCompact.includes("mspm") || fLower.includes("monobasic") || fLower.includes("monosodium") || fLower.includes("monohydrate"))) {
+      score += 5;
+    }
+    if (isDibasic && (fCompact.includes("dsp") || fLower.includes("dibasic") || fLower.includes("disodium") || fLower.includes("heptahydrate"))) {
+      score += 5;
+    }
+    if (pCompact.includes("7h2o") && fLower.includes("heptahydrate")) score += 4;
+    if ((pCompact.includes("h2o") && !pCompact.includes("7h2o")) && (fCompact.includes("mspm") || fLower.includes("monohydrate"))) score += 3;
+
+    if (score > bestScore) {
+      bestScore = score;
+      bestRow = pr;
+    }
+  }
+  return bestScore > 0 ? bestRow : null;
 }
 
 // ── MATCHING ENGINE: ACE ERP -> THREAD -> IN-REPLY-TO -> INQUIRY -> PRODUCT ──
@@ -398,8 +465,10 @@ async function matchEmailToInquiry(
     from: string;
     threadId: string | null;
     inReplyTo: string | null;
+    references?: string | null;
     extractedProduct?: string | null;
     extractedMake?: string | null;
+    extractedSpec?: string | null;
     extractedAceErp?: string | null;
     extractedInquiryNum?: string | null;
   }
@@ -443,26 +512,14 @@ async function matchEmailToInquiry(
     }
   };
 
-  // STEP 1: ACE ERP Match (highest precedence)
-  if (aceErp) {
-    const { data: byAce } = await supabase
-      .from("crm_inquiries")
-      .select("id,inquiry_number,aceerp_no,product_name,company_name,supplier_name,specification,email_subject,mail_subject")
-      .ilike("aceerp_no", `%${aceErp}%`)
-      .limit(5);
-    if (byAce && byAce.length > 0) {
-      addCandidates(byAce, 1.0, `ACE ERP exact match (${aceErp})`);
-    }
-  }
-
-  // STEP 2: Gmail Thread ID Match (preserves relationship even if ACE ERP was deleted in reply)
+  // PRIORITY 1: Gmail Thread ID Match (maps thread to ALL linked inquiry records for multi-product RFQs)
   if (email.threadId) {
-    // Check email_thread_map
+    const threadInqIds = new Set<string>();
     const { data: threadMaps } = await supabase
       .from("email_thread_map")
       .select("price_request_id")
       .eq("gmail_thread_id", email.threadId)
-      .limit(5);
+      .limit(50);
 
     if (threadMaps && threadMaps.length > 0) {
       const prIds = threadMaps.map((tm: any) => tm.price_request_id).filter(Boolean);
@@ -471,76 +528,90 @@ async function matchEmailToInquiry(
           .from("price_requests")
           .select("inquiry_id")
           .in("id", prIds);
-        const inqIds = (prInquiries || []).map((p: any) => p.inquiry_id).filter(Boolean);
-        if (inqIds.length > 0) {
-          const { data: inqRows } = await supabase
-            .from("crm_inquiries")
-            .select("id,inquiry_number,aceerp_no,product_name,company_name,supplier_name,specification,email_subject,mail_subject")
-            .in("id", inqIds);
-          if (inqRows) addCandidates(inqRows, 0.95, "Thread mapping (email_thread_map)");
+        for (const p of prInquiries || []) {
+          if (p.inquiry_id) threadInqIds.add(p.inquiry_id);
         }
       }
     }
 
-    // Check email_inquiry_links
     const { data: inqLinks } = await supabase
       .from("email_inquiry_links")
       .select("inquiry_id")
       .eq("gmail_thread_id", email.threadId)
-      .limit(5);
-    if (inqLinks && inqLinks.length > 0) {
-      const linkIds = inqLinks.map((l: any) => l.inquiry_id).filter(Boolean);
-      const { data: inqRows } = await supabase
-        .from("crm_inquiries")
-        .select("id,inquiry_number,aceerp_no,product_name,company_name,supplier_name,specification,email_subject,mail_subject")
-        .in("id", linkIds);
-      if (inqRows) addCandidates(inqRows, 0.95, "Thread linked to inquiry (email_inquiry_links)");
+      .limit(50);
+    for (const l of inqLinks || []) {
+      if (l.inquiry_id) threadInqIds.add(l.inquiry_id);
     }
 
-    // Check crm_email_activities by thread
     const { data: threadActivities } = await supabase
       .from("crm_email_activities")
       .select("inquiry_id")
       .eq("gmail_thread_id", email.threadId)
       .not("inquiry_id", "is", null)
-      .limit(5);
-    if (threadActivities && threadActivities.length > 0) {
-      const tInqIds = threadActivities.map((a: any) => a.inquiry_id).filter(Boolean);
+      .limit(50);
+    for (const a of threadActivities || []) {
+      if (a.inquiry_id) threadInqIds.add(a.inquiry_id);
+    }
+
+    if (threadInqIds.size > 0) {
       const { data: inqRows } = await supabase
         .from("crm_inquiries")
         .select("id,inquiry_number,aceerp_no,product_name,company_name,supplier_name,specification,email_subject,mail_subject")
-        .in("id", tInqIds);
-      if (inqRows) addCandidates(inqRows, 0.95, "Thread linked to inquiry (crm_email_activities)");
+        .in("id", Array.from(threadInqIds));
+      if (inqRows) addCandidates(inqRows, 0.96, "Gmail thread ID matched");
     }
   }
 
-  // STEP 3: In-Reply-To Header Match
-  if (email.inReplyTo) {
+  // PRIORITY 2: In-Reply-To / References Header Match
+  const refMsgIds = new Set<string>();
+  if (email.inReplyTo) refMsgIds.add(email.inReplyTo.trim());
+  if (email.references) {
+    for (const m of email.references.match(/<[^>]+>/g) || []) {
+      refMsgIds.add(m.trim());
+    }
+    for (const token of email.references.split(/\s+/)) {
+      if (token.trim()) refMsgIds.add(token.trim());
+    }
+  }
+  if (refMsgIds.size > 0) {
+    const idList = Array.from(refMsgIds).slice(0, 20);
     const { data: parentActivities } = await supabase
       .from("crm_email_activities")
       .select("inquiry_id")
-      .eq("gmail_message_id", email.inReplyTo)
+      .in("gmail_message_id", idList)
       .not("inquiry_id", "is", null)
-      .limit(5);
-    if (parentActivities && parentActivities.length > 0) {
-      const pInqIds = parentActivities.map((a: any) => a.inquiry_id).filter(Boolean);
+      .limit(50);
+    const pInqIds = Array.from(new Set((parentActivities || []).map((a: any) => a.inquiry_id).filter(Boolean)));
+    if (pInqIds.length > 0) {
       const { data: inqRows } = await supabase
         .from("crm_inquiries")
         .select("id,inquiry_number,aceerp_no,product_name,company_name,supplier_name,specification,email_subject,mail_subject")
         .in("id", pInqIds);
-      if (inqRows) addCandidates(inqRows, 0.92, "In-Reply-To parent message matched");
+      if (inqRows) addCandidates(inqRows, 0.94, "In-Reply-To / References header matched");
     }
   }
 
-  // STEP 4: Inquiry or Price Request Number Match
+  // PRIORITY 3: Exact ACE ERP, Inquiry Number, or Price Request Number Match
+  if (aceErp) {
+    const { data: byAce } = await supabase
+      .from("crm_inquiries")
+      .select("id,inquiry_number,aceerp_no,product_name,company_name,supplier_name,specification,email_subject,mail_subject")
+      .ilike("aceerp_no", aceErp)
+      .limit(20);
+    if (byAce && byAce.length > 0) {
+      addCandidates(byAce, 0.95, `ACE ERP exact match (${aceErp})`);
+    }
+  }
+
   if (inqNum) {
+    const baseInqNum = inqNum.replace(/\.\d+$/, "");
     const { data: byInq } = await supabase
       .from("crm_inquiries")
       .select("id,inquiry_number,aceerp_no,product_name,company_name,supplier_name,specification,email_subject,mail_subject")
-      .eq("inquiry_number", inqNum)
-      .limit(5);
+      .or(`inquiry_number.eq.${baseInqNum},inquiry_number.ilike.${baseInqNum}.%`)
+      .limit(30);
     if (byInq && byInq.length > 0) {
-      addCandidates(byInq, 0.90, `Inquiry number exact (${inqNum})`);
+      addCandidates(byInq, 0.93, `Inquiry number matched (${inqNum})`);
     }
   }
 
@@ -549,35 +620,46 @@ async function matchEmailToInquiry(
       .from("price_requests")
       .select("inquiry_id")
       .eq("price_request_number", prNum)
-      .limit(5);
+      .limit(20);
     if (byPr && byPr.length > 0) {
       const prInqIds = byPr.map((p: any) => p.inquiry_id).filter(Boolean);
       const { data: inqRows } = await supabase
         .from("crm_inquiries")
         .select("id,inquiry_number,aceerp_no,product_name,company_name,supplier_name,specification,email_subject,mail_subject")
         .in("id", prInqIds);
-      if (inqRows) addCandidates(inqRows, 0.90, `Price request number exact (${prNum})`);
+      if (inqRows) addCandidates(inqRows, 0.92, `Price request number exact (${prNum})`);
     }
   }
 
-  // STEP 4B: Original Customer / RFQ Subject Match (stripping Re:/Fwd: prefixes)
+  // PRIORITY 4: Exact Normalized Subject Matching against previously sent RFQ email subjects & inquiry subjects
   const normalizeSubj = (s: string | null | undefined): string => {
     let out = (s || "").trim().toLowerCase().replace(/\s+/g, " ");
-    while (/^(re|fw|fwd)\s*:\s*/i.test(out)) {
-      out = out.replace(/^(re|fw|fwd)\s*:\s*/i, "").trim();
+    while (/^(re|fw|fwd|aw|sv|vs)\s*:\s*/i.test(out)) {
+      out = out.replace(/^(re|fw|fwd|aw|sv|vs)\s*:\s*/i, "").trim();
     }
-    return out;
+    return out.replace(/[\s\-–—_]+$/g, "").trim();
   };
   const cleanIncomingSubject = normalizeSubj(email.subject);
   if (cleanIncomingSubject.length >= 4) {
     const safeTerm = cleanIncomingSubject.replace(/[%_,()]/g, " ").trim().slice(0, 80);
     if (safeTerm.length >= 4) {
-      const { data: subjRows } = await supabase
-        .from("crm_inquiries")
-        .select("id,inquiry_number,aceerp_no,product_name,company_name,supplier_name,specification,email_subject,mail_subject")
-        .or(`mail_subject.ilike.%${safeTerm}%,email_subject.ilike.%${safeTerm}%`)
-        .order("created_at", { ascending: false })
-        .limit(10);
+      const [{ data: subjRows }, { data: rfqActs }] = await Promise.all([
+        supabase
+          .from("crm_inquiries")
+          .select("id,inquiry_number,aceerp_no,product_name,company_name,supplier_name,specification,email_subject,mail_subject")
+          .or(`mail_subject.ilike.%${safeTerm}%,email_subject.ilike.%${safeTerm}%`)
+          .order("created_at", { ascending: false })
+          .limit(50),
+        supabase
+          .from("crm_email_activities")
+          .select("inquiry_id,subject")
+          .eq("direction", "outbound")
+          .not("inquiry_id", "is", null)
+          .ilike("subject", `%${safeTerm}%`)
+          .order("created_at", { ascending: false })
+          .limit(50),
+      ]);
+
       if (subjRows && subjRows.length > 0) {
         const exactSubjMatches = subjRows.filter(
           (r: any) =>
@@ -585,17 +667,59 @@ async function matchEmailToInquiry(
             normalizeSubj(r.email_subject) === cleanIncomingSubject
         );
         if (exactSubjMatches.length > 0) {
-          // Single match -> auto-link (0.92 >= 0.85 with no second candidate).
-          // Multiple inquiries with same subject -> equal 0.92 score triggers needsManualLink=true so Kunal chooses.
-          addCandidates(exactSubjMatches, 0.92, "Original inquiry subject match");
+          addCandidates(exactSubjMatches, 0.90, "Exact normalized inquiry subject match");
+        }
+      }
+
+      const rfqMatchedInqIds = Array.from(
+        new Set(
+          (rfqActs || [])
+            .filter((a: any) => normalizeSubj(a.subject) === cleanIncomingSubject)
+            .map((a: any) => a.inquiry_id)
+            .filter(Boolean)
+        )
+      );
+      if (rfqMatchedInqIds.length > 0) {
+        const { data: rfqInqRows } = await supabase
+          .from("crm_inquiries")
+          .select("id,inquiry_number,aceerp_no,product_name,company_name,supplier_name,specification,email_subject,mail_subject")
+          .in("id", rfqMatchedInqIds);
+        if (rfqInqRows) {
+          addCandidates(rfqInqRows, 0.91, "Previously sent RFQ subject exact match");
         }
       }
     }
   }
 
-  // STEP 5: Product Name & Make Matching (Contextual Search)
-  const targetProduct = email.extractedProduct || "";
-  if (targetProduct && targetProduct.trim().length > 2) {
+  // PRIORITY 5: Product, Specification, and Supplier/Make Supporting Evidence
+  // Never match solely by customer name. If strong candidates exist from Priorities 1-4, boost matching product/spec/make;
+  // otherwise search by product as low-confidence supporting evidence requiring Kunal review.
+  const targetProduct = (email.extractedProduct || "").trim();
+  const targetSpec = (email.extractedSpec || "").trim().toLowerCase();
+  const targetMake = (email.extractedMake || "").trim().toLowerCase();
+
+  if (candidateMap.size > 0) {
+    for (const c of candidateMap.values()) {
+      if (targetProduct && c.product_name) {
+        const pm = productsMatch(c.product_name, targetProduct);
+        if (pm.exact) {
+          c.score = Math.min(1.0, c.score + 0.04);
+          if (!c.reasons.includes("Product exact match")) c.reasons.push("Product exact match");
+        } else if (pm.fuzzy) {
+          c.score = Math.min(1.0, c.score + 0.02);
+          if (!c.reasons.includes("Product fuzzy match")) c.reasons.push("Product fuzzy match");
+        }
+      }
+      if (targetSpec && c.specification && c.specification.toLowerCase().includes(targetSpec)) {
+        c.score = Math.min(1.0, c.score + 0.02);
+        if (!c.reasons.includes("Specification match")) c.reasons.push("Specification match");
+      }
+      if (targetMake && c.supplier_name && c.supplier_name.toLowerCase().includes(targetMake)) {
+        c.score = Math.min(1.0, c.score + 0.02);
+        if (!c.reasons.includes("Supplier/make match")) c.reasons.push("Supplier/make match");
+      }
+    }
+  } else if (targetProduct.length > 2) {
     const term = targetProduct.split(/\s+/).slice(0, 3).join(" ");
     const { data: productMatches } = await supabase
       .from("crm_inquiries")
@@ -603,32 +727,55 @@ async function matchEmailToInquiry(
       .ilike("product_name", `%${term}%`)
       .in("pipeline_status", ["new", "in_progress", "follow_up"])
       .order("created_at", { ascending: false })
-      .limit(10);
+      .limit(15);
 
     if (productMatches) {
       for (const row of productMatches) {
         const pm = productsMatch(row.product_name, targetProduct);
-        let score = 0.5;
-        const reasons: string[] = [];
-
-        if (pm.exact) {
-          score = 0.85;
-          reasons.push("Product name exact match");
-        } else if (pm.fuzzy) {
-          score = 0.70;
-          reasons.push("Product name fuzzy match");
-        } else {
-          score = 0.50;
-          reasons.push("Product keyword overlap");
+        let score = pm.exact ? 0.78 : pm.fuzzy ? 0.68 : 0.50;
+        const reasons: string[] = [pm.exact ? "Product name exact match (review)" : pm.fuzzy ? "Product name fuzzy match (review)" : "Product keyword overlap"];
+        if (targetSpec && row.specification && row.specification.toLowerCase().includes(targetSpec)) {
+          score += 0.02;
+          reasons.push("Specification match");
         }
-
-        // Supplier / make match boost
-        if (email.extractedMake && row.supplier_name && row.supplier_name.toLowerCase().includes(email.extractedMake.toLowerCase())) {
-          score += 0.08;
+        if (targetMake && row.supplier_name && row.supplier_name.toLowerCase().includes(targetMake)) {
+          score += 0.02;
           reasons.push("Supplier/make match");
         }
+        addCandidates([row], Math.min(score, 0.82), reasons.join(", "));
+      }
+    }
+  }
 
-        addCandidates([row], Math.min(score, 0.89), reasons.join(", "));
+  // Expand multi-product sibling inquiries (e.g. INQ-26-0145.2 -> INQ-26-0145.1, .2, .3)
+  const baseNumbersToExpand = Array.from(
+    new Set(
+      Array.from(candidateMap.values())
+        .map((c) => String(c.inquiry_number || "").match(/^(INQ-\d{2}-\d{4})\.\d+$/i)?.[1]?.toUpperCase())
+        .filter((b): b is string => Boolean(b))
+    )
+  ).slice(0, 5);
+
+  for (const baseNum of baseNumbersToExpand) {
+    const { data: siblings } = await supabase
+      .from("crm_inquiries")
+      .select("id,inquiry_number,aceerp_no,product_name,company_name,supplier_name,specification,email_subject,mail_subject")
+      .ilike("inquiry_number", `${baseNum}.%`)
+      .limit(30);
+    if (siblings && siblings.length > 0) {
+      addCandidates(siblings, 0.88, `Multi-product sibling (${baseNum})`);
+    }
+  }
+
+  // Tie-breaker boost when extractedProduct matches a candidate's product_name
+  if (email.extractedProduct) {
+    for (const c of candidateMap.values()) {
+      const pm = productsMatch(c.product_name || "", email.extractedProduct);
+      if (pm.exact) {
+        c.score = Math.min(0.99, c.score + 0.03);
+        if (!c.reasons.includes("Product name matched")) c.reasons.push("Product name matched");
+      } else if (pm.fuzzy) {
+        c.score = Math.min(0.98, c.score + 0.015);
       }
     }
   }
@@ -638,11 +785,12 @@ async function matchEmailToInquiry(
   const secondCandidate = candidateList[1] || null;
 
   // Confidence decision:
-  // Score >= 0.85 AND clear winner (gap >= 0.15) -> HIGH confidence auto-match
-  const isHighConfidence = topCandidate && topCandidate.score >= 0.85 && (!secondCandidate || (topCandidate.score - secondCandidate.score >= 0.15));
+  // Score >= 0.85 AND clear winner (gap >= 0.03 when single product or >= 0.15 when same-score ambiguity) -> HIGH confidence auto-match
+  const hasTieAtTop = Boolean(secondCandidate && Math.abs(topCandidate.score - secondCandidate.score) < 0.02);
+  const isHighConfidence = Boolean(topCandidate && topCandidate.score >= 0.85 && !hasTieAtTop);
 
   return {
-    candidates: candidateList.slice(0, 5),
+    candidates: candidateList.slice(0, 25),
     suggestedInquiryId: topCandidate ? topCandidate.id : null,
     matchedInquiryNumber: topCandidate ? topCandidate.inquiry_number : inqNum,
     aceerpNo: topCandidate?.aceerp_no || aceErp || null,
@@ -775,13 +923,44 @@ Return STRICT JSON:
   ]
 }`;
 
+  const splitLatestAndQuoted = (rawBody: string): { latest: string; quoted: string } => {
+    const text = (rawBody || "").replace(/\r\n/g, "\n");
+    const markers = [
+      /\nOn\s.+?wrote:\s*\n/i,
+      /\n-{2,}\s*Original Message\s*-{2,}/i,
+      /\nFrom:\s.+\n(?:Sent|Date):/i,
+      /\n_{5,}\s*\n/,
+    ];
+    let splitIdx = -1;
+    for (const re of markers) {
+      const m = text.match(re);
+      if (m && typeof m.index === "number" && (splitIdx === -1 || m.index < splitIdx)) {
+        splitIdx = m.index;
+      }
+    }
+    if (splitIdx > 20) {
+      return {
+        latest: text.slice(0, splitIdx).trim(),
+        quoted: text.slice(splitIdx).trim(),
+      };
+    }
+    const nonQuotedLines = text.split("\n").filter((l) => !l.trimStart().startsWith(">")).join("\n").trim();
+    return {
+      latest: nonQuotedLines || text.trim(),
+      quoted: "",
+    };
+  };
+
+  const { latest: latestEmailBody, quoted: quotedThreadContext } = splitLatestAndQuoted(email.body);
+
   const userPrompt = `SUBJECT: ${email.subject}
 FROM: ${email.from}
 DATE: ${email.date}
 ATTACHMENTS: ${JSON.stringify(email.attachments.map(a => ({ name: a.filename, type: a.mimeType, size: a.size })))}
 
-EMAIL BODY:
-${email.body.slice(0, 10000)}
+LATEST EMAIL CONTENT (extract supplier prices, makes, availability, lead times, and remarks ONLY from this section):
+${latestEmailBody.slice(0, 8000)}
+${quotedThreadContext ? `\nQUOTED THREAD CONTEXT (use ONLY to identify inquiry/ACE ERP/product references if omitted above; DO NOT extract old prices from here):\n${quotedThreadContext.slice(0, 2500)}` : ""}
 
 Analyze and return JSON.`;
 
@@ -999,7 +1178,22 @@ Deno.serve(async (req: Request) => {
       reviewLimit?: number;
       pageToken?: string;
       query?: string;
+      syncVaultSecret?: boolean;
     };
+
+    if (body.syncVaultSecret === true) {
+      if (!expectedAgentSecret) {
+        return json({ success: false, error: "AGENT_SECRET is not configured on Edge Runtime." }, 500);
+      }
+      const { error: syncErr } = await adminClient.rpc("sync_cron_vault_secret", {
+        p_name: "sapj_agent_secret",
+        p_secret: expectedAgentSecret,
+      });
+      if (syncErr) {
+        return json({ success: false, error: syncErr.message }, 500);
+      }
+      return json({ success: true, synced: "sapj_agent_secret" });
+    }
 
     const maxMessages = Math.min(Math.max(Number(body.maxMessages) || 25, 1), 100);
     const forceReprocess = body.forceReprocess === true;
@@ -1601,6 +1795,7 @@ Deno.serve(async (req: Request) => {
           const toHeader = getHeader(headers, "to") || "";
           const dateStr = getHeader(headers, "date") || (msgData.internalDate ? new Date(Number(msgData.internalDate)).toISOString() : new Date().toISOString());
           const inReplyTo = getHeader(headers, "in-reply-to") || null;
+          const referencesHeader = getHeader(headers, "references") || null;
           const { body: bodyText, bodyHtml, attachments } = extractPayload(msgData.payload);
 
           // 5. Ensure raw email is mirrored in crm_email_inbox with full headers & HTML (idempotent)
@@ -1785,15 +1980,17 @@ Deno.serve(async (req: Request) => {
             };
           }
 
-          // 8. Match against SAPJ (ACE ERP, Thread, Inquiry, Product)
+          // 8. Match against SAPJ (Thread, In-Reply-To/References, ACE ERP/Inquiry #, Subject, Product/Spec/Make)
           const matchResult = await matchEmailToInquiry(adminClient, {
             subject,
             body: bodyText,
             from,
             threadId: ref.threadId,
             inReplyTo,
+            references: referencesHeader,
             extractedProduct: aiExtracted.product,
             extractedMake: aiExtracted.make,
+            extractedSpec: aiExtracted.pricingRows?.[0]?.specification || null,
             extractedAceErp: aiExtracted.extractedAceErp,
             extractedInquiryNum: aiExtracted.extractedInquiryNum,
           });
@@ -1834,6 +2031,63 @@ Deno.serve(async (req: Request) => {
             const iso = new Date(dateStr).toISOString();
             if (!minDateScanned || iso < minDateScanned) minDateScanned = iso;
             if (!maxDateScanned || iso > maxDateScanned) maxDateScanned = iso;
+          }
+
+          // 9a. Normalize extracted pricingRows & match each row to its exact child inquiry BEFORE document matching
+          const isPriceToken = (val: string | null | undefined): boolean => {
+            const s = (val || "").trim();
+            if (!s) return true;
+            return /^(inr|rs\.?|usd|\$|eur)\s*[\d,]+(?:\.\d+)?\s*(?:\/-|\s*\/\s*(?:kg|g|gm|mt|t|ton|pc|pcs))?$/i.test(s) || /^[\d,]+(?:\.\d+)?\s*\/-$/i.test(s);
+          };
+          const primaryRealProduct =
+            (!isPriceToken(aiExtracted.product) ? aiExtracted.product : null) ||
+            (aiExtracted.pricingRows || []).find((r: any) => !isPriceToken(r.product_name))?.product_name ||
+            matchResult.candidates?.[0]?.product_name ||
+            "";
+          const seenOfferKeys = new Set<string>();
+          const normalizedPricingRows: any[] = [];
+          for (const pRow of aiExtracted.pricingRows || []) {
+            const cleanProd = (!isPriceToken(pRow.product_name) ? pRow.product_name : primaryRealProduct).trim();
+            const cleanMake = (pRow.offered_make || "").trim();
+            const cleanPrice = pRow.source_price != null ? Number(pRow.source_price) : null;
+            const dedupKey = `${cleanProd.toLowerCase()}|${cleanMake.toLowerCase()}|${cleanPrice ?? ""}`;
+            if (seenOfferKeys.has(dedupKey)) continue;
+            seenOfferKeys.add(dedupKey);
+            normalizedPricingRows.push({
+              ...pRow,
+              product_name: cleanProd,
+              offered_make: cleanMake || pRow.offered_make,
+              source_price: cleanPrice,
+            });
+          }
+          aiExtracted.pricingRows = normalizedPricingRows;
+
+          // 9b. Match each pricing row to its exact child inquiry independently
+          let hasAmbiguousProductRow = false;
+          for (const pRow of aiExtracted.pricingRows) {
+            let rowInqId: string | null = null;
+            const exactProdMatches = (matchResult.candidates || []).filter((c: any) =>
+              c.product_name && productsMatch(pRow.product_name, c.product_name).exact
+            );
+            const fuzzyProdMatches = exactProdMatches.length > 0
+              ? exactProdMatches
+              : (matchResult.candidates || []).filter((c: any) =>
+                  c.product_name && productsMatch(pRow.product_name, c.product_name).fuzzy
+                );
+            if (fuzzyProdMatches.length === 1) {
+              const matched = fuzzyProdMatches[0];
+              rowInqId = matched.id;
+              pRow.inquiry_number = matched.inquiry_number || pRow.inquiry_number;
+              pRow.aceerp_no = matched.aceerp_no || pRow.aceerp_no;
+            } else if (fuzzyProdMatches.length > 1) {
+              hasAmbiguousProductRow = true;
+              pRow.ambiguous_candidates = fuzzyProdMatches.map((c: any) => ({
+                id: c.id,
+                inquiry_number: c.inquiry_number,
+                product_name: c.product_name,
+              }));
+            }
+            pRow.matched_inquiry_id = rowInqId;
           }
 
           // 9. Document Real Storage Upload: Fetch attachment bytes from Gmail & store in Supabase crm-documents bucket
@@ -1892,17 +2146,15 @@ Deno.serve(async (req: Request) => {
                         else if (upperFname.includes("EP")) docSpec = "EP";
                         else if (upperFname.includes("IP")) docSpec = "IP";
 
-                        const matchingPRow = (aiExtracted.pricingRows || []).find((pr: any) => {
-                          const pWords = (pr.product_name || "").toLowerCase().split(/\s+/).filter((w: string) => w.length >= 3);
-                          const mkWords = (pr.offered_make || "").toLowerCase().split(/\s+/).filter((w: string) => w.length >= 2);
-                          const fLower = doc.filename.toLowerCase();
-                          return pWords.some((w: string) => fLower.includes(w)) || mkWords.some((w: string) => fLower.includes(w));
-                        });
+                        const matchingPRow = findMatchingPricingRowForDocument(doc, aiExtracted.pricingRows || []);
 
                         if (matchingPRow) {
                           if (matchingPRow.matched_inquiry_id) docTargetInqId = matchingPRow.matched_inquiry_id;
                           docProductName = matchingPRow.product_name || docProductName;
                           if (matchingPRow.offered_make) docMake = matchingPRow.offered_make;
+                          doc.matchedProduct = docProductName;
+                          doc.matchedMake = docMake;
+                          doc.matchConfidence = matchingPRow.matched_inquiry_id ? "HIGH" : "MEDIUM";
                         }
 
                         let docDbSuccess = false;
@@ -2002,68 +2254,11 @@ Deno.serve(async (req: Request) => {
             }
           }
 
-          // 9a. Normalize extracted pricingRows: reject price tokens ("INR 160/-") as product names & deduplicate offers
-          const isPriceToken = (val: string | null | undefined): boolean => {
-            const s = (val || "").trim();
-            if (!s) return true;
-            return /^(inr|rs\.?|usd|\$|eur)\s*[\d,]+(?:\.\d+)?\s*(?:\/-|\s*\/\s*(?:kg|g|gm|mt|t|ton|pc|pcs))?$/i.test(s) || /^[\d,]+(?:\.\d+)?\s*\/-$/i.test(s);
-          };
-          const primaryRealProduct =
-            (!isPriceToken(aiExtracted.product) ? aiExtracted.product : null) ||
-            (aiExtracted.pricingRows || []).find((r: any) => !isPriceToken(r.product_name))?.product_name ||
-            matchResult.candidates?.[0]?.product_name ||
-            "";
-          const seenOfferKeys = new Set<string>();
-          const normalizedPricingRows: any[] = [];
-          for (const pRow of aiExtracted.pricingRows || []) {
-            const cleanProd = (!isPriceToken(pRow.product_name) ? pRow.product_name : primaryRealProduct).trim();
-            const cleanMake = (pRow.offered_make || "").trim();
-            const cleanPrice = pRow.source_price != null ? Number(pRow.source_price) : null;
-            const dedupKey = `${cleanProd.toLowerCase()}|${cleanMake.toLowerCase()}|${cleanPrice ?? ""}`;
-            if (seenOfferKeys.has(dedupKey)) continue;
-            seenOfferKeys.add(dedupKey);
-            normalizedPricingRows.push({
-              ...pRow,
-              product_name: cleanProd,
-              offered_make: cleanMake || pRow.offered_make,
-              source_price: cleanPrice,
-            });
-          }
-          aiExtracted.pricingRows = normalizedPricingRows;
-
-          // 9b. Match each pricing row to inquiry context independently without conflating products
-          for (const pRow of aiExtracted.pricingRows) {
-            let rowInqId: string | null = null;
-            // Check ANY candidate in matchResult.candidates that matches pRow.product_name
-            const candMatch = (matchResult.candidates || []).find((c: any) =>
-              c.product_name && (productsMatch(pRow.product_name, c.product_name).fuzzy || productsMatch(pRow.product_name, c.product_name).exact)
-            );
-            if (candMatch) {
-              rowInqId = candMatch.id;
-            } else {
-              const pTerm = (pRow.product_name || "").split(/\s+/).slice(0, 2).join(" ");
-              if (pTerm.length >= 3) {
-                const { data: matchedInqs } = await adminClient
-                  .from("crm_inquiries")
-                  .select("id, product_name")
-                  .ilike("product_name", `%${pTerm}%`)
-                  .in("pipeline_status", ["new", "in_progress", "follow_up"])
-                  .order("created_at", { ascending: false })
-                  .limit(5);
-                const best = (matchedInqs || []).find((m: any) =>
-                  productsMatch(pRow.product_name, m.product_name).fuzzy ||
-                  productsMatch(pRow.product_name, m.product_name).exact
-                );
-                if (best) rowInqId = best.id;
-              }
-            }
-            pRow.matched_inquiry_id = rowInqId;
-          }
-
           // Document-only email with no price: do NOT create fake Price Received or unnecessary Need Action
+          const isUncertainOrAmbiguous = matchResult.needsManualLink || hasAmbiguousProductRow || matchResult.confidence < 0.85;
           const actionStatus = finalCategory === "NO ACTION" ? "no_action"
-            : (finalCategory === "DOCUMENT RECEIVED" && matchResult.suggestedInquiryId && !matchResult.needsManualLink) ? "no_action"
-            : matchResult.needsManualLink ? "needs_manual_link"
+            : (finalCategory === "DOCUMENT RECEIVED" && matchResult.suggestedInquiryId && !isUncertainOrAmbiguous) ? "no_action"
+            : isUncertainOrAmbiguous ? "needs_manual_link"
             : "pending_review";
 
           const evidence = {
@@ -2183,8 +2378,9 @@ Deno.serve(async (req: Request) => {
                 aceerp_no: null,
               }] : []);
 
-          if (finalCategory === "PRICE RECEIVED" || finalCategory === "ALTERNATIVE MAKE") {
+          if (!isUncertainOrAmbiguous && (finalCategory === "PRICE RECEIVED" || finalCategory === "ALTERNATIVE MAKE")) {
             for (const pRow of rowsToEnrich) {
+              const rowConf = Number(pRow.confidence ?? matchResult.confidence);
               const targetInqId = pRow.matched_inquiry_id || (
                 matchResult.suggestedInquiryId && matchResult.candidates[0]?.product_name &&
                 (productsMatch(pRow.product_name, matchResult.candidates[0].product_name).fuzzy ||
@@ -2192,7 +2388,7 @@ Deno.serve(async (req: Request) => {
                   ? matchResult.suggestedInquiryId
                   : null
               );
-              if (targetInqId && pRow.source_price !== null) {
+              if (targetInqId && pRow.source_price !== null && rowConf >= 0.75) {
                 inquiriesMatchedCount += 1;
                 const { data: existingOpts } = await adminClient
                   .from("crm_inquiry_pricing_options")
@@ -2223,6 +2419,9 @@ Deno.serve(async (req: Request) => {
                     .insert({
                       inquiry_id: targetInqId,
                       source_type: "india",
+                      source_channel: "ai_email_extraction",
+                      submitted_by_email: fromEmail || null,
+                      submitted_at: dateStr ? new Date(dateStr).toISOString() : new Date().toISOString(),
                       offered_make: pRow.offered_make || null,
                       source_price: pRow.source_price,
                       source_currency: pRow.source_currency || "INR",
@@ -2241,7 +2440,10 @@ Deno.serve(async (req: Request) => {
                     .select("id")
                     .maybeSingle();
 
-                  if (!optErr) {
+                  if (optErr) {
+                    console.warn(`[sapj-gmail-agent] persistence warning (crm_inquiry_pricing_options ${targetInqId}):`, optErr);
+                    persistenceErrors.push(`crm_inquiry_pricing_options (${targetInqId}): ${optErr.message || JSON.stringify(optErr)}`);
+                  } else {
                     if (isSelected) pricingRecordsEnrichedCount += 1;
                     else pricingRecordsCreatedCount += 1;
 
