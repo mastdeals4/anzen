@@ -7,8 +7,7 @@ import { SnapshotMissingError } from './SnapshotMissingError';
 import { DocumentHeader } from './DocumentHeader';
 import { DocumentPrintStyles } from './DocumentPrintStyles';
 import { ResponsiveDocumentPreview } from './ui/ResponsiveDocumentPreview';
-import jsPDF from 'jspdf';
-import html2canvas from 'html2canvas';
+import { loadPdfCaptureLibs } from '../utils/lazyPdf';
 import { formatUnit } from '../utils/unitDisplay';
 
 interface InvoiceItem {
@@ -258,6 +257,7 @@ export function InvoiceView({ invoice, items, onClose, companyProfile }: Invoice
     await waitForImages(printRef.current);
 
     try {
+      const { jsPDF, html2canvas } = await loadPdfCaptureLibs();
       const canvas = await html2canvas(printRef.current, {
         scale: 2,
         useCORS: true,

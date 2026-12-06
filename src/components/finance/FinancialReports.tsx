@@ -13,12 +13,7 @@ import {
   type PnLLineItem,
   type TrialBalanceRow,
 } from '../../utils/financialReportModel';
-import {
-  buildBalanceSheetWorkbook,
-  buildPnLWorkbook,
-  buildTrialBalanceWorkbook,
-  downloadWorkbook,
-} from '../../utils/financialReportExcel';
+// financialReportExcel (ExcelJS) is loaded lazily only when downloading Excel
 
 type ReportType = 'trial_balance' | 'pnl' | 'balance_sheet';
 
@@ -185,6 +180,7 @@ export function FinancialReports({ initialReport = 'trial_balance', onDrillDown 
   };
 
   const exportTrialBalance = async () => {
+    const { buildTrialBalanceWorkbook, downloadWorkbook } = await import('../../utils/financialReportExcel');
     const wb = buildTrialBalanceWorkbook(tbModel, {
       companyName,
       periodLabel: `For the period ${fmtDate(dateRange.startDate)} to ${fmtDate(dateRange.endDate)}`,
@@ -194,6 +190,7 @@ export function FinancialReports({ initialReport = 'trial_balance', onDrillDown 
   };
 
   const exportPnL = async () => {
+    const { buildPnLWorkbook, downloadWorkbook } = await import('../../utils/financialReportExcel');
     const wb = buildPnLWorkbook(pnlModel, {
       companyName,
       periodLabel: `For the period ${fmtDate(dateRange.startDate)} to ${fmtDate(dateRange.endDate)}`,
@@ -203,6 +200,7 @@ export function FinancialReports({ initialReport = 'trial_balance', onDrillDown 
   };
 
   const exportBalanceSheet = async () => {
+    const { buildBalanceSheetWorkbook, downloadWorkbook } = await import('../../utils/financialReportExcel');
     const wb = buildBalanceSheetWorkbook(bsModel, {
       companyName,
       asOfLabel: `As of ${fmtDate(dateRange.endDate)}`,

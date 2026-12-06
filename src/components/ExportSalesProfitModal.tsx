@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { Calendar, CheckCircle2, Download, FileSpreadsheet, Layers, Loader2, X } from 'lucide-react';
-import { ExportDateRangeOptions, generateSalesProfitabilityExcel } from '../utils/salesProfitabilityExcelExport';
+import type { ExportDateRangeOptions } from '../utils/salesProfitabilityExcelExport';
 
 interface ExportSalesProfitModalProps {
   isOpen: boolean;
@@ -93,6 +93,7 @@ export function ExportSalesProfitModal({
     setProgressMsg('Preparing Excel workbook...');
 
     try {
+      const { generateSalesProfitabilityExcel } = await import('../utils/salesProfitabilityExcelExport');
       await generateSalesProfitabilityExcel(resolved, (step, pct) => {
         setProgressMsg(step);
         setProgressPct(pct);

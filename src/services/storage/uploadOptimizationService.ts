@@ -10,7 +10,6 @@
  */
 
 import { SupabaseClient } from '@supabase/supabase-js';
-import { PDFDocument } from 'pdf-lib';
 
 export interface OptimizationResult {
   file: File | Blob;
@@ -117,6 +116,7 @@ export async function optimizePdfBuffer(
 
   try {
     // 3. Load PDF with strict encryption check (throws on encrypted files)
+    const { PDFDocument } = await import('pdf-lib');
     const doc = await PDFDocument.load(bytes, { ignoreEncryption: false });
     const pageCount = doc.getPageCount();
 

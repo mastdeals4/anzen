@@ -8,7 +8,7 @@ import { useErpSyncListener } from '../../utils/erpSyncBus';
 import { getSignedUrlCached } from '../../utils/signedUrlCache';
 import { formatCurrency } from '../../utils/currency';
 import { fetchInBatches } from '../../utils/batchQuery';
-import { exportBankLedgerCsv, exportBankLedgerExcel } from '../../utils/bankLedgerExport';
+// bankLedgerExport (ExcelJS) is loaded lazily only when exporting
 
 interface BankAccount {
   id: string;
@@ -492,12 +492,14 @@ export default function BankLedger({ selectedBank: propSelectedBank }: BankLedge
   const handleExportExcel = async () => {
     const params = getExportParams();
     if (!params) return;
+    const { exportBankLedgerExcel } = await import('../../utils/bankLedgerExport');
     await exportBankLedgerExcel(params);
   };
 
-  const handleExportCsv = () => {
+  const handleExportCsv = async () => {
     const params = getExportParams();
     if (!params) return;
+    const { exportBankLedgerCsv } = await import('../../utils/bankLedgerExport');
     exportBankLedgerCsv(params);
   };
 

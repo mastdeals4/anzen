@@ -156,7 +156,7 @@ export function StockUpdateEmailComposer({ onClose, onComplete }: Props) {
         const contactId = await resolveContactId(r);
         return contactId ? { contact_id: contactId, reminder_type: 'follow_up', due_date: dueDate, assigned_to: user.id, created_by: user.id, inquiry_id: null, title: `Stock update follow-up: ${r.company_name}` } : null;
       }));
-      const valid = reminders.filter(Boolean);
+      const valid = reminders.filter((r): r is NonNullable<typeof r> => r !== null);
       if (valid.length) await supabase.from('crm_reminders').insert(valid);
     }
 

@@ -3,7 +3,7 @@ import {
   ShieldCheck, CheckCircle2, Download, FileText, BookOpen, ScrollText,
   Building2, Info, BarChart3, History, Scale, BadgeCheck,
 } from 'lucide-react';
-import jsPDF from 'jspdf';
+import { loadJsPdf } from '../../utils/lazyPdf';
 import { supabase } from '../../lib/supabase';
 import { APP_INFO, VERSION_HISTORY, COMPLIANCE_ITEMS, STATIC_STATS } from '../../config/appInfo';
 
@@ -97,7 +97,8 @@ export function AboutSystem() {
   ]), [live]);
 
   // ── Validation report PDF — generated from the same live data ─────────────
-  function downloadValidationReport() {
+  async function downloadValidationReport() {
+    const jsPDF = await loadJsPdf();
     const doc = new jsPDF({ unit: 'mm', format: 'a4' });
     const W = doc.internal.pageSize.getWidth();
     const M = 18;

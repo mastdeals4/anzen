@@ -382,7 +382,7 @@ function parsePipeTables(text: string): ExtractedProductLine[] {
         .split('|')
         .map((c) => c.trim());
       // Skip markdown separator rows like | --- | --- |
-      if (!cells.every((c) => /^[-:\s]+$/.test(c))) {
+      if (!cells.every((c) => /^[:\s-]+$/.test(c))) {
         tableRows.push(cells);
       }
       i += 1;

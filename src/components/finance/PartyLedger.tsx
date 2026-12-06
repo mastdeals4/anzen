@@ -4,8 +4,7 @@ import { type CompanySnapshot, FALLBACK_COMPANY } from '../../types/company';
 import { CompanyLogo } from '../CompanyLogo';
 import { SearchableSelect } from '../SearchableSelect';
 import { Users, Building2, Download, Mail, RefreshCw } from 'lucide-react';
-import jsPDF from 'jspdf';
-import html2canvas from 'html2canvas';
+import { loadPdfCaptureLibs } from '../../utils/lazyPdf';
 import { useFinance } from '../../contexts/FinanceContext';
 import { useErpSyncListener } from '../../utils/erpSyncBus';
 import { FINANCE_RECONCILIATION_REFRESH_EVENT } from './bankTransactionLinking';
@@ -1024,6 +1023,7 @@ export default function PartyLedger() {
     if (!printRef.current) return;
 
     try {
+      const { jsPDF, html2canvas } = await loadPdfCaptureLibs();
       const canvas = await html2canvas(printRef.current, {
         scale: 2,
         useCORS: true,

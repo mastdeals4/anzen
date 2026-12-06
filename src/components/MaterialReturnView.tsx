@@ -1,6 +1,5 @@
 import { useRef, useEffect } from 'react';
-import jsPDF from 'jspdf';
-import html2canvas from 'html2canvas';
+import { loadPdfCaptureLibs } from '../utils/lazyPdf';
 import { type CompanySnapshot } from '../types/company';
 import { useResolvedCompanyLogo, waitForImages } from '../utils/companyLogoUrl';
 import { SnapshotMissingError } from './SnapshotMissingError';
@@ -112,6 +111,7 @@ export function MaterialReturnView({ materialReturn, items, onClose, companyProf
     if (!printRef.current) return;
     await waitForImages(printRef.current);
     try {
+      const { jsPDF, html2canvas } = await loadPdfCaptureLibs();
       const canvas = await html2canvas(printRef.current, {
         scale: 2,
         useCORS: true,

@@ -1,4 +1,4 @@
-import { Component, type ErrorInfo, type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
+import { Component, lazy, Suspense, type ErrorInfo, type ReactNode, useCallback, useEffect, useRef, useState } from 'react';
 import { useLocation, useNavigate, useSearchParams } from 'react-router-dom';
 import { Layout } from '../components/Layout';
 import { Modal } from '../components/Modal';
@@ -24,22 +24,31 @@ import {
   CheckSquare,
 } from 'lucide-react';
 
-import { CrmActivityDashboard } from '../components/crm/dashboard/CrmActivityDashboard';
-import { CrmFollowupsWorkspace } from '../components/crm/followups/CrmFollowupsWorkspace';
-import { CrmOmnichannelInbox } from '../components/crm/inbox/CrmOmnichannelInbox';
-import { CrmInquiriesWorkspace } from '../components/crm/inquiries/CrmInquiriesWorkspace';
-import { CrmInquiryDrawer } from '../components/crm/inquiries/CrmInquiryDrawer';
-import { CrmCampaignsWorkspace } from '../components/crm/campaigns/CrmCampaignsWorkspace';
-import { CrmCustomersWorkspace } from '../components/crm/customers/CrmCustomersWorkspace';
-import { CrmCustomerDrawer, CustomerDetail } from '../components/crm/customers/CrmCustomerDrawer';
-import { CrmGlobalSearchModal } from '../components/crm/search/CrmGlobalSearchModal';
-import { CrmSettingsModal } from '../components/crm/settings/CrmSettingsModal';
-import { ProductDocumentsPanel } from '../components/crm/ProductDocumentsPanel';
-import { EnquiryControlCenter } from '../components/crm/enquiry-control-center';
-import { CompactInquiryForm } from '../components/crm/CompactInquiryForm';
-import { CustomerSelectionDialog } from '../components/crm/CustomerSelectionDialog';
-import { CustomerConfirmationDialog } from '../components/crm/CustomerConfirmationDialog';
-import { CustomerUpdateDialog } from '../components/crm/CustomerUpdateDialog';
+import type { CustomerDetail } from '../components/crm/customers/CrmCustomerDrawer';
+const CrmActivityDashboard = lazy(() => import('../components/crm/dashboard/CrmActivityDashboard').then(m => ({ default: m.CrmActivityDashboard })));
+const CrmFollowupsWorkspace = lazy(() => import('../components/crm/followups/CrmFollowupsWorkspace').then(m => ({ default: m.CrmFollowupsWorkspace })));
+const CrmOmnichannelInbox = lazy(() => import('../components/crm/inbox/CrmOmnichannelInbox').then(m => ({ default: m.CrmOmnichannelInbox })));
+const CrmInquiriesWorkspace = lazy(() => import('../components/crm/inquiries/CrmInquiriesWorkspace').then(m => ({ default: m.CrmInquiriesWorkspace })));
+const CrmInquiryDrawer = lazy(() => import('../components/crm/inquiries/CrmInquiryDrawer').then(m => ({ default: m.CrmInquiryDrawer })));
+const CrmCampaignsWorkspace = lazy(() => import('../components/crm/campaigns/CrmCampaignsWorkspace').then(m => ({ default: m.CrmCampaignsWorkspace })));
+const CrmCustomersWorkspace = lazy(() => import('../components/crm/customers/CrmCustomersWorkspace').then(m => ({ default: m.CrmCustomersWorkspace })));
+const CrmCustomerDrawer = lazy(() => import('../components/crm/customers/CrmCustomerDrawer').then(m => ({ default: m.CrmCustomerDrawer })));
+const CrmGlobalSearchModal = lazy(() => import('../components/crm/search/CrmGlobalSearchModal').then(m => ({ default: m.CrmGlobalSearchModal })));
+const CrmSettingsModal = lazy(() => import('../components/crm/settings/CrmSettingsModal').then(m => ({ default: m.CrmSettingsModal })));
+const ProductDocumentsPanel = lazy(() => import('../components/crm/ProductDocumentsPanel').then(m => ({ default: m.ProductDocumentsPanel })));
+const CompactInquiryForm = lazy(() => import('../components/crm/CompactInquiryForm').then(m => ({ default: m.CompactInquiryForm })));
+const CustomerSelectionDialog = lazy(() => import('../components/crm/CustomerSelectionDialog').then(m => ({ default: m.CustomerSelectionDialog })));
+const CustomerConfirmationDialog = lazy(() => import('../components/crm/CustomerConfirmationDialog').then(m => ({ default: m.CustomerConfirmationDialog })));
+const CustomerUpdateDialog = lazy(() => import('../components/crm/CustomerUpdateDialog').then(m => ({ default: m.CustomerUpdateDialog })));
+
+function CrmTabLoading() {
+  return (
+    <div className="flex items-center justify-center py-12 text-xs text-gray-500">
+      <div className="animate-spin rounded-full h-5 w-5 border-b-2 border-blue-600 mr-2" />
+      Loading workspace...
+    </div>
+  );
+}
 import { registerRecentInquiryValues } from '../services/crmInquirySuggestions';
 import {
   ensureUniqueCrmContactName,
@@ -939,6 +948,7 @@ export function CRM() {
           </div>
         )}
 
+        <Suspense fallback={<CrmTabLoading />}>
         {/* 1. DASHBOARD DESTINATION */}
         {activeTab === 'dashboard' && (
           <CrmActivityDashboard
@@ -1043,48 +1053,56 @@ export function CRM() {
         */}
 
         {/* Contextual Inquiry Drawer (Overlay) */}
-        <CrmInquiryDrawer
-          isOpen={isInquiryDrawerOpen}
-          onClose={handleCloseInquiryDrawer}
-          inquiry={selectedInquiryForDrawer}
-          onRefresh={loadInquiries}
-          onOpenCustomer={(cid: string) => {
-            handleCloseInquiryDrawer();
-            handleOpenCustomer(cid);
-          }}
-        />
+        {isInquiryDrawerOpen && (
+          <CrmInquiryDrawer
+            isOpen={isInquiryDrawerOpen}
+            onClose={handleCloseInquiryDrawer}
+            inquiry={selectedInquiryForDrawer}
+            onRefresh={loadInquiries}
+            onOpenCustomer={(cid: string) => {
+              handleCloseInquiryDrawer();
+              handleOpenCustomer(cid);
+            }}
+          />
+        )}
 
         {/* Contextual Customer Drawer (Overlay) */}
-        <CrmCustomerDrawer
-          isOpen={!!selectedCustomerForDrawer}
-          onClose={handleCloseCustomerDrawer}
-          customer={selectedCustomerForDrawer}
-          onOpenInquiry={(inqId) => {
-            handleCloseCustomerDrawer();
-            handleOpenInquiry(inqId);
-          }}
-          onRefresh={loadInquiries}
-        />
+        {!!selectedCustomerForDrawer && (
+          <CrmCustomerDrawer
+            isOpen={!!selectedCustomerForDrawer}
+            onClose={handleCloseCustomerDrawer}
+            customer={selectedCustomerForDrawer}
+            onOpenInquiry={(inqId) => {
+              handleCloseCustomerDrawer();
+              handleOpenInquiry(inqId);
+            }}
+            onRefresh={loadInquiries}
+          />
+        )}
 
         {/* Global CRM Search Modal (Cmd+K) */}
-        <CrmGlobalSearchModal
-          isOpen={isSearchOpen}
-          onClose={() => setIsSearchOpen(false)}
-          onSelectInquiry={handleOpenInquiry}
-          onSelectCustomer={handleOpenCustomer}
-          onSelectCommunication={(comm) => {
-            if (comm.inquiryId) handleOpenInquiry(comm.inquiryId);
-            else if (comm.customerId) handleOpenCustomer(comm.customerId);
-            else handleTabChange('inbox');
-          }}
-        />
+        {isSearchOpen && (
+          <CrmGlobalSearchModal
+            isOpen={isSearchOpen}
+            onClose={() => setIsSearchOpen(false)}
+            onSelectInquiry={handleOpenInquiry}
+            onSelectCustomer={handleOpenCustomer}
+            onSelectCommunication={(comm) => {
+              if (comm.inquiryId) handleOpenInquiry(comm.inquiryId);
+              else if (comm.customerId) handleOpenCustomer(comm.customerId);
+              else handleTabChange('inbox');
+            }}
+          />
+        )}
 
         {/* Settings & Integration Health Modal */}
-        <CrmSettingsModal
-          isOpen={isSettingsOpen}
-          onClose={() => setIsSettingsOpen(false)}
-          canManage={canManage}
-        />
+        {isSettingsOpen && (
+          <CrmSettingsModal
+            isOpen={isSettingsOpen}
+            onClose={() => setIsSettingsOpen(false)}
+            canManage={canManage}
+          />
+        )}
 
         {/* Create / Edit Inquiry Modal */}
         <Modal
@@ -1176,6 +1194,7 @@ export function CRM() {
             setPendingFormData(null);
           }}
         />
+        </Suspense>
       </div>
     </Layout>
   );

@@ -6,7 +6,7 @@ import {
   TrendingUp, Download, Search, AlertCircle, RefreshCw, Filter, Layers,
   Clock, X
 } from 'lucide-react';
-import { buildProductFxWorkbook } from '../../utils/productFxExcelExport';
+// productFxExcelExport (ExcelJS) is loaded lazily only on Excel export
 import {
   fetchAllPages,
   summarizePostedGlFx,
@@ -817,6 +817,7 @@ export function FXBusinessDashboard({
 
   // Single Download Excel button exporting 3 sheets matching on-screen totals with numeric IDR/USD cells
   const handleExportExcel = async () => {
+    const { buildProductFxWorkbook } = await import('../../utils/productFxExcelExport');
     const wb = buildProductFxWorkbook({
       startDate: dateRange?.startDate || 'All',
       endDate: dateRange?.endDate || 'All',

@@ -9,7 +9,7 @@
 
 import { supabase } from '../../lib/supabase';
 import { getSignedUrlCached, resolveStorageUrlCached } from '../../utils/signedUrlCache';
-import { jsPDF } from 'jspdf';
+import { loadJsPdf } from '../../utils/lazyPdf';
 import { uploadOptimizedFile } from '../storage/uploadOptimizationService';
 
 export interface BatchStockItem {
@@ -273,6 +273,7 @@ export class ErpCommunicationsService {
    * Returns storagePath and public/signed URL for attachment.
    */
   static async generateQuotationPdf(details: QuotationDetails): Promise<{ storagePath: string; signedUrl: string }> {
+    const jsPDF = await loadJsPdf();
     const doc = new jsPDF({
       orientation: 'portrait',
       unit: 'mm',

@@ -1,21 +1,25 @@
-import { useEffect, useState, type ElementType } from 'react';
+import { lazy, Suspense, useEffect, useState, type ElementType } from 'react';
 import { Layout } from '../components/Layout';
 import { useLanguage } from '../contexts/LanguageContext';
 import { useAuth } from '../contexts/AuthContext';
 import { useNavigation } from '../contexts/NavigationContext';
 import { supabase } from '../lib/supabase';
-import { TodaysActionsDashboard } from '../components/commandCenter/TodaysActionsDashboard';
-import { RevenueChart } from '../components/dashboard/RevenueChart';
-import { SalesPipelineChart } from '../components/dashboard/SalesPipelineChart';
-import { PaymentOverview } from '../components/dashboard/PaymentOverview';
-import { SalesDashboard } from '../components/dashboard/SalesDashboard';
-import { WarehouseDeliveryDashboard } from '../components/dashboard/WarehouseDeliveryDashboard';
+const TodaysActionsDashboard = lazy(() => import('../components/commandCenter/TodaysActionsDashboard').then(m => ({ default: m.TodaysActionsDashboard })));
+const RevenueChart = lazy(() => import('../components/dashboard/RevenueChart').then(m => ({ default: m.RevenueChart })));
+const SalesPipelineChart = lazy(() => import('../components/dashboard/SalesPipelineChart').then(m => ({ default: m.SalesPipelineChart })));
+const PaymentOverview = lazy(() => import('../components/dashboard/PaymentOverview').then(m => ({ default: m.PaymentOverview })));
+const SalesDashboard = lazy(() => import('../components/dashboard/SalesDashboard').then(m => ({ default: m.SalesDashboard })));
+const WarehouseDeliveryDashboard = lazy(() => import('../components/dashboard/WarehouseDeliveryDashboard').then(m => ({ default: m.WarehouseDeliveryDashboard })));
 import { AlertTriangle, Clock, TrendingUp, FileText, ClipboardCheck, ClipboardList, Zap, CircleUser as UserCircle, ArrowRight } from 'lucide-react';
 import { fetchSalesOrderDeliveryAlerts, summarizeDeliveryAlerts } from '../utils/salesOrderDeliveryAlerts';
-import { TaxComplianceDashboardCards } from '../components/finance/tax/TaxComplianceDashboardCards';
+const TaxComplianceDashboardCards = lazy(() => import('../components/finance/tax/TaxComplianceDashboardCards').then(m => ({ default: m.TaxComplianceDashboardCards })));
 import { formatCurrency } from '../utils/currency';
-import { OwnerAttentionDashboard } from '../components/dashboard/OwnerAttentionDashboard';
+const OwnerAttentionDashboard = lazy(() => import('../components/dashboard/OwnerAttentionDashboard').then(m => ({ default: m.OwnerAttentionDashboard })));
 import { useErpSyncListener } from '../utils/erpSyncBus';
+
+function DashboardWidgetFallback() {
+  return <div className="bg-white rounded-xl border border-gray-100 p-4 text-xs text-gray-400 animate-pulse">Loading...</div>;
+}
 
 interface DashboardStats {
   totalProducts: number;
@@ -328,7 +332,9 @@ export function Dashboard() {
   if (isWarehouse) {
     return (
       <Layout>
-        <WarehouseDeliveryDashboard />
+        <Suspense fallback={<DashboardWidgetFallback />}>
+          <WarehouseDeliveryDashboard />
+        </Suspense>
       </Layout>
     );
   }
@@ -369,7 +375,9 @@ export function Dashboard() {
   if (isSales) {
     return (
       <Layout>
-        <SalesDashboard />
+        <Suspense fallback={<DashboardWidgetFallback />}>
+          <SalesDashboard />
+        </Suspense>
       </Layout>
     );
   }
@@ -387,7 +395,9 @@ export function Dashboard() {
         </div>
 
         {(isAdmin || isAccounts || isManager || isAuditor) && (
-          <OwnerAttentionDashboard sharedData={sharedAttentionData} />
+          <Suspense fallback={<DashboardWidgetFallback />}>
+            <OwnerAttentionDashboard sharedData={sharedAttentionData} />
+          </Suspense>
         )}
 
         {error ? (
@@ -459,11 +469,15 @@ export function Dashboard() {
                   </button>
                 </div>
                 <div className={`${mobileChartsOpen ? 'grid' : 'hidden md:grid'} grid-cols-1 lg:grid-cols-2 gap-3 xl:gap-4`}>
-                  <RevenueChart />
-                  <SalesPipelineChart />
+                  <Suspense fallback={<DashboardWidgetFallback />}>
+                    <RevenueChart />
+                    <SalesPipelineChart />
+                  </Suspense>
                 </div>
                 <div className={`${mobileChartsOpen ? 'block' : 'hidden md:block'}`}>
-                  <TaxComplianceDashboardCards />
+                  <Suspense fallback={<DashboardWidgetFallback />}>
+                    <TaxComplianceDashboardCards />
+                  </Suspense>
                 </div>
               </div>
             )}
@@ -473,16 +487,20 @@ export function Dashboard() {
         <div className={`grid grid-cols-1 ${(isAdmin || isAccounts) ? 'md:grid-cols-2 lg:grid-cols-3' : 'md:grid-cols-2'} gap-3 xl:gap-4`}>
           {showSecondary && (isAdmin || isAccounts) && (
             <div className="md:col-span-1 lg:col-span-1 min-w-0">
-              <PaymentOverview />
+              <Suspense fallback={<DashboardWidgetFallback />}>
+                <PaymentOverview />
+              </Suspense>
             </div>
           )}
           {(isAdmin || isWarehouse || isManager) && (
             <div className="md:col-span-1 lg:col-span-1 min-w-0">
-              <TodaysActionsDashboard
-                initialDeliveryAlerts={rawDeliveryAlerts}
-                initialPendingSalesOrders={stats.pendingSalesOrders}
-                initialPendingDeliveryChallans={stats.pendingDeliveryChallans}
-              />
+              <Suspense fallback={<DashboardWidgetFallback />}>
+                <TodaysActionsDashboard
+                  initialDeliveryAlerts={rawDeliveryAlerts}
+                  initialPendingSalesOrders={stats.pendingSalesOrders}
+                  initialPendingDeliveryChallans={stats.pendingDeliveryChallans}
+                />
+              </Suspense>
             </div>
           )}
           {quickLinks.length > 0 && (

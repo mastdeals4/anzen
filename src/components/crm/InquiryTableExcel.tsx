@@ -1,8 +1,7 @@
-import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
+import React, { lazy, Suspense, useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { createPortal } from 'react-dom';
 import { supabase } from '../../lib/supabase';
 import { syncCrmPriceEditToPricingOptions } from '../../services/pricingSyncService';
-import * as XLSX from 'xlsx';
 import {
   ChevronDown, X, Mail, Phone, FileText, Calendar,
   Flame, ArrowUp, Minus, Send, MessageSquare, CheckSquare,
@@ -26,13 +25,13 @@ import {
   getGroupSelectionSummary,
   toggleGroupSelectionInSet,
 } from './inquiries/inquiryGridUtils';
-import { GmailLikeComposer } from './GmailLikeComposer';
-import { ManufacturerOptionsManagerModal } from '../pricing/ManufacturerOptionsManagerModal';
-import { TaskFormModal } from '../tasks/TaskFormModal';
+const GmailLikeComposer = lazy(() => import('./GmailLikeComposer').then(m => ({ default: m.GmailLikeComposer })));
+const ManufacturerOptionsManagerModal = lazy(() => import('../pricing/ManufacturerOptionsManagerModal').then(m => ({ default: m.ManufacturerOptionsManagerModal })));
+const TaskFormModal = lazy(() => import('../tasks/TaskFormModal').then(m => ({ default: m.TaskFormModal })));
 import { OurSideChips } from './OurSideChips';
 import { isPurchasePriceReceived } from '../../utils/purchasePriceIndicator';
 import { PipelineStatusBadge, pipelineStatusOptions } from './PipelineStatusBadge';
-import { LostReasonModal } from './LostReasonModal';
+const LostReasonModal = lazy(() => import('./LostReasonModal').then(m => ({ default: m.LostReasonModal })));
 import { useAuth } from '../../contexts/AuthContext';
 import { useLanguage } from '../../contexts/LanguageContext';
 import { getSignedUrlCached } from '../../utils/signedUrlCache';
@@ -1086,7 +1085,7 @@ return (
     return <ArrowUpDown className="w-3 h-3 text-gray-400" />;
   };
 
-  const exportToExcel = () => {
+  const exportToExcel = async () => {
     setExporting(true);
 
     try {
@@ -1123,6 +1122,7 @@ return (
         'Remarks': inquiry.remarks || '-',
       }));
 
+      const XLSX = await import('xlsx');
       const ws = XLSX.utils.json_to_sheet(sanitizeExportRows(exportData));
 
       // Set column widths
@@ -1169,7 +1169,7 @@ return (
     }
   };
 
-  const exportToCSV = () => {
+  const exportToCSV = async () => {
     setExporting(true);
 
     try {
@@ -1206,6 +1206,7 @@ return (
         'Remarks': inquiry.remarks || '-',
       }));
 
+      const XLSX = await import('xlsx');
       const ws = XLSX.utils.json_to_sheet(sanitizeExportRows(exportData));
       const csv = XLSX.utils.sheet_to_csv(ws);
 
@@ -1230,7 +1231,7 @@ return (
     }
   };
 
-  const downloadImportTemplate = () => {
+  const downloadImportTemplate = async () => {
     const templateData = [{
       'Date': '02-12-2024',
       'Product': 'Example Product Name',
@@ -1256,6 +1257,7 @@ return (
       'Remarks': 'Additional notes',
     }];
 
+    const XLSX = await import('xlsx');
     const ws = XLSX.utils.json_to_sheet(sanitizeExportRows(templateData));
     const wb = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb, ws, 'Import Template');
@@ -1275,6 +1277,7 @@ return (
     const reader = new FileReader();
     reader.onload = async (e) => {
       try {
+        const XLSX = await import('xlsx');
         const data = new Uint8Array(e.target?.result as ArrayBuffer);
         const workbook = XLSX.read(data, { type: 'array' });
         const worksheet = workbook.Sheets[workbook.SheetNames[0]];
@@ -4350,6 +4353,7 @@ return (
 
       {/* Gmail-like Email Composer Modal */}
       {emailModalOpen && selectedInquiryForEmail && (
+        <Suspense fallback={null}>
         <GmailLikeComposer
           isOpen={emailModalOpen}
           onClose={() => {
@@ -4372,9 +4376,11 @@ return (
           defaultCc={(emailMode === 'india' || emailMode === 'china') ? indiaDefaultCc : undefined}
           defaultBcc={(emailMode === 'india' || emailMode === 'china') ? indiaDefaultBcc : undefined}
         />
+        </Suspense>
       )}
 
       {optionsManagerInquiry && (
+        <Suspense fallback={null}>
         <ManufacturerOptionsManagerModal
           isOpen={Boolean(optionsManagerInquiry)}
           onClose={() => setOptionsManagerInquiry(null)}
@@ -4387,6 +4393,7 @@ return (
             onRefresh();
           }}
         />
+        </Suspense>
       )}
 
       {/* Inquiry document preview modal (same Modal + iframe preview pattern as Sales Orders PO preview) */}
@@ -4625,6 +4632,7 @@ return (
 
       {/* Create Task Modal */}
       {createTaskModalOpen && selectedInquiry && (
+        <Suspense fallback={null}>
         <TaskFormModal
           isOpen={createTaskModalOpen}
           onClose={() => setCreateTaskModalOpen(false)}
@@ -4636,10 +4644,12 @@ return (
             inquiry_id: selectedInquiry.id
           }}
         />
+        </Suspense>
       )}
 
       {/* Lost Reason Modal */}
       {inquiryToMarkLost && (
+        <Suspense fallback={null}>
         <LostReasonModal
           isOpen={lostReasonModalOpen}
           onClose={() => {
@@ -4653,6 +4663,7 @@ return (
             setInquiryToMarkLost(null);
           }}
         />
+        </Suspense>
       )}
 
       {/* Offered Price Modal */}

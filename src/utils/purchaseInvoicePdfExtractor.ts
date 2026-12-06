@@ -1,13 +1,5 @@
-import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
-// Resolve the worker as a module URL so Vite can transform the dependency in
-// both dev and production without requesting the source module through the
-// dev server's `?url` plugin path (which can produce a 500 during lazy loads).
-const pdfWorkerUrl = new URL('pdfjs-dist/legacy/build/pdf.worker.min.mjs', import.meta.url).toString();
-
-// Vite bundles the worker as a hashed asset and rewrites this URL for both
-// development and production deployments. Without this, pdfjs-dist throws
-// "No GlobalWorkerOptions.workerSrc specified" when parsing in the browser.
-pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
+// pdfjs-dist and its worker are loaded lazily inside extractPurchaseInvoicePdf
+// so PurchaseInvoiceManager does not eagerly pull pdfjs into its chunk.
 
 export interface ExtractedPurchaseInvoiceLine {
   description: string;
@@ -85,6 +77,11 @@ function firstCapture(text: string, patterns: RegExp[]): string | undefined {
  * to the database; callers must present and let the user review the result.
  */
 export async function extractPurchaseInvoicePdf(file: File): Promise<ExtractedPurchaseInvoice> {
+  const pdfjsLib = await import('pdfjs-dist/legacy/build/pdf.mjs');
+  pdfjsLib.GlobalWorkerOptions.workerSrc = new URL(
+    'pdfjs-dist/legacy/build/pdf.worker.min.mjs',
+    import.meta.url
+  ).toString();
   const buffer = await file.arrayBuffer();
   const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(buffer) }).promise;
   const pages: string[] = [];

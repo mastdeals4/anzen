@@ -1,9 +1,11 @@
-import { useState, useEffect, useMemo, useRef } from 'react';
+import { lazy, Suspense, useState, useEffect, useMemo, useRef } from 'react';
 import { supabase } from '../../lib/supabase';
 import { isInternalGroupEmail } from '../../utils/duplicateQuoteDetection';
 import { Send, Paperclip, X, ChevronDown, Loader, Minimize2, Maximize2, AlertCircle, FileText, Check } from 'lucide-react';
-import ReactQuill from 'react-quill';
-import 'react-quill/dist/quill.snow.css';
+const ReactQuill = lazy(async () => {
+  await import('react-quill/dist/quill.snow.css');
+  return import('react-quill');
+});
 import DOMPurify from 'dompurify';
 import { openGmailReconnectPopup } from './gmailReconnect';
 import { EmailRecipientAutocompleteInput } from './EmailRecipientAutocompleteInput';
@@ -1921,10 +1923,12 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
                 </div>
               ) : (
                 <div ref={quillWrapRef}>
+                  <Suspense fallback={<div className="p-4 text-xs text-gray-500">Loading editor...</div>}>
                   <ReactQuill theme="snow" value={body} onChange={setBody}
                     modules={quillModules} formats={quillFormats}
                     style={{ height: fullscreen ? '100%' : 220, border: 'none' }}
                     className="crm-quill-composer" />
+                  </Suspense>
                 </div>
               )}
             </div>

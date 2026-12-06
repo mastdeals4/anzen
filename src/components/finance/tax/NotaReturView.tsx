@@ -1,7 +1,6 @@
 import { useRef, useEffect } from 'react';
 import { X, Printer, Download, CheckCircle, Clock, AlertCircle } from 'lucide-react';
-import jsPDF from 'jspdf';
-import html2canvas from 'html2canvas';
+import { loadPdfCaptureLibs } from '../../../utils/lazyPdf';
 import { type CompanySnapshot } from '../../../types/company';
 import { useResolvedCompanyLogo } from '../../../utils/companyLogoUrl';
 import { DocumentHeader } from '../../DocumentHeader';
@@ -59,6 +58,7 @@ export function NotaReturView({ notaRetur, items, onClose, companyProfile }: Not
   const handleDownloadPDF = async () => {
     if (!printRef.current) return;
     try {
+      const { jsPDF, html2canvas } = await loadPdfCaptureLibs();
       const canvas = await html2canvas(printRef.current, {
         scale: 2,
         useCORS: true,

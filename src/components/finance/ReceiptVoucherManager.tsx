@@ -11,8 +11,7 @@ import { FinanceModal } from './FinanceModal';
 import { F_BTN_PRIMARY, F_BTN_SECONDARY } from './FinanceForm';
 import { SapRow } from './SapLayout';
 import { FloatingField, FLOAT_INPUT } from './FloatingField';
-import jsPDF from 'jspdf';
-import html2canvas from 'html2canvas';
+import { loadPdfCaptureLibs } from '../../utils/lazyPdf';
 import { showToast } from '../ToastNotification';
 import { showConfirm } from '../ConfirmDialog';
 import { FinanceActionButton, FinanceBadge } from './FinanceUI';
@@ -897,6 +896,7 @@ export function ReceiptVoucherManager({
     await waitForImages(printRef.current);
 
     try {
+      const { jsPDF, html2canvas } = await loadPdfCaptureLibs();
       const canvas = await html2canvas(printRef.current, {
         scale: 2,
         useCORS: true,
