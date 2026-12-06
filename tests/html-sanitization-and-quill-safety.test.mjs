@@ -40,7 +40,7 @@ describe('Quill, Rich Text & Universal HTML Sanitization Safety Suite', () => {
   });
 
   test('5. DOMPurify Package & Universal Sinks Audit', () => {
-    assert.equal(DOMPurify.version, '3.4.18', 'Must use DOMPurify 3.4.18');
+    assert.equal(DOMPurify.version, '3.5.1', 'Must use patched DOMPurify 3.5.1');
     
     // Check that all 11 dangerouslySetInnerHTML sinks across the application use DOMPurify
     const filesWithSinks = [

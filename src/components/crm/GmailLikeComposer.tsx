@@ -1,4 +1,5 @@
 import { lazy, Suspense, useState, useEffect, useMemo, useRef } from 'react';
+import type ReactQuillType from 'react-quill';
 import { supabase } from '../../lib/supabase';
 import { isInternalGroupEmail } from '../../utils/duplicateQuoteDetection';
 import { Send, Paperclip, X, ChevronDown, Loader, Minimize2, Maximize2, AlertCircle, FileText, Check } from 'lucide-react';
@@ -7,6 +8,10 @@ const ReactQuill = lazy(async () => {
   return import('react-quill');
 });
 import DOMPurify from 'dompurify';
+import {
+  pasteSanitizedHtmlIntoQuill,
+  sanitizeQuillHtml,
+} from '../../utils/quillPasteSanitizer';
 import { openGmailReconnectPopup } from './gmailReconnect';
 import { EmailRecipientAutocompleteInput } from './EmailRecipientAutocompleteInput';
 import { applyEmailTemplateVariables, getDisplayContactName, getSalutation } from '../../utils/crmEmailPersonalization';
@@ -322,6 +327,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
     .map(i => `${i.id}:${i.aceerp_no ?? ''}:${i.company_name ?? ''}:${i.product_name ?? ''}:${i.inquiry_number ?? ''}`)
     .join('|');
   const quillWrapRef = useRef<HTMLDivElement>(null);
+  const reactQuillRef = useRef<ReactQuillType>(null);
 
   useEffect(() => {
     supabase
@@ -1522,6 +1528,34 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
     ADD_ATTR: ['target'],
   }), [body]);
 
+  const sanitizedQuillBody = useMemo(() => sanitizeQuillHtml(body), [body]);
+
+  const handleQuillPasteCapture = (e: React.ClipboardEvent<HTMLDivElement>) => {
+    const html = e.clipboardData?.getData('text/html') ?? '';
+    if (!html) {
+      // Plain-text paste: let Quill handle natively without HTML conversion.
+      return;
+    }
+
+    e.preventDefault();
+    e.stopPropagation();
+    e.nativeEvent.stopImmediatePropagation?.();
+
+    const plainText = e.clipboardData?.getData('text/plain') ?? '';
+    const quill = reactQuillRef.current?.getEditor?.();
+    if (quill) {
+      const nextHtml = pasteSanitizedHtmlIntoQuill(quill, html, plainText);
+      setBody(sanitizeQuillHtml(nextHtml));
+      return;
+    }
+
+    // Fallback if editor ref is not yet ready: never pass raw HTML through.
+    const sanitized = sanitizeQuillHtml(html);
+    if (sanitized.trim()) {
+      setBody((prev) => sanitizeQuillHtml(`${prev}${sanitized}`));
+    }
+  };
+
   if (!isOpen) return null;
 
   const isMulti = allInquiries.length > 1;
@@ -1922,9 +1956,9 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
                   />
                 </div>
               ) : (
-                <div ref={quillWrapRef}>
+                <div ref={quillWrapRef} onPasteCapture={handleQuillPasteCapture}>
                   <Suspense fallback={<div className="p-4 text-xs text-gray-500">Loading editor...</div>}>
-                  <ReactQuill theme="snow" value={body} onChange={setBody}
+                  <ReactQuill ref={reactQuillRef} theme="snow" value={sanitizedQuillBody} onChange={setBody}
                     modules={quillModules} formats={quillFormats}
                     style={{ height: fullscreen ? '100%' : 220, border: 'none' }}
                     className="crm-quill-composer" />

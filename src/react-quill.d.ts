@@ -23,7 +23,9 @@ declare module 'react-quill' {
     [key: string]: any;
   }
 
-  export default class ReactQuill extends React.Component<ReactQuillProps> {}
+  export default class ReactQuill extends React.Component<ReactQuillProps> {
+    getEditor?: () => any;
+  }
 }
 
 declare module 'react-quill/dist/quill.snow.css';
