@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { supabase } from '../../lib/supabase';
 import { X, Send, Calendar, Clock, AlertCircle } from 'lucide-react';
 import { showToast } from '../ToastNotification';
@@ -7,6 +7,7 @@ import { FloatingField, FLOAT_INPUT, FLOAT_TEXTAREA } from '../finance/FloatingF
 import { SapRow } from '../finance/SapLayout';
 import { EmailRecipientAutocompleteInput } from './EmailRecipientAutocompleteInput';
 import { parseUniqueRecipientList } from '../../utils/emailContactAutocompleteUtils';
+import { DEFAULT_SENDER_DISPLAY_NAMES, loadSenderDisplayNames } from '../../services/sourcingRecipients';
 
 interface Inquiry {
   id: string;
@@ -58,17 +59,32 @@ export function CustomerFollowUpModal({ isOpen, onClose, inquiry, onRefresh }: P
   const [subject, setSubject] = useState(
     `Follow-up: Quotation for ${inquiry.product_name} – ${inquiry.inquiry_number}`
   );
-  const [notes, setNotes] = useState(
-`Dear Team,
+  const defaultFollowUpBody = `Dear Team,
 
 We had shared our offer for the below requirement.
 
 Kindly let us know if there is any update from your end.
 
 Regards,
-Kunal`
-  );
+${DEFAULT_SENDER_DISPLAY_NAMES.sales}`;
+  const [notes, setNotes] = useState(defaultFollowUpBody);
   const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    loadSenderDisplayNames().then((names) => {
+      if (cancelled) return;
+      setNotes((prev) =>
+        prev === defaultFollowUpBody
+          ? `Dear Team,\n\nWe had shared our offer for the below requirement.\n\nKindly let us know if there is any update from your end.\n\nRegards,\n${names.sales}`
+          : prev
+      );
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, defaultFollowUpBody]);
 
   if (!isOpen) return null;
 

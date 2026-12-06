@@ -30,7 +30,12 @@ import {
 } from '../../utils/resolveInquiryReplyContext';
 import { formatJakartaDateTime } from '../../utils/gmailInboxFormatting';
 import { DEFAULT_COMPANY_SELF_EMAILS, mergeCustomerDefaultCc } from '../../utils/gmailReplyAll';
-import { loadCustomerDefaultCc } from '../../services/sourcingRecipients';
+import {
+  DEFAULT_SENDER_DISPLAY_NAMES,
+  loadCustomerDefaultCc,
+  loadSenderDisplayNames,
+  type SenderDisplayNames,
+} from '../../services/sourcingRecipients';
 import { useAuth } from '../../contexts/AuthContext';
 import { canSeeInternalPricing } from '../../utils/permissions';
 import {
@@ -288,6 +293,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
     shouldMarkCoaSent: boolean;
   } | null>(null);
   const [companyCo, setCompanyCo] = useState<CompanySnapshot>(FALLBACK_COMPANY);
+  const [senderDisplayNames, setSenderDisplayNames] = useState<SenderDisplayNames>(DEFAULT_SENDER_DISPLAY_NAMES);
   const [replyThreadMeta, setReplyThreadMeta] = useState<{
     threadId?: string;
     inReplyTo?: string;
@@ -556,6 +562,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
       const targetMailbox = isSupplierRoute ? 'kunal@avira.co.id' : 'sales@avira.co.id';
 
       const profilePromise = supabase.from('user_profiles').select('full_name').eq('id', user.id).maybeSingle();
+      const displayNamesPromise = loadSenderDisplayNames();
 
       // Check connection status via backend edge function (which bypasses RLS securely)
       // and fall back to direct query only for personal mailbox where RLS permits SELECT
@@ -600,11 +607,12 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
         }
       }
 
-      const profileRes = await profilePromise;
+      const [profileRes, displayNames] = await Promise.all([profilePromise, displayNamesPromise]);
       const fullName = profileRes.data?.full_name || '';
       setCurrentUserName(fullName);
+      setSenderDisplayNames(displayNames);
       setGmailConnected(isConnected);
-      return fullName;
+      return isSupplierRoute ? displayNames.kunal : displayNames.sales;
     } catch (err) {
       console.error('Error loading user info:', err);
       return '';
@@ -640,22 +648,24 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
 
   const generateBody = (
     emailMode: 'price' | 'followup' | 'coa' | 'general' | 'india' | 'china',
-    userName = currentUserName,
+    userName?: string,
     docs: CrmDoc[] = crmDocs,
     quoteOptsMap: Record<string, CustomerQuoteOptionInput[]> = {}
   ) => {
     const salutation = `<p>${escapeHtml(getSalutation(inquiry.contact_person))}</p>`;
-    const signature = buildCompanySignature(userName, companyCo);
+    const isSupplier = emailMode === 'india' || emailMode === 'china';
+    const mailboxDisplayName = userName || (isSupplier ? senderDisplayNames.kunal : senderDisplayNames.sales);
+    const signature = buildCompanySignature(mailboxDisplayName, companyCo);
 
     if (emailMode === 'india') {
-      const html = buildIndiaRfqEmail(allInquiries, companyCo);
+      const html = buildIndiaRfqEmail(allInquiries, companyCo, mailboxDisplayName);
       logEmailHtmlEvidence('Generated India email HTML', html, { mode: emailMode, inquiryIds: allInquiries.map(i => i.id) });
       setBody(html);
       return;
     }
 
     if (emailMode === 'china') {
-      const html = buildChinaRfqEmail(allInquiries, companyCo);
+      const html = buildChinaRfqEmail(allInquiries, companyCo, mailboxDisplayName);
       logEmailHtmlEvidence('Generated China email HTML', html, { mode: emailMode, inquiryIds: allInquiries.map(i => i.id) });
       setBody(html);
       return;
@@ -682,7 +692,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
       html += buildPriceTable(allInquiries, quoteOptsMap);
       html += `<p>Kami menantikan kabar baik dari Bapak/Ibu.</p>`;
       html += `<p>Terima kasih.</p>`;
-      html += `<p>Hormat kami,<br/><strong>SAPJ Sales Team</strong></p>`;
+      html += `<p>Hormat kami,<br/><strong>${escapeHtml(mailboxDisplayName)}</strong></p>`;
       logEmailHtmlEvidence('Generated HTML before inserting into editor', html, { mode: emailMode, inquiryIds: allInquiries.map(i => i.id) });
       setBody(html);
     } else if (emailMode === 'coa') {
@@ -710,13 +720,16 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
     const offeredPriceText = inquiry.offered_price
       ? `${inquiry.offered_price_currency || 'USD'} ${inquiry.offered_price.toLocaleString()}`
       : 'To be confirmed';
+    const templateSenderName = (mode === 'india' || mode === 'china')
+      ? senderDisplayNames.kunal
+      : senderDisplayNames.sales;
     setSubject(applyEmailTemplateVariables(template.subject, {
       ...inquiry, contact_person: getDisplayContactName(inquiry.contact_person),
-      user_name: currentUserName, offered_price: offeredPriceText,
+      user_name: templateSenderName, offered_price: offeredPriceText,
     }));
     const templatedBody = applyEmailTemplateVariables(template.body, {
       ...inquiry, contact_person: getDisplayContactName(inquiry.contact_person),
-      user_name: currentUserName, offered_price: offeredPriceText,
+      user_name: templateSenderName, offered_price: offeredPriceText,
     });
     logEmailHtmlEvidence('Template HTML before inserting into editor', templatedBody, { templateName: template.template_name });
     setBody(templatedBody);
@@ -1524,6 +1537,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
       : 'New Message';
   const isSupplierMode = mode === 'india' || mode === 'china';
   const displaySender = isSupplierMode ? 'kunal@avira.co.id' : 'sales@avira.co.id';
+  const displaySenderName = isSupplierMode ? senderDisplayNames.kunal : senderDisplayNames.sales;
   const windowCls = fullscreen
     ? 'fixed inset-4 z-50 flex flex-col bg-white rounded-xl shadow-2xl border border-gray-200'
     : 'fixed bottom-0 right-6 z-50 flex flex-col bg-white rounded-t-xl shadow-2xl border border-gray-200 w-[620px]';
@@ -1617,7 +1631,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
             <div className="flex items-center justify-between px-4 py-1.5 bg-gray-50/80 border-b border-gray-100 text-xs">
               <span className="text-gray-500 font-medium">From:</span>
               <span className="font-mono text-gray-700 bg-white border border-gray-200 px-2 py-0.5 rounded select-none text-[11px]">
-                Sending from: {displaySender}
+                Sending from: {displaySenderName} &lt;{displaySender}&gt;
               </span>
             </div>
 

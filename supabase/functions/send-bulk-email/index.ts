@@ -215,6 +215,16 @@ async function downloadAttachment(payload: AttachmentUrlPayload): Promise<Attach
   };
 }
 
+function formatFromHeader(fromName: string, fromEmail: string): string {
+  const cleanName = fromName.replace(/[\r\n\t]+/g, " ").replace(/\s{2,}/g, " ").trim();
+  if (!cleanName) return fromEmail;
+  if (/^[\x20-\x7E]+$/.test(cleanName)) {
+    const escaped = cleanName.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+    return `"${escaped}" <${fromEmail}>`;
+  }
+  return `${encodeMimeWord(cleanName)} <${fromEmail}>`;
+}
+
 function buildEmailMime(opts: {
   fromEmail: string;
   fromName: string;
@@ -230,7 +240,7 @@ function buildEmailMime(opts: {
 }): string {
   const { fromEmail, fromName, toEmail, cc, bcc, replyTo, inReplyTo, references, subject, htmlBody, attachments } = opts;
   const boundary = `boundary_${Date.now()}_${Math.random().toString(36).slice(2)}`;
-  const fromField = fromName ? `${encodeMimeWord(fromName)} <${fromEmail}>` : fromEmail;
+  const fromField = formatFromHeader(fromName, fromEmail);
   const encodedSubject = encodeMimeWord(subject);
 
   const ccHeader = joinEmails(cc);

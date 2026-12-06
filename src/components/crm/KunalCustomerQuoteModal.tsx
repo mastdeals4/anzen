@@ -17,7 +17,7 @@ import { type CompanySnapshot, FALLBACK_COMPANY } from '../../types/company';
 import { sendPricingWorkflowEmail, type PricingEmailAttachment } from '../../services/pricingEmail';
 import { resolveInquiryReplyContext, type ReplyContextLookupReason } from '../../utils/resolveInquiryReplyContext';
 import { DEFAULT_COMPANY_SELF_EMAILS, mergeCustomerDefaultCc } from '../../utils/gmailReplyAll';
-import { loadCustomerDefaultCc } from '../../services/sourcingRecipients';
+import { loadCustomerDefaultCc, loadSenderDisplayNames } from '../../services/sourcingRecipients';
 import { getSignedUrlCached } from '../../utils/signedUrlCache';
 import { findBankedDocumentsForProductMake } from '../../services/crm/documentBankService';
 import { CustomerPriceHistoryCard } from '../pricing/CustomerPriceHistoryCard';
@@ -186,12 +186,8 @@ export function KunalCustomerQuoteModal({ isOpen, onClose, inquiry, option, opti
   useEffect(() => {
     if (!isOpen) return;
     const init = async () => {
-      const { data: { user } } = await supabase.auth.getUser();
-      let name = '';
-      if (user) {
-        const { data: profile } = await supabase.from('user_profiles').select('full_name').eq('id', user.id).maybeSingle();
-        name = profile?.full_name || '';
-      }
+      const displayNames = await loadSenderDisplayNames();
+      const name = displayNames.sales;
       setUserName(name);
 
       const [coResult, docResult, inqResult] = await Promise.all([

@@ -300,7 +300,11 @@ export function buildIndiaRfqSubject(rows: IndiaRfqRow[]): string {
   });
 }
 
-export function buildIndiaRfqEmail(rows: IndiaRfqRow[], company?: CompanySnapshot | null): string {
+export function buildIndiaRfqEmail(
+  rows: IndiaRfqRow[],
+  company?: CompanySnapshot | null,
+  senderName = 'Kunal Lunkad'
+): string {
   const headerStyle = 'padding:10px 12px;border:1px solid #b7c9df;background:#073763;color:#ffffff;text-align:left;font-weight:700;font-size:13px;';
   const cellBase = 'padding:9px 12px;border:1px solid #d1d5db;color:#1f2937;font-size:13px;vertical-align:top;';
   const priceCell = 'padding:9px 12px;border:1px solid #d1d5db;color:#1f2937;font-size:13px;vertical-align:top;background:#fafff5;min-width:80px;';
@@ -336,9 +340,10 @@ export function buildIndiaRfqEmail(rows: IndiaRfqRow[], company?: CompanySnapsho
     </tr></thead><tbody>${body}</tbody>
   </table>`;
   const c = company ?? FALLBACK_COMPANY;
+  const safeSender = escapeHtml(senderName || 'Kunal Lunkad');
   let html = '<p>Dear Team,</p><p>Please provide your best quotation for the following requirement.</p>';
   html += table;
-  html += `<div style="font-family:Arial,Helvetica,sans-serif;color:#1f2937;line-height:1.45;font-size:14px;margin-top:18px;"><p style="margin:0 0 6px 0;">Thank you.</p><p style="margin:0 0 6px 0;">Best Regards,</p><p style="margin:0 0 6px 0;">Kunal Lunkad</p><p style="margin:0 0 4px 0;color:#073763;font-size:20px;font-weight:700;">${escapeHtml(c.company_name)}</p>${c.company_address ? `<p style="margin:0 0 6px 0;">${escapeHtml(c.company_address)}</p>` : ''}${c.company_email ? `<p style="margin:0 0 2px 0;"><span style="color:#0b66c3;">📧</span> <a href="mailto:${escapeHtml(c.company_email)}" style="color:#0b66c3;text-decoration:underline;">${escapeHtml(c.company_email)}</a></p>` : ''}${c.company_phone ? `<p style="margin:0 0 18px 0;color:#274e13;">📱 ${escapeHtml(c.company_phone)}</p>` : ''}<p style="margin:0;color:#073763;font-weight:700;font-style:italic;">APIs | Excipients | Formulations | Nutraceuticals | Herbal Extracts | Pharma Packaging Solutions | Technology Transfers</p></div>`;
+  html += `<div style="font-family:Arial,Helvetica,sans-serif;color:#1f2937;line-height:1.45;font-size:14px;margin-top:18px;"><p style="margin:0 0 6px 0;">Thank you.</p><p style="margin:0 0 6px 0;">Best Regards,</p><p style="margin:0 0 6px 0;">${safeSender}</p><p style="margin:0 0 4px 0;color:#073763;font-size:20px;font-weight:700;">${escapeHtml(c.company_name)}</p>${c.company_address ? `<p style="margin:0 0 6px 0;">${escapeHtml(c.company_address)}</p>` : ''}${c.company_email ? `<p style="margin:0 0 2px 0;"><span style="color:#0b66c3;">📧</span> <a href="mailto:${escapeHtml(c.company_email)}" style="color:#0b66c3;text-decoration:underline;">${escapeHtml(c.company_email)}</a></p>` : ''}${c.company_phone ? `<p style="margin:0 0 18px 0;color:#274e13;">📱 ${escapeHtml(c.company_phone)}</p>` : ''}<p style="margin:0;color:#073763;font-weight:700;font-style:italic;">APIs | Excipients | Formulations | Nutraceuticals | Herbal Extracts | Pharma Packaging Solutions | Technology Transfers</p></div>`;
   return html;
 }
 
@@ -463,7 +468,11 @@ export function buildChinaRfqSubject(items: IndiaRfqRow[]): string {
   return buildSupplierPricingSubject(items);
 }
 
-export function buildChinaRfqEmail(items: IndiaRfqRow[], company?: CompanySnapshot | null): string {
+export function buildChinaRfqEmail(
+  items: IndiaRfqRow[],
+  company?: CompanySnapshot | null,
+  senderName = 'Kunal Lunkad'
+): string {
   const headerStyle =
     'padding:10px 12px;border:1px solid #b7c9df;background:#073763;color:#ffffff;text-align:left;font-weight:700;font-size:13px;';
   const cellBase =
@@ -503,9 +512,10 @@ export function buildChinaRfqEmail(items: IndiaRfqRow[], company?: CompanySnapsh
     </tr></thead><tbody>${body}</tbody>
   </table>`;
   const c = company ?? FALLBACK_COMPANY;
+  const safeSender = escapeHtml(senderName || 'Kunal Lunkad');
   let html = '<p>Dear Team,</p><p>Please provide your best quotation for the following requirement.</p>';
   html += table;
-  html += `<div style="font-family:Arial,Helvetica,sans-serif;color:#1f2937;line-height:1.45;font-size:14px;margin-top:18px;"><p style="margin:0 0 6px 0;">Thank you.</p><p style="margin:0 0 6px 0;">Best Regards,</p><p style="margin:0 0 6px 0;">Kunal Lunkad</p><p style="margin:0 0 4px 0;color:#073763;font-size:20px;font-weight:700;">${escapeHtml(c.company_name)}</p>${c.company_address ? `<p style="margin:0 0 6px 0;">${escapeHtml(c.company_address)}</p>` : ''}${c.company_email ? `<p style="margin:0 0 2px 0;"><span style="color:#0b66c3;">📧</span> <a href="mailto:${escapeHtml(c.company_email)}" style="color:#0b66c3;text-decoration:underline;">${escapeHtml(c.company_email)}</a></p>` : ''}${c.company_phone ? `<p style="margin:0 0 18px 0;color:#274e13;">📱 ${escapeHtml(c.company_phone)}</p>` : ''}<p style="margin:0;color:#073763;font-weight:700;font-style:italic;">APIs | Excipients | Formulations | Nutraceuticals | Herbal Extracts | Pharma Packaging Solutions | Technology Transfers</p></div>`;
+  html += `<div style="font-family:Arial,Helvetica,sans-serif;color:#1f2937;line-height:1.45;font-size:14px;margin-top:18px;"><p style="margin:0 0 6px 0;">Thank you.</p><p style="margin:0 0 6px 0;">Best Regards,</p><p style="margin:0 0 6px 0;">${safeSender}</p><p style="margin:0 0 4px 0;color:#073763;font-size:20px;font-weight:700;">${escapeHtml(c.company_name)}</p>${c.company_address ? `<p style="margin:0 0 6px 0;">${escapeHtml(c.company_address)}</p>` : ''}${c.company_email ? `<p style="margin:0 0 2px 0;"><span style="color:#0b66c3;">📧</span> <a href="mailto:${escapeHtml(c.company_email)}" style="color:#0b66c3;text-decoration:underline;">${escapeHtml(c.company_email)}</a></p>` : ''}${c.company_phone ? `<p style="margin:0 0 18px 0;color:#274e13;">📱 ${escapeHtml(c.company_phone)}</p>` : ''}<p style="margin:0;color:#073763;font-weight:700;font-style:italic;">APIs | Excipients | Formulations | Nutraceuticals | Herbal Extracts | Pharma Packaging Solutions | Technology Transfers</p></div>`;
   return html;
 }
 
@@ -534,7 +544,8 @@ export function buildConsolidatedReminderSubject(route: 'india' | 'china', dateS
 export function buildConsolidatedReminderEmail(
   route: 'india' | 'china',
   items: ConsolidatedReminderRow[],
-  company?: CompanySnapshot | null
+  company?: CompanySnapshot | null,
+  senderName = 'Kunal Lunkad'
 ): string {
   const headerStyle =
     'padding:10px 12px;border:1px solid #b7c9df;background:#073763;color:#ffffff;text-align:left;font-weight:700;font-size:12px;';
@@ -575,12 +586,13 @@ export function buildConsolidatedReminderEmail(
   </table>`;
 
   const c = company ?? FALLBACK_COMPANY;
+  const safeSender = escapeHtml(senderName || 'Kunal Lunkad');
   let html = `<p>Dear Team,</p>`;
   html += `<p>Please find below the consolidated list of outstanding sourcing items requiring price or document updates as of today:</p>`;
   html += table;
   html += `<div style="font-family:Arial,Helvetica,sans-serif;color:#1f2937;line-height:1.45;font-size:14px;margin-top:18px;">
     <p style="margin:0 0 6px 0;">Warm regards,</p>
-    <p style="margin:0 0 6px 0;">Kunal Lunkad</p>
+    <p style="margin:0 0 6px 0;">${safeSender}</p>
     <p style="margin:0 0 4px 0;color:#073763;font-size:18px;font-weight:700;">${escapeHtml(c.company_name)}</p>
   </div>`;
   html += `<div style="margin-top:24px;padding:12px 14px;background:#f1f5f9;border-left:4px solid #64748b;font-family:Arial,Helvetica,sans-serif;font-size:11px;color:#475569;font-style:italic;">${REMINDER_DISCLAIMER_TEXT}</div>`;

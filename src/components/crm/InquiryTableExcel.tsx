@@ -30,6 +30,7 @@ import { GmailLikeComposer } from './GmailLikeComposer';
 import { ManufacturerOptionsManagerModal } from '../pricing/ManufacturerOptionsManagerModal';
 import { TaskFormModal } from '../tasks/TaskFormModal';
 import { OurSideChips } from './OurSideChips';
+import { isPurchasePriceReceived } from '../../utils/purchasePriceIndicator';
 import { PipelineStatusBadge, pipelineStatusOptions } from './PipelineStatusBadge';
 import { LostReasonModal } from './LostReasonModal';
 import { useAuth } from '../../contexts/AuthContext';
@@ -270,6 +271,9 @@ export function InquiryTableExcel({
         selling_currency: string | null;
         include_in_customer_quote: boolean | null;
         is_selected: boolean | null;
+        source_price?: number | null;
+        landed_cost_usd?: number | null;
+        is_accepted?: boolean | null;
       }>
     >
   >({});
@@ -542,7 +546,13 @@ return () => {
   }, [selectedInquiry?.id, selectedInquiry?.crm_contact_id]);
 
   useEffect(() => {
-    const ids = inquiries.map(i => i.id).filter(Boolean);
+    const ids = Array.from(
+      new Set(
+        inquiries
+          .flatMap(i => [i.id, i.canonical_inquiry_id])
+          .filter((v): v is string => Boolean(v))
+      )
+    );
     if (ids.length === 0) {
       setInquiryOptionsMap({});
       return;
@@ -556,7 +566,7 @@ return () => {
       const { data } = canSeePPrice
         ? await supabase
             .from('crm_inquiry_pricing_options')
-            .select('id, inquiry_id, offered_make, supplier, selling_price, selling_currency, include_in_customer_quote, is_selected')
+            .select('id, inquiry_id, offered_make, supplier, selling_price, selling_currency, include_in_customer_quote, is_selected, source_price, landed_cost_usd, is_accepted')
             .in('inquiry_id', ids)
         : await supabase.rpc('get_inquiry_alternative_sources', { p_inquiry_ids: ids });
       if (cancelled || !Array.isArray(data)) return;
@@ -572,6 +582,11 @@ return () => {
       cancelled = true;
     };
   }, [inquiries, canSeePPrice, canViewAltSources]);
+
+  const getInquiryPricingOptions = (inq: Pick<Inquiry, 'id' | 'canonical_inquiry_id'>) => [
+    ...(inquiryOptionsMap[inq.id] || []),
+    ...(inq.canonical_inquiry_id ? (inquiryOptionsMap[inq.canonical_inquiry_id] || []) : []),
+  ];
 
   const handleResizeStart = (column: string, e: React.MouseEvent) => {
     e.preventDefault();
@@ -3246,7 +3261,7 @@ return (
                         <button
                           onClick={() => {
                             const pricePendingInquiries = inquiries.filter(i =>
-                              (i.price_required ?? true) && !i.price_sent_at
+                              (i.price_required ?? true) && !isPurchasePriceReceived(i, getInquiryPricingOptions(i))
                             );
                             setFilteredData(pricePendingInquiries);
                             setOpenFilter(null);
@@ -3272,7 +3287,7 @@ return (
                         <button
                           onClick={() => {
                             const priceSentInquiries = inquiries.filter(i =>
-                              (i.price_required ?? true) && i.price_sent_at
+                              (i.price_required ?? true) && isPurchasePriceReceived(i, getInquiryPricingOptions(i))
                             );
                             setFilteredData(priceSentInquiries);
                             setOpenFilter(null);
@@ -3280,7 +3295,7 @@ return (
                           className="w-full flex items-center gap-2 p-2 hover:bg-green-50 rounded text-left text-sm"
                         >
                           <span className="w-5 h-5 rounded bg-green-100 text-green-700 flex items-center justify-center font-bold text-xs">P</span>
-                          <span>Price Sent</span>
+                          <span>Price Received</span>
                         </button>
                         <button
                           onClick={() => {
@@ -4006,6 +4021,7 @@ return (
                         <div className="flex items-center justify-between gap-1">
                           <OurSideChips
                             inquiry={inquiry}
+                            pricingOptions={getInquiryPricingOptions(inquiry)}
                             onMarkSent={canManage ? (type) => markRequirementSent(inquiry, type) : undefined}
                             onEditRequirements={canManage ? () => setEditingDocsInquiryId(editingDocsInquiryId === inquiry.id ? null : inquiry.id) : undefined}
                             documentTypes={getInquiryDocTypeLabels(inquiry)}
@@ -4294,6 +4310,7 @@ return (
                               <div className="flex items-center justify-center">
                                 <OurSideChips
                                   inquiry={{
+                                    purchase_price: item.purchase_price ?? null,
                                     price_required: priceRequired,
                                     coa_required: coaRequired,
                                     sample_required: sampleRequired,

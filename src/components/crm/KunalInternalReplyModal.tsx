@@ -12,6 +12,7 @@ import {
   type InternalPriceRow,
 } from '../../utils/emailFormatting';
 import { type CompanySnapshot, FALLBACK_COMPANY } from '../../types/company';
+import { loadSenderDisplayNames } from '../../services/sourcingRecipients';
 import { FloatingField, FLOAT_INPUT } from '../finance/FloatingField';
 import { SapRow } from '../finance/SapLayout';
 
@@ -146,12 +147,8 @@ export function KunalInternalReplyModal({ isOpen, onClose, inquiry, draft, sourc
   useEffect(() => {
     if (!isOpen) return;
     const init = async () => {
-      const { data: { user } } = await supabase.auth.getUser();
-      let name = '';
-      if (user) {
-        const { data: profile } = await supabase.from('user_profiles').select('full_name').eq('id', user.id).maybeSingle();
-        name = profile?.full_name || '';
-      }
+      const displayNames = await loadSenderDisplayNames();
+      const name = displayNames.kunal;
       setUserName(name);
 
       const [settingsResult, coResult] = await Promise.all([

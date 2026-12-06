@@ -1,7 +1,15 @@
 import { Paperclip } from 'lucide-react';
+import {
+  isPurchasePriceReceived,
+  type PurchasePriceIndicatorOption,
+} from '../../utils/purchasePriceIndicator';
 
 interface OurSideChipsProps {
   inquiry: {
+    id?: string | null;
+    canonical_inquiry_id?: string | null;
+    accepted_pricing_option_id?: string | null;
+    purchase_price?: number | string | null;
     price_required?: boolean;
     coa_required?: boolean;
     sample_required?: boolean;
@@ -13,6 +21,7 @@ interface OurSideChipsProps {
     agency_letter_sent_at?: string | null;
     others_sent_at?: string | null;
   };
+  pricingOptions?: PurchasePriceIndicatorOption[];
   compact?: boolean;
   onMarkSent?: (type: 'price' | 'coa' | 'sample' | 'agency_letter' | 'others') => void;
   onEditRequirements?: () => void;
@@ -20,7 +29,9 @@ interface OurSideChipsProps {
   onPreviewDocuments?: () => void;
 }
 
-export function OurSideChips({ inquiry, compact = false, onMarkSent, onEditRequirements, documentTypes = [], onPreviewDocuments }: OurSideChipsProps) {
+export function OurSideChips({ inquiry, pricingOptions, compact = false, onMarkSent, onEditRequirements, documentTypes = [], onPreviewDocuments }: OurSideChipsProps) {
+  const purchasePriceReceived = isPurchasePriceReceived(inquiry, pricingOptions);
+
   const requirements = [
     { type: 'price' as const, letter: 'P', required: inquiry.price_required ?? true, sent: inquiry.price_sent_at, label: 'Price' },
     { type: 'coa' as const, letter: 'C', required: inquiry.coa_required ?? true, sent: inquiry.coa_sent_at, label: 'COA' },
@@ -62,30 +73,37 @@ export function OurSideChips({ inquiry, compact = false, onMarkSent, onEditRequi
   // Always show 16px square letter buttons horizontally on a single line
   return (
     <div className="flex flex-nowrap gap-0.5 items-center whitespace-nowrap">
-      {requirements.filter(r => r.required).map(req => (
-        <button
-          key={req.type}
-          type="button"
-          onClick={(e) => {
-            e.stopPropagation();
-            onMarkSent?.(req.type);
-          }}
-          disabled={!onMarkSent}
-          className={`
-            no-compact inline-flex items-center justify-center shrink-0
-            w-4 h-4 rounded text-[9px] font-bold leading-none
-            transition-colors duration-150
-            ${req.sent
-              ? 'bg-green-100 text-green-700 hover:bg-green-200 cursor-pointer'
-              : 'bg-red-100 text-red-700 hover:bg-red-200 cursor-pointer'
-            }
-            ${!onMarkSent ? 'cursor-default' : ''}
-          `}
-          title={`${req.label}${req.sent ? ' - Sent (Click to unmark)' : ' - Pending (Click to mark as sent)'}`}
-        >
-          {req.letter}
-        </button>
-      ))}
+      {requirements.filter(r => r.required).map(req => {
+        const isDone = req.type === 'price' ? purchasePriceReceived : Boolean(req.sent);
+        const tooltip = req.type === 'price'
+          ? `${req.label}${purchasePriceReceived ? (req.sent ? ' - Purchase price received & sent' : ' - Purchase price received') : ' - Purchase price pending'}`
+          : `${req.label}${req.sent ? ' - Sent (Click to unmark)' : ' - Pending (Click to mark as sent)'}`;
+
+        return (
+          <button
+            key={req.type}
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onMarkSent?.(req.type);
+            }}
+            disabled={!onMarkSent}
+            className={`
+              no-compact inline-flex items-center justify-center shrink-0
+              w-4 h-4 rounded text-[9px] font-bold leading-none
+              transition-colors duration-150
+              ${isDone
+                ? 'bg-green-100 text-green-700 hover:bg-green-200 cursor-pointer'
+                : 'bg-red-100 text-red-700 hover:bg-red-200 cursor-pointer'
+              }
+              ${!onMarkSent ? 'cursor-default' : ''}
+            `}
+            title={tooltip}
+          >
+            {req.letter}
+          </button>
+        );
+      })}
       {onPreviewDocuments && (
         <button
           type="button"
