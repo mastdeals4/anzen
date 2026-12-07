@@ -204,6 +204,7 @@ Deno.serve(async (req: Request) => {
         "id, inquiry_number, company_name, product_name, specification, quantity, supplier_name, supplier_country, source_type, source_status, document_status, kunal_price_status, purchase_price, price_ready, quote_status, pipeline_status, last_sourcing_sent_at, last_reminder_sent_at, reminder_count"
       )
       .not("last_sourcing_sent_at", "is", null)
+      .eq("is_archived", false)
       .neq("source_status", "unavailable")
       .neq("source_status", "received")
       .order("last_sourcing_sent_at", { ascending: true });
@@ -218,6 +219,7 @@ Deno.serve(async (req: Request) => {
       const { data: optRows } = await supabase
         .from("crm_inquiry_pricing_options")
         .select("inquiry_id, source_price")
+        .eq("is_archived", false)
         .in("inquiry_id", candidateIds)
         .gt("source_price", 0);
       for (const o of optRows || []) {

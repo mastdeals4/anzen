@@ -155,6 +155,7 @@ export function SalesDashboard() {
         // SAFETY: purchase_price is deliberately excluded from select.
         supabase.from('crm_inquiries')
           .select('id,inquiry_number,company_name,product_name,specification,offered_price,offered_price_currency,kunal_price_status,source_status,quote_status,quote_sent_at,pipeline_status,price_ready,created_at')
+          .eq('is_archived', false)
           .is('canonical_inquiry_id', null)
           .or('offered_price.not.is.null,kunal_price_status.eq.entered,price_ready.eq.true')
           .is('quote_sent_at', null)
@@ -166,6 +167,7 @@ export function SalesDashboard() {
         supabase.from('crm_reminders')
           .select('id,title,due_date,reminder_type,inquiry_id,crm_inquiries(inquiry_number,company_name)')
           .eq('is_completed', false)
+          .eq('is_cancelled', false)
           .lt('due_date', todayStart.toISOString())
           .order('due_date', { ascending: true })
           .limit(20),
@@ -174,6 +176,7 @@ export function SalesDashboard() {
         supabase.from('crm_reminders')
           .select('id,title,due_date,reminder_type,inquiry_id,crm_inquiries(inquiry_number,company_name)')
           .eq('is_completed', false)
+          .eq('is_cancelled', false)
           .gte('due_date', todayStart.toISOString())
           .lt('due_date', tomorrowStart.toISOString())
           .order('due_date', { ascending: true })
@@ -182,6 +185,7 @@ export function SalesDashboard() {
         // Pending customer replies — quote sent 3+ days ago, deal still open
         supabase.from('crm_inquiries')
           .select('id,inquiry_number,company_name,product_name,quote_sent_at,pipeline_status')
+          .eq('is_archived', false)
           .is('canonical_inquiry_id', null)
           .eq('quote_status', 'sent')
           .lt('quote_sent_at', threeDaysAgo)

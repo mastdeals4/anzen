@@ -490,6 +490,7 @@ async function matchEmailToInquiry(
 
   const addCandidates = (rows: any[], baseScore: number, reason: string) => {
     for (const r of rows) {
+      if (r.is_archived) continue;
       if (!candidateMap.has(r.id)) {
         candidateMap.set(r.id, {
           id: r.id,
@@ -556,7 +557,7 @@ async function matchEmailToInquiry(
     if (threadInqIds.size > 0) {
       const { data: inqRows } = await supabase
         .from("crm_inquiries")
-        .select("id,inquiry_number,aceerp_no,product_name,company_name,supplier_name,specification,email_subject,mail_subject")
+        .select("id,inquiry_number,aceerp_no,product_name,company_name,supplier_name,specification,email_subject,mail_subject,is_archived")
         .in("id", Array.from(threadInqIds));
       if (inqRows) addCandidates(inqRows, 0.96, "Gmail thread ID matched");
     }
@@ -585,7 +586,7 @@ async function matchEmailToInquiry(
     if (pInqIds.length > 0) {
       const { data: inqRows } = await supabase
         .from("crm_inquiries")
-        .select("id,inquiry_number,aceerp_no,product_name,company_name,supplier_name,specification,email_subject,mail_subject")
+        .select("id,inquiry_number,aceerp_no,product_name,company_name,supplier_name,specification,email_subject,mail_subject,is_archived")
         .in("id", pInqIds);
       if (inqRows) addCandidates(inqRows, 0.94, "In-Reply-To / References header matched");
     }
@@ -595,7 +596,7 @@ async function matchEmailToInquiry(
   if (aceErp) {
     const { data: byAce } = await supabase
       .from("crm_inquiries")
-      .select("id,inquiry_number,aceerp_no,product_name,company_name,supplier_name,specification,email_subject,mail_subject")
+      .select("id,inquiry_number,aceerp_no,product_name,company_name,supplier_name,specification,email_subject,mail_subject,is_archived")
       .ilike("aceerp_no", aceErp)
       .limit(20);
     if (byAce && byAce.length > 0) {
@@ -607,7 +608,7 @@ async function matchEmailToInquiry(
     const baseInqNum = inqNum.replace(/\.\d+$/, "");
     const { data: byInq } = await supabase
       .from("crm_inquiries")
-      .select("id,inquiry_number,aceerp_no,product_name,company_name,supplier_name,specification,email_subject,mail_subject")
+      .select("id,inquiry_number,aceerp_no,product_name,company_name,supplier_name,specification,email_subject,mail_subject,is_archived")
       .or(`inquiry_number.eq.${baseInqNum},inquiry_number.ilike.${baseInqNum}.%`)
       .limit(30);
     if (byInq && byInq.length > 0) {
@@ -625,7 +626,7 @@ async function matchEmailToInquiry(
       const prInqIds = byPr.map((p: any) => p.inquiry_id).filter(Boolean);
       const { data: inqRows } = await supabase
         .from("crm_inquiries")
-        .select("id,inquiry_number,aceerp_no,product_name,company_name,supplier_name,specification,email_subject,mail_subject")
+        .select("id,inquiry_number,aceerp_no,product_name,company_name,supplier_name,specification,email_subject,mail_subject,is_archived")
         .in("id", prInqIds);
       if (inqRows) addCandidates(inqRows, 0.92, `Price request number exact (${prNum})`);
     }

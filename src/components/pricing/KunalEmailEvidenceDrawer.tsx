@@ -759,7 +759,7 @@ export function KunalEmailEvidenceDrawer({
                                                       showToast({ type: 'warning', title: 'File Unavailable', message: 'Attachment cannot be opened directly.' });
                                                     }
                                                   }}
-                                                  disabled={isBusy}
+                                                  disabled={isBusy || (!att.storagePath && !att.attachmentId)}
                                                   className="px-1.5 py-0.5 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded text-[10px] flex items-center gap-0.5 cursor-pointer disabled:opacity-40"
                                                   title="View attachment"
                                                 >
@@ -777,7 +777,7 @@ export function KunalEmailEvidenceDrawer({
                                                       showToast({ type: 'warning', title: 'File Unavailable', message: 'Attachment cannot be downloaded directly.' });
                                                     }
                                                   }}
-                                                  disabled={isBusy}
+                                                  disabled={isBusy || (!att.storagePath && !att.attachmentId)}
                                                   className="px-1.5 py-0.5 bg-gray-100 hover:bg-gray-200 text-gray-700 rounded text-[10px] flex items-center gap-0.5 cursor-pointer disabled:opacity-40"
                                                   title="Download attachment"
                                                 >

@@ -42,9 +42,14 @@ import {
 import {
   buildSupplierQuotationDrafts,
   calculateSupplierOfferPricing,
+  matchProductsToInquiries,
+  suggestAttachmentMapping,
   type ExtractedSupplierOffer,
   type ExtractedSupplierProduct,
   type OfferCalculatorOverrides,
+  type SuggestedDocScope,
+  type SuggestedDocType,
+  type UnmappedPriceAmount,
 } from '../../utils/supplierQuotationExtractor';
 import { fetchAttachmentBlob } from '../../services/kunalIndiaPrice';
 
@@ -145,8 +150,24 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
   const [extractSummary, setExtractSummary] = useState('');
   const [extractAiType, setExtractAiType] = useState('India Supplier Price');
   const [extractProducts, setExtractProducts] = useState<ExtractedSupplierProduct[]>([]);
-  const [extractMatchedInquiryId, setExtractMatchedInquiryId] = useState<string>('');
+  const [extractExpandedProductIds, setExtractExpandedProductIds] = useState<Set<string>>(new Set());
+  const [extractUnmappedAmounts, setExtractUnmappedAmounts] = useState<UnmappedPriceAmount[]>([]);
+  const [extractRequestedCount, setExtractRequestedCount] = useState<number>(0);
   const [extractCandidateInquiries, setExtractCandidateInquiries] = useState<InquirySearchRow[]>([]);
+  const [extractAttachments, setExtractAttachments] = useState<Array<{
+    key: string;
+    messageId: string;
+    attachmentId: string;
+    filename: string;
+    mimeType?: string;
+    size?: number;
+    documentType: SuggestedDocType;
+    scope: SuggestedDocScope;
+    selectedProductIds: string[];
+    make: string;
+    storagePath: string | null;
+    saving: boolean;
+  }>>([]);
   const [pricingConfig, setPricingConfig] = useState<PricingConfig>(DEFAULT_CONFIG);
   const [calcOverrides, setCalcOverrides] = useState<Record<string, OfferCalculatorOverrides>>({});
   const [expandedCalcOfferId, setExpandedCalcOfferId] = useState<string | null>(null);
@@ -441,8 +462,8 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
     setExpandedCalcOfferId(null);
 
     try {
-      // 1. Load canonical pricing settings + check for existing non-dismissed review
-      const [loadedCfg, { data: existingReviews }, { data: recentInquiries }] = await Promise.all([
+      // 1. Load canonical pricing settings + check for existing non-dismissed review + thread links + saved docs
+      const [loadedCfg, { data: existingReviews }, { data: recentInquiries }, { data: threadLinks }, { data: savedDocs }] = await Promise.all([
         loadPricingConfig().catch(() => DEFAULT_CONFIG),
         supabase
           .from('kunal_ai_email_reviews')
@@ -450,9 +471,18 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
           .or(`gmail_message_id.eq.${selectedMessage.gmailMessageId},gmail_thread_id.eq.${selectedMessage.threadId}`),
         supabase
           .from('crm_inquiries')
-          .select('id, inquiry_number, aceerp_no, product_name, specification, quantity, company_name, status, inquiry_date, email_subject, mail_subject')
+          .select('id, inquiry_number, aceerp_no, product_name, specification, quantity, company_name, requested_make, status, inquiry_date, email_subject, mail_subject, is_archived')
+          .eq('is_archived', false)
           .order('inquiry_date', { ascending: false })
-          .limit(60),
+          .limit(80),
+        supabase
+          .from('email_inquiry_links')
+          .select('inquiry_id')
+          .or(`gmail_message_id.eq.${selectedMessage.gmailMessageId},gmail_thread_id.eq.${selectedMessage.threadId}`),
+        supabase
+          .from('crm_product_documents')
+          .select('id, original_file_name, storage_path, document_type, make')
+          .eq('source_gmail_message_id', selectedMessage.gmailMessageId),
       ]);
 
       setPricingConfig(loadedCfg);
@@ -535,6 +565,24 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
         mail_subject: r.mail_subject || null,
       }));
 
+      const threadLinkedIds = Array.from(
+        new Set(((threadLinks || []) as any[]).map((l) => l.inquiry_id).filter(Boolean))
+      ) as string[];
+
+      if (threadLinkedIds.length > 0) {
+        const { data: archivedThreadInqs } = await supabase
+          .from('crm_inquiries')
+          .select('id, inquiry_number, product_name')
+          .in('id', threadLinkedIds)
+          .eq('is_archived', true);
+        if (archivedThreadInqs && archivedThreadInqs.length > 0) {
+          const archivedNums = archivedThreadInqs.map((a: any) => a.inquiry_number).join(', ');
+          setExtractDuplicateWarning(
+            `Archived Inquiry Notice: This thread is linked to archived inquiry (${archivedNums}). New active pricing cannot be attached unless an authorized user reopens the inquiry in Archive View.`
+          );
+        }
+      }
+
       const subjectMatches = cleanEmailSubj.length >= 4
         ? allInqRows.filter(
             (r) =>
@@ -542,26 +590,39 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
               normalizeSubj(r.email_subject) === cleanEmailSubj
           )
         : [];
-      const inqNumMatch = draft.products[0]?.inquiryNumber
-        ? allInqRows.filter((r) => r.inquiry_number === draft.products[0].inquiryNumber)
+      const threadMatchedInqs = threadLinkedIds.length > 0
+        ? allInqRows.filter((r) => threadLinkedIds.includes(r.id))
         : [];
 
-      const preMatchedId =
-        activeDup?.matched_inquiry_id ||
-        (inqNumMatch.length === 1 ? inqNumMatch[0].id : '') ||
-        (subjectMatches.length === 1 ? subjectMatches[0].id : '');
-
       const candidateList =
-        subjectMatches.length > 0
-          ? subjectMatches
-          : allInqRows;
+        threadMatchedInqs.length > 0
+          ? [...threadMatchedInqs, ...allInqRows.filter((r) => !threadLinkedIds.includes(r.id))]
+          : subjectMatches.length > 0
+            ? [...subjectMatches, ...allInqRows.filter((r) => !subjectMatches.some((s) => s.id === r.id))]
+            : allInqRows;
+
+      const linkedProducts = matchProductsToInquiries(
+        draft.products,
+        candidateList.map((c) => ({
+          id: c.id,
+          inquiry_number: c.inquiry_number,
+          ace_erp_no: c.ace_erp_no,
+          product_name: c.product_name,
+          specification: c.specification,
+          company_name: c.company_name,
+        })),
+        threadLinkedIds
+      );
+
       setExtractCandidateInquiries(candidateList);
-      setExtractMatchedInquiryId(preMatchedId);
+      setExtractUnmappedAmounts(draft.unmappedAmounts);
+      const requestedBase = threadLinkedIds.length > 0 ? threadLinkedIds.length : subjectMatches.length;
+      setExtractRequestedCount(Math.max(requestedBase, linkedProducts.length));
 
       // Initialize default calculator overrides for each offer using canonical pricing config
       const defaultInrRate = getEffectiveINRRate(loadedCfg);
       const initOverrides: Record<string, OfferCalculatorOverrides> = {};
-      for (const prod of draft.products) {
+      for (const prod of linkedProducts) {
         for (const off of prod.offers) {
           initOverrides[off.id] = {
             containerType: '20ft',
@@ -578,13 +639,42 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
         }
       }
 
+      const rawAtts = (targetMsg.attachments && targetMsg.attachments.length > 0)
+        ? targetMsg.attachments
+        : selectedMessage.attachments || [];
+      const docsByName = new Map(
+        ((savedDocs || []) as any[]).map((d) => [String(d.original_file_name || '').toLowerCase(), d])
+      );
+      setExtractAttachments(
+        rawAtts.map((att, idx) => {
+          const suggestion = suggestAttachmentMapping(att.filename || `attachment-${idx + 1}.pdf`, linkedProducts);
+          const existingDoc = docsByName.get((att.filename || '').toLowerCase());
+          return {
+            key: `${targetMsg.messageId}:${att.attachmentId || idx}`,
+            messageId: targetMsg.messageId || selectedMessage.gmailMessageId,
+            attachmentId: att.attachmentId,
+            filename: att.filename || `attachment-${idx + 1}.pdf`,
+            mimeType: att.mimeType,
+            size: att.size,
+            documentType: (existingDoc?.document_type as SuggestedDocType) || suggestion.documentType,
+            scope: suggestion.scope,
+            selectedProductIds: suggestion.suggestedProductIds,
+            make: existingDoc?.make || suggestion.suggestedMake,
+            storagePath: existingDoc?.storage_path || null,
+            saving: false,
+          };
+        })
+      );
+
       setCalcOverrides(initOverrides);
-      setExtractProducts(draft.products);
+      setExtractProducts(linkedProducts);
+      // Keep cards compact by default; expand only products that need manual link
+      setExtractExpandedProductIds(
+        new Set(linkedProducts.filter((p) => p.matchStatus === 'needs_manual_link').map((p) => p.id))
+      );
+      const pricedCount = linkedProducts.filter((p) => p.offers.some((o) => (o.sourcePrice ?? 0) > 0)).length;
       setExtractSummary(
-        `Supplier quotation from ${draft.supplierName || parsedFrom.email} (${draft.products.reduce(
-          (acc, p) => acc + p.offers.length,
-          0
-        )} offer(s))`
+        `Supplier quotation from ${draft.supplierName || parsedFrom.email} (${pricedCount} product(s) priced)`
       );
       setExtractAiType('India Supplier Price');
       setExtractModalOpen(true);
@@ -608,17 +698,43 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
       const { data: userData } = await supabase.auth.getUser();
       const actorId = userData?.user?.id || null;
 
-      // Flatten each product's offers into canonical `extractionRows` for PricingWorksheet.tsx
+      // Flatten ONLY quoted offers into canonical `extractionRows` (never create zero-price placeholders).
+      // Each product uses its OWN matchedInquiryId — never a single global inquiry ID.
       const extractionRows: any[] = [];
+      const unquotedProducts: any[] = [];
+      const allLinkedInquiryIds = new Set<string>();
+
       for (const prod of validProducts) {
-        for (const off of prod.offers) {
+        const prodMatchedId = prod.matchedInquiryId || null;
+        const matchedInqForProd = prodMatchedId
+          ? extractCandidateInquiries.find((i) => i.id === prodMatchedId)
+          : undefined;
+        if (prodMatchedId) allLinkedInquiryIds.add(prodMatchedId);
+
+        const validOffers = prod.offers.filter(
+          (off) => off.sourcePrice !== null && Number.isFinite(Number(off.sourcePrice)) && Number(off.sourcePrice) > 0
+        );
+
+        if (validOffers.length === 0) {
+          unquotedProducts.push({
+            product_name: prod.productName.trim(),
+            specification: prod.specification.trim() || null,
+            matched_inquiry_id: prodMatchedId,
+            inquiry_number: matchedInqForProd?.inquiry_number || prod.inquiryNumber.trim() || null,
+            documents_required: prod.documentsRequired.trim() || null,
+            status: 'awaiting_supplier',
+          });
+          continue;
+        }
+
+        for (const off of validOffers) {
           const ov = calcOverrides[off.id];
           const calc = calculateSupplierOfferPricing(off, prod.quantity, pricingConfig, ov);
           extractionRows.push({
             product_name: prod.productName.trim(),
             item_code: prod.itemCode.trim() || null,
-            inquiry_number: prod.inquiryNumber.trim() || null,
-            aceerp_no: prod.aceerpNo.trim() || null,
+            inquiry_number: matchedInqForProd?.inquiry_number || prod.inquiryNumber.trim() || null,
+            aceerp_no: matchedInqForProd?.ace_erp_no || prod.aceerpNo.trim() || null,
             requested_make: prod.requestedMake.trim() || null,
             offered_make: off.offeredMake.trim() || null,
             alternate_make: off.alternateMake.trim() || null,
@@ -627,12 +743,15 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
             source_price: off.sourcePrice,
             source_currency: off.sourceCurrency,
             unit: off.priceUnit || prod.unit || 'KG',
+            packing: off.packing.trim() || null,
+            moq: off.moq.trim() || null,
+            documents_required: prod.documentsRequired.trim() || null,
             quantity: prod.quantity.trim() || null,
             specification: prod.specification.trim() || null,
             delivery: prod.deliveryDate.trim() || null,
             quotation_validity: prod.quotationValidity.trim() || null,
             remark: off.remark.trim() || null,
-            matched_inquiry_id: extractMatchedInquiryId || null,
+            matched_inquiry_id: prodMatchedId,
             landed_cost_usd: calc.landedCostUsd,
             suggested_quote_usd: calc.suggestedQuoteUsd,
             quote_price: calc.quotePrice,
@@ -641,9 +760,11 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
         }
       }
 
-      const primary = validProducts[0];
+      const primary = validProducts.find((p) => p.offers.some((o) => (o.sourcePrice ?? 0) > 0)) || validProducts[0];
       const primaryOffer = primary.offers[0];
-      const matchedInq = extractCandidateInquiries.find((i) => i.id === extractMatchedInquiryId);
+      const primaryMatchedId = primary.matchedInquiryId || null;
+      const matchedInq = primaryMatchedId ? extractCandidateInquiries.find((i) => i.id === primaryMatchedId) : undefined;
+      const allQuotedLinked = extractionRows.length > 0 && extractionRows.every((r) => Boolean(r.matched_inquiry_id));
 
       // Save ONLY as a draft in kunal_ai_email_reviews (`action_status: 'pending_review'`).
       // Never auto-publish to crm_inquiries.price_ready / offered_price.
@@ -658,12 +779,12 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
         offered_make: primaryOffer?.offeredMake?.trim() || null,
         source_price: primaryOffer?.sourcePrice ?? null,
         source_currency: primaryOffer?.sourceCurrency || 'INR',
-        matched_inquiry_id: extractMatchedInquiryId || null,
+        matched_inquiry_id: primaryMatchedId,
         confidence: 1.0,
         summary: extractSummary.trim() || null,
-        suggested_action: `Review ${extractionRows.length} supplier offer(s) in Kunal Pricing Queue`,
+        suggested_action: `Review ${extractionRows.length} supplier offer(s) across ${allLinkedInquiryIds.size || 1} inquiry(s) in Kunal Pricing Queue`,
         has_attachments: selectedMessage.hasAttachments,
-        action_status: extractMatchedInquiryId ? 'pending_review' : 'needs_manual_link',
+        action_status: allQuotedLinked ? 'pending_review' : 'needs_manual_link',
         scanned_by: actorId,
         raw_result: {
           manualExtraction: true,
@@ -671,6 +792,8 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
           matchedInquiryNumber: matchedInq?.inquiry_number || primary.inquiryNumber || null,
           aceerpNo: matchedInq?.ace_erp_no || primary.aceerpNo || null,
           extractionRows,
+          unquotedProducts,
+          unmappedAmounts: extractUnmappedAmounts,
           sourceEmail: {
             messageId: selectedMessage.gmailMessageId,
             threadId: selectedMessage.threadId,
@@ -679,7 +802,14 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
             cc: selectedMessage.cc,
             subject: selectedMessage.subject,
             date: selectedMessage.timestamp,
-            attachments: selectedMessage.attachments,
+            attachments: extractAttachments.map((a) => ({
+              attachmentId: a.attachmentId,
+              filename: a.filename,
+              mimeType: a.mimeType,
+              size: a.size,
+              documentType: a.documentType,
+              storagePath: a.storagePath,
+            })),
           },
           dismissed: false,
         },
@@ -691,29 +821,33 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
 
       if (error) throw error;
 
-      // Best-effort deduplicated link in email_inquiry_links if inquiry selected
-      if (extractMatchedInquiryId) {
+      // Preserve email_inquiry_links for EVERY linked product inquiry (multi-link)
+      for (const inqId of allLinkedInquiryIds) {
         const { data: existingLink } = await supabase
           .from('email_inquiry_links')
           .select('id')
-          .eq('inquiry_id', extractMatchedInquiryId)
+          .eq('inquiry_id', inqId)
           .eq('gmail_message_id', selectedMessage.gmailMessageId)
           .maybeSingle();
         if (!existingLink) {
           await supabase.from('email_inquiry_links').insert({
             gmail_message_id: selectedMessage.gmailMessageId,
             gmail_thread_id: selectedMessage.threadId,
-            inquiry_id: extractMatchedInquiryId,
+            inquiry_id: inqId,
             link_type: 'source_reply',
             created_by: actorId,
           }).then(() => {}, () => {});
         }
       }
 
+      const linkedNumbers = Array.from(allLinkedInquiryIds)
+        .map((id) => extractCandidateInquiries.find((i) => i.id === id)?.inquiry_number)
+        .filter((n): n is string => Boolean(n));
+
       setExtractModalOpen(false);
       setActionBanner({
         type: 'success',
-        text: `Saved draft with ${extractionRows.length} supplier offer(s) for ${primary.productName.trim()} to Kunal Pricing Queue.`,
+        text: `Saved draft with ${extractionRows.length} supplier offer(s) across ${allLinkedInquiryIds.size} linked inquiry(s) to Kunal Pricing Queue.`,
       });
       setMessages((prev) =>
         prev.map((m) =>
@@ -721,10 +855,8 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
             ? {
                 ...m,
                 hasAiReview: true,
-                aiReviewStatus: extractMatchedInquiryId ? 'pending_review' : 'needs_manual_link',
-                linkedInquiryNumbers: matchedInq
-                  ? Array.from(new Set([...m.linkedInquiryNumbers, matchedInq.inquiry_number]))
-                  : m.linkedInquiryNumbers,
+                aiReviewStatus: allQuotedLinked ? 'pending_review' : 'needs_manual_link',
+                linkedInquiryNumbers: Array.from(new Set([...m.linkedInquiryNumbers, ...linkedNumbers])),
               }
             : m
         )
@@ -745,7 +877,8 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
     try {
       let query = supabase
         .from('crm_inquiries')
-        .select('id, inquiry_number, ace_erp_no, product_name, specification, quantity, company_name, status, inquiry_date')
+        .select('id, inquiry_number, aceerp_no, product_name, specification, quantity, company_name, status, inquiry_date')
+        .eq('is_archived', false)
         .order('inquiry_date', { ascending: false })
         .limit(30);
 
@@ -753,13 +886,18 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
       if (q) {
         const safe = q.replace(/[%_,()]/g, ' ').trim();
         query = query.or(
-          `inquiry_number.ilike.%${safe}%,ace_erp_no.ilike.%${safe}%,product_name.ilike.%${safe}%,company_name.ilike.%${safe}%`
+          `inquiry_number.ilike.%${safe}%,aceerp_no.ilike.%${safe}%,product_name.ilike.%${safe}%,company_name.ilike.%${safe}%`
         );
       }
 
       const { data, error } = await query;
       if (error) throw error;
-      setInquiryResults((data || []) as InquirySearchRow[]);
+      setInquiryResults(
+        ((data || []) as any[]).map((r) => ({
+          ...r,
+          ace_erp_no: r.aceerp_no || null,
+        })) as InquirySearchRow[]
+      );
     } catch (err: any) {
       setActionBanner({ type: 'error', text: err?.message || 'Failed to search inquiries.' });
     } finally {
@@ -1307,41 +1445,57 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
                 </div>
               )}
 
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                <div className="md:col-span-2">
-                  <label className="block text-[11px] font-medium text-gray-600 mb-1">
-                    Linked CRM Inquiry / ACE Ref
-                  </label>
-                  <select
-                    value={extractMatchedInquiryId}
-                    onChange={(e) => setExtractMatchedInquiryId(e.target.value)}
-                    className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded bg-white"
-                  >
-                    <option value="">-- Select Inquiry (Needs Manual Link) --</option>
-                    {extractCandidateInquiries.map((inq) => (
-                      <option key={inq.id} value={inq.id}>
-                        {inq.inquiry_number}
-                        {inq.ace_erp_no ? ` [ACE ${inq.ace_erp_no}]` : ''} — {inq.product_name || 'Product'} ({inq.company_name || 'Customer'})
-                      </option>
-                    ))}
-                  </select>
+              {extractUnmappedAmounts.length > 0 && (
+                <div className="p-2.5 text-xs bg-red-50 text-red-800 border border-red-200 rounded flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <div>
+                    <span className="font-semibold">Unmapped price amounts detected ({extractUnmappedAmounts.length})</span> — not auto-attached to any product:
+                    <ul className="list-disc ml-4 mt-1">
+                      {extractUnmappedAmounts.map((u, idx) => (
+                        <li key={idx}>{u.currency} {u.price}/{u.unit} — <span className="text-gray-600">{u.rawLine}</span></li>
+                      ))}
+                    </ul>
+                  </div>
                 </div>
-                <div>
-                  <label className="block text-[11px] font-medium text-gray-600 mb-1">
-                    Classification Type
-                  </label>
-                  <select
-                    value={extractAiType}
-                    onChange={(e) => setExtractAiType(e.target.value)}
-                    className="w-full px-2.5 py-1.5 text-xs border border-gray-300 rounded bg-white"
-                  >
-                    <option value="India Supplier Price">India Supplier Price</option>
-                    <option value="India Quotation">India Quotation</option>
-                    <option value="India Document">India Document</option>
-                    <option value="India Follow-up">India Follow-up</option>
-                  </select>
-                </div>
-              </div>
+              )}
+
+              {/* A. Supplier Reply Header */}
+              {(() => {
+                const pricedCount = extractProducts.filter((p) => p.offers.some((o) => (o.sourcePrice ?? 0) > 0)).length;
+                const totalRequested = Math.max(extractRequestedCount, extractProducts.length);
+                const awaitingCount = Math.max(0, totalRequested - pricedCount);
+                const firstMatchedInq = extractProducts
+                  .map((p) => extractCandidateInquiries.find((c) => c.id === p.matchedInquiryId))
+                  .find(Boolean);
+                return (
+                  <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="space-y-0.5">
+                      <div className="font-semibold text-gray-900">
+                        {selectedMessage?.from || 'Supplier Reply'}
+                      </div>
+                      <div className="text-[11px] text-gray-600">
+                        {selectedMessage?.subject} · {firstMatchedInq?.company_name ? `Customer: ${firstMatchedInq.company_name}` : 'Thread Review'}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <span className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-100 text-emerald-800">
+                        {pricedCount} of {totalRequested} products priced{awaitingCount > 0 ? ` · ${awaitingCount} awaiting supplier` : ''}
+                      </span>
+                      <select
+                        value={extractAiType}
+                        onChange={(e) => setExtractAiType(e.target.value)}
+                        aria-label="Classification Type"
+                        className="px-2 py-1 text-[11px] border border-gray-300 rounded bg-white"
+                      >
+                        <option value="India Supplier Price">India Supplier Price</option>
+                        <option value="India Quotation">India Quotation</option>
+                        <option value="India Document">India Document</option>
+                        <option value="India Follow-up">India Follow-up</option>
+                      </select>
+                    </div>
+                  </div>
+                );
+              })()}
 
               <div>
                 <label className="block text-[11px] font-medium text-gray-600 mb-1">
@@ -1355,31 +1509,134 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
                 />
               </div>
 
-              <div className="space-y-4">
-                {extractProducts.map((prod, pIdx) => (
+              {/* B. Compact Per-Product Cards */}
+              <div className="space-y-3">
+                {extractProducts.map((prod, pIdx) => {
+                  const isExpanded = extractExpandedProductIds.has(prod.id);
+                  const matchedInq = extractCandidateInquiries.find((c) => c.id === prod.matchedInquiryId);
+                  const firstOffer = prod.offers[0];
+                  const toggleExpanded = () => {
+                    setExtractExpandedProductIds((prev) => {
+                      const next = new Set(prev);
+                      if (next.has(prod.id)) next.delete(prod.id);
+                      else next.add(prod.id);
+                      return next;
+                    });
+                  };
+                  return (
                   <div
                     key={prod.id}
-                    className="border border-gray-200 rounded-lg bg-gray-50/60 p-3.5 space-y-3"
+                    className="border border-gray-200 rounded-lg bg-gray-50/60 p-3 space-y-2.5"
                   >
-                    {/* Product Header */}
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-semibold text-gray-900">
-                        Product #{pIdx + 1} — {prod.productName || 'Unspecified Product'}
-                      </span>
-                      {extractProducts.length > 1 && (
+                    {/* Compact Product Summary Row */}
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <button
                           type="button"
-                          onClick={() =>
-                            setExtractProducts((prev) => prev.filter((p) => p.id !== prod.id))
-                          }
-                          className="text-[11px] text-red-600 hover:underline inline-flex items-center gap-1"
+                          onClick={toggleExpanded}
+                          className="text-xs font-semibold text-gray-900 hover:text-blue-700 inline-flex items-center gap-1"
                         >
-                          <Trash2 className="w-3 h-3" />
-                          Remove Product
+                          <span>{isExpanded ? '▼' : '▶'}</span>
+                          <span>#{pIdx + 1} {prod.productName || 'Unspecified Product'}</span>
+                          {prod.specification && (
+                            <span className="px-1.5 py-0.5 text-[10px] rounded bg-slate-200 text-slate-700 font-medium">
+                              {prod.specification}
+                            </span>
+                          )}
                         </button>
-                      )}
+                        {prod.offers.length === 0 ? (
+                          <span className="px-1.5 py-0.5 text-[10px] rounded bg-amber-100 text-amber-800 font-medium">
+                            No Price Received / Waiting Supplier
+                          </span>
+                        ) : (
+                          <>
+                            <span className="px-1.5 py-0.5 text-[10px] rounded bg-blue-100 text-blue-800 font-mono font-medium">
+                              {firstOffer.sourceCurrency} {firstOffer.sourcePrice}/{firstOffer.priceUnit}
+                            </span>
+                            {firstOffer.offeredMake && (
+                              <span className="px-1.5 py-0.5 text-[10px] rounded bg-indigo-50 text-indigo-700 border border-indigo-200">
+                                Make: {firstOffer.offeredMake}
+                              </span>
+                            )}
+                            {firstOffer.packing && (
+                              <span className="px-1.5 py-0.5 text-[10px] rounded bg-gray-100 text-gray-700 border border-gray-200">
+                                Pack: {firstOffer.packing}
+                              </span>
+                            )}
+                            {prod.offers.length >= 2 && (
+                              <span className="px-1.5 py-0.5 text-[10px] rounded bg-purple-100 text-purple-800 font-semibold">
+                                Options ({prod.offers.length})
+                              </span>
+                            )}
+                          </>
+                        )}
+                        {prod.documentsRequired && (
+                          <span className="px-1.5 py-0.5 text-[10px] rounded bg-teal-50 text-teal-800 border border-teal-200">
+                            Docs Req: {prod.documentsRequired}
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`px-1.5 py-0.5 text-[10px] rounded font-medium ${
+                            matchedInq
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : 'bg-amber-100 text-amber-800'
+                          }`}
+                        >
+                          {matchedInq ? `Linked: ${matchedInq.inquiry_number}` : 'Needs Manual Link'}
+                        </span>
+                        {extractProducts.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExtractProducts((prev) => prev.filter((p) => p.id !== prod.id))
+                            }
+                            className="text-[11px] text-red-600 hover:underline inline-flex items-center gap-1"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
                     </div>
 
+                    {/* Per-Product CRM Inquiry Selector (always visible for quick verification) */}
+                    <div>
+                      <select
+                        aria-label={`Linked CRM Inquiry for ${prod.productName}`}
+                        value={prod.matchedInquiryId}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          const chosen = extractCandidateInquiries.find((c) => c.id === val);
+                          setExtractProducts((prev) =>
+                            prev.map((p) =>
+                              p.id === prod.id
+                                ? {
+                                    ...p,
+                                    matchedInquiryId: val,
+                                    matchStatus: val ? 'auto_matched' : 'needs_manual_link',
+                                    inquiryNumber: chosen?.inquiry_number || p.inquiryNumber,
+                                    aceerpNo: chosen?.ace_erp_no || p.aceerpNo,
+                                  }
+                                : p
+                            )
+                          );
+                        }}
+                        className="w-full px-2 py-1 text-xs border border-gray-300 rounded bg-white"
+                      >
+                        <option value="">-- Select CRM Inquiry for {prod.productName || 'Product'} (Needs Manual Link) --</option>
+                        {extractCandidateInquiries.map((inq) => (
+                          <option key={inq.id} value={inq.id}>
+                            {inq.inquiry_number}
+                            {inq.ace_erp_no ? ` [ACE ${inq.ace_erp_no}]` : ''} — {inq.product_name || 'Product'} ({inq.company_name || 'Customer'})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    {isExpanded && (
+                    <div className="space-y-3 pt-2 border-t border-gray-200">
                     <div className="grid grid-cols-2 md:grid-cols-4 gap-2.5">
                       <div className="col-span-2">
                         <label className="block text-[10px] font-medium text-gray-600 mb-0.5">
@@ -1545,6 +1802,10 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
                                           sourcePrice: null,
                                           sourceCurrency: 'INR',
                                           priceUnit: p.unit || 'KG',
+                                          packing: '',
+                                          moq: '',
+                                          availability: 'available',
+                                          rawExcerpt: '',
                                           remark: '',
                                         },
                                       ],
@@ -1645,28 +1906,40 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
                               </div>
                             </div>
 
-                            <div className="grid grid-cols-2 md:grid-cols-5 gap-2">
+                            <div className="grid grid-cols-2 md:grid-cols-6 gap-2">
                               <div>
                                 <label className="block text-[10px] font-medium text-gray-600 mb-0.5">
-                                  Supplier *
+                                  Manufacturer / Make
                                 </label>
                                 <input
                                   type="text"
                                   value={offer.offeredMake}
-                                  onChange={(e) => updateOffer({ offeredMake: e.target.value, supplierName: e.target.value })}
-                                  placeholder="e.g. S Kant"
+                                  onChange={(e) => updateOffer({ offeredMake: e.target.value })}
+                                  placeholder="e.g. Pharcos"
                                   className="w-full px-2 py-1 text-xs border border-gray-300 rounded font-medium"
                                 />
                               </div>
                               <div>
                                 <label className="block text-[10px] font-medium text-gray-600 mb-0.5">
-                                  Alternate Supplier
+                                  Supplier
                                 </label>
                                 <input
                                   type="text"
-                                  value={offer.alternateMake}
-                                  onChange={(e) => updateOffer({ alternateMake: e.target.value })}
-                                  placeholder="Optional"
+                                  value={offer.supplierName}
+                                  onChange={(e) => updateOffer({ supplierName: e.target.value })}
+                                  placeholder="Supplier"
+                                  className="w-full px-2 py-1 text-xs border border-gray-300 rounded"
+                                />
+                              </div>
+                              <div>
+                                <label className="block text-[10px] font-medium text-gray-600 mb-0.5">
+                                  Standard Packing
+                                </label>
+                                <input
+                                  type="text"
+                                  value={offer.packing}
+                                  onChange={(e) => updateOffer({ packing: e.target.value })}
+                                  placeholder="e.g. 25 kg HMDHPE drum"
                                   className="w-full px-2 py-1 text-xs border border-gray-300 rounded"
                                 />
                               </div>
@@ -1874,9 +2147,156 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
                         );
                       })}
                     </div>
+                    </div>
+                    )}
                   </div>
-                ))}
+                  );
+                })}
               </div>
+
+              {/* D. Compact Attachments Section (Preview -> Product(s) -> Cert Type -> Make -> Save / Remove) */}
+              {extractAttachments.length > 0 && (
+                <div className="border border-gray-200 rounded-lg p-3 bg-white space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold text-gray-900">
+                      {extractAttachments.length} Attachment(s) · {extractAttachments.filter((a) => !a.storagePath).length > 0 ? 'Needs classification' : 'All classified & stored'}
+                    </span>
+                  </div>
+                  <div className="space-y-2">
+                    {extractAttachments.map((att) => (
+                      <div key={att.key} className="border border-gray-200 rounded p-2.5 bg-gray-50/70 space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <Paperclip className="w-3.5 h-3.5 text-gray-500 shrink-0" />
+                            <span className="text-xs font-medium text-gray-900 truncate">{att.filename}</span>
+                            {att.storagePath ? (
+                              <span className="px-1.5 py-0.5 text-[10px] rounded bg-emerald-100 text-emerald-800 font-medium">Stored</span>
+                            ) : (
+                              <span className="px-1.5 py-0.5 text-[10px] rounded bg-amber-100 text-amber-800 font-medium">
+                                {att.scope === 'manufacturer' ? 'Manufacturer-wide' : 'Product-specific'}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => void handleAttachmentAction(att.messageId, { attachmentId: att.attachmentId, filename: att.filename, mimeType: att.mimeType || 'application/octet-stream', size: att.size ?? 0 }, 'inline')}
+                              className="px-2 py-0.5 text-[11px] border border-gray-300 rounded bg-white hover:bg-gray-100 inline-flex items-center gap-1"
+                            >
+                              <Eye className="w-3 h-3" /> Preview
+                            </button>
+                            <button
+                              type="button"
+                              disabled={att.saving}
+                              onClick={async () => {
+                                const targets = extractProducts
+                                  .filter((p) => att.selectedProductIds.includes(p.id) && p.matchedInquiryId)
+                                  .map((p) => ({
+                                    inquiryId: p.matchedInquiryId,
+                                    productName: p.productName,
+                                    make: att.make || p.offers[0]?.offeredMake || null,
+                                  }));
+                                if (targets.length === 0) {
+                                  setActionBanner({ type: 'error', text: `Select at least one linked product for ${att.filename} before saving.` });
+                                  return;
+                                }
+                                setExtractAttachments((prev) => prev.map((x) => x.key === att.key ? { ...x, saving: true } : x));
+                                try {
+                                  const { data: saveRes, error: saveErr } = await supabase.functions.invoke('gmail-attachment-save', {
+                                    body: {
+                                      messageId: att.messageId,
+                                      threadId: selectedMessage?.threadId || null,
+                                      attachmentId: att.attachmentId,
+                                      originalFileName: att.filename,
+                                      mimeType: att.mimeType,
+                                      documentType: att.documentType,
+                                      make: att.make || null,
+                                      scope: att.scope,
+                                      targets,
+                                      sourceEmailSubject: selectedMessage?.subject || null,
+                                    },
+                                  });
+                                  if (saveErr || !saveRes?.success || !saveRes?.storagePath) {
+                                    throw new Error(saveRes?.error || saveRes?.code || saveErr?.message || 'Storage upload failed');
+                                  }
+                                  setExtractAttachments((prev) => prev.map((x) => x.key === att.key ? { ...x, saving: false, storagePath: saveRes.storagePath } : x));
+                                  setActionBanner({ type: 'success', text: `Saved ${att.filename} (${att.documentType}) to ${targets.length} product(s).` });
+                                } catch (e: any) {
+                                  setExtractAttachments((prev) => prev.map((x) => x.key === att.key ? { ...x, saving: false } : x));
+                                  setActionBanner({ type: 'error', text: e?.message || `Failed to save ${att.filename}` });
+                                }
+                              }}
+                              className="px-2 py-0.5 text-[11px] bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-50"
+                            >
+                              {att.saving ? 'Saving...' : att.storagePath ? 'Re-save' : 'Save / Attach'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setExtractAttachments((prev) => prev.filter((x) => x.key !== att.key))}
+                              title="Remove from this review (does not delete Gmail attachment or shared files)"
+                              className="px-2 py-0.5 text-[11px] text-red-600 border border-red-200 rounded bg-white hover:bg-red-50"
+                            >
+                              Remove
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+                          <div>
+                            <label className="block text-[10px] text-gray-600 mb-0.5">Certificate Type</label>
+                            <select
+                              value={att.documentType}
+                              onChange={(e) => setExtractAttachments((prev) => prev.map((x) => x.key === att.key ? { ...x, documentType: e.target.value as SuggestedDocType } : x))}
+                              className="w-full px-2 py-1 text-xs border border-gray-300 rounded bg-white"
+                            >
+                              {['COA','MSDS','HALAL','GMP','ISO','DMF','SPEC','TDS','MHD','COC','OTHER'].map((t) => (
+                                <option key={t} value={t}>{t}</option>
+                              ))}
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-gray-600 mb-0.5">Manufacturer / Make</label>
+                            <input
+                              type="text"
+                              value={att.make}
+                              onChange={(e) => setExtractAttachments((prev) => prev.map((x) => x.key === att.key ? { ...x, make: e.target.value } : x))}
+                              placeholder="e.g. Pharcos"
+                              className="w-full px-2 py-1 text-xs border border-gray-300 rounded bg-white"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-[10px] text-gray-600 mb-0.5">Product(s) Scope</label>
+                            <div className="flex flex-wrap gap-1.5">
+                              {extractProducts.map((p) => {
+                                const checked = att.selectedProductIds.includes(p.id);
+                                return (
+                                  <label key={p.id} className="inline-flex items-center gap-1 text-[11px] bg-white border border-gray-300 rounded px-1.5 py-0.5 cursor-pointer">
+                                    <input
+                                      type="checkbox"
+                                      checked={checked}
+                                      onChange={(e) => {
+                                        const isOn = e.target.checked;
+                                        setExtractAttachments((prev) => prev.map((x) => {
+                                          if (x.key !== att.key) return x;
+                                          const nextIds = isOn
+                                            ? Array.from(new Set([...x.selectedProductIds, p.id]))
+                                            : x.selectedProductIds.filter((id) => id !== p.id);
+                                          return { ...x, selectedProductIds: nextIds };
+                                        }));
+                                      }}
+                                    />
+                                    <span>{p.productName}</span>
+                                  </label>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
             </div>
 
             <div className="px-5 py-3 border-t border-gray-200 bg-gray-50 flex items-center justify-between gap-2">

@@ -936,6 +936,7 @@ export function PricingWorksheet() {
           offered_price_currency, remarks, kunal_pricing_requested_at, inquiry_date, created_at,
           canonical_inquiry_id, duplicate_match_status, duplicate_match_reason
         `)
+        .eq('is_archived', false)
         .order('created_at', { ascending: false })
         .limit(300);
 
@@ -950,6 +951,7 @@ export function PricingWorksheet() {
         const { data: optsData } = await supabase
           .from('crm_inquiry_pricing_options')
           .select('*')
+          .eq('is_archived', false)
           .in('inquiry_id', inqIds);
         for (const opt of optsData || []) {
           if (!optionsMap[opt.inquiry_id]) optionsMap[opt.inquiry_id] = [];
@@ -965,6 +967,7 @@ export function PricingWorksheet() {
         const { data: chunk, error: chunkErr } = await supabase
           .from('kunal_ai_email_reviews')
           .select('*')
+          .eq('is_archived', false)
           .order('scanned_at', { ascending: false })
           .range(reviewOffset, reviewOffset + REVIEW_CHUNK_SIZE - 1);
         if (chunkErr) {
@@ -1392,7 +1395,13 @@ export function PricingWorksheet() {
 
         // Try to match each extracted block to active inquiries in unifiedMap
         allRawRows.forEach((block, idx) => {
-          let targetInqId = block.matched_inquiry_id || null;
+          let targetInqId: string | null = null;
+          if (block.matched_inquiry_id) {
+            const directCandidate = unifiedMap.get(block.matched_inquiry_id);
+            if (!directCandidate || !block.product_name || isProductMatch(directCandidate.productName, block.product_name)) {
+              targetInqId = block.matched_inquiry_id;
+            }
+          }
           if (!targetInqId && (rev.matched_inquiry_id || raw.suggestedInquiryId)) {
             const candidate = unifiedMap.get(rev.matched_inquiry_id || raw.suggestedInquiryId);
             if (candidate && isProductMatch(candidate.productName, block.product_name)) {
@@ -1460,12 +1469,13 @@ export function PricingWorksheet() {
             if (extractedMake && !targetRow.offeredMake) {
               targetRow.offeredMake = extractedMake;
             }
-            if ((extractedPrice !== null || extractedMake) && allRawRows.length > 1) {
+            if (extractedPrice !== null && extractedPrice > 0) {
               const existingOpts = targetRow.allPricingOptions || [];
               const alreadyHasOffer = existingOpts.some(
                 (o) =>
                   (o.offered_make || '').toLowerCase() === extractedMake.toLowerCase() &&
-                  o.source_price === extractedPrice
+                  o.source_price === extractedPrice &&
+                  (o.packing || '').toLowerCase() === (block.packing || '').toLowerCase()
               );
               if (!alreadyHasOffer) {
                 const offerCalc = calculateCanonicalPricing(
@@ -1494,6 +1504,11 @@ export function PricingWorksheet() {
                     source_type: 'india',
                     offered_make: extractedMake,
                     supplier: block.supplier_name || rev.from_email || '',
+                    moq: block.moq || '',
+                    packing: block.packing || '',
+                    lead_time: block.delivery || block.lead_time || '',
+                    specification: block.specification || '',
+                    remark: block.remark || '',
                     source_price: extractedPrice,
                     source_currency: extractedCurrency,
                     selling_price: offerCalc.quotePrice,
@@ -2912,14 +2927,14 @@ export function PricingWorksheet() {
           id: realOptId,
           inquiry_id: targetInquiryId,
           source_type: opt.source_type || row.sourceType || 'india',
-          offered_make: opt.offered_make || row.requestedMake,
+          offered_make: opt.offered_make || (row.requestedMake && row.requestedMake !== 'Any Make' ? row.requestedMake : null),
           source_price: isCurrent ? row.sourcePrice : opt.source_price,
           source_currency: isCurrent ? row.sourceCurrency : (opt.source_currency || 'INR'),
           specification: opt.specification || row.specification || null,
           availability: opt.availability || row.availability || 'available',
           supplier: opt.supplier || row.supplierName,
           moq: opt.moq || row.moq,
-          packing: opt.packing || row.packingType,
+          packing: opt.packing || null,
           lead_time: opt.lead_time || row.leadTime,
           origin: opt.origin || null,
           remark: opt.remark || null,

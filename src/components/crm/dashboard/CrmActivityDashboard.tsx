@@ -109,7 +109,7 @@ export function CrmActivityDashboard({
       ] = await Promise.all([
         supabase.from('sales_team_members').select('id, name, email, user_id').eq('is_active', true).order('name'),
         supabase.from('user_profiles').select('id, full_name, email, role').eq('is_active', true),
-        supabase.from('crm_inquiries').select('*').order('created_at', { ascending: false }),
+        supabase.from('crm_inquiries').select('*').eq('is_archived', false).order('created_at', { ascending: false }),
         supabase.from('crm_inquiry_items').select('*'),
         supabase
           .from('crm_activity_logs')

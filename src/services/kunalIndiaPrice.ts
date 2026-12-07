@@ -1126,6 +1126,7 @@ export async function getRecentReviews(limit = 200): Promise<PersistedReview[]> 
   const { data, error } = await supabase
     .from('kunal_ai_email_reviews')
     .select('*')
+    .eq('is_archived', false)
     .order('email_date', { ascending: false })
     .limit(limit);
   if (error) return [];

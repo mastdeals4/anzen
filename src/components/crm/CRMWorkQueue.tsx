@@ -16,7 +16,7 @@ export function CRMWorkQueue({ inquiries }: { inquiries: Inquiry[] }) {
   const [customerWork, setCustomerWork] = useState<CustomerWorkStatus[]>([]);
   const [creating, setCreating] = useState<string | null>(null);
   useEffect(() => {
-    supabase.from('crm_reminders').select('id,title,due_date,is_completed,crm_inquiries(inquiry_number,company_name,product_name)').eq('is_completed', false).order('due_date', { ascending: true }).then(({ data }) => setReminders((data || []) as unknown as Reminder[]));
+    supabase.from('crm_reminders').select('id,title,due_date,is_completed,crm_inquiries(inquiry_number,company_name,product_name)').eq('is_completed', false).eq('is_cancelled', false).order('due_date', { ascending: true }).then(({ data }) => setReminders((data || []) as unknown as Reminder[]));
     Promise.all([
       supabase.from('customers').select('id,company_name').eq('is_active', true),
       supabase.from('sales_invoices').select('customer_id,invoice_date').order('invoice_date', { ascending: false }),

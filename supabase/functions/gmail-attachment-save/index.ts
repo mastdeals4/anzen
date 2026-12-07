@@ -23,6 +23,12 @@ interface GmailConnection {
   access_token_expires_at: string | null;
 }
 
+interface AttachmentTarget {
+  inquiryId: string;
+  productName: string;
+  make?: string | null;
+}
+
 interface RequestBody {
   messageId: string;
   threadId?: string | null;
@@ -30,10 +36,13 @@ interface RequestBody {
   originalFileName: string;
   displayFileName?: string;
   mimeType?: string;
-  inquiryId: string;
-  productName: string;
+  inquiryId?: string;
+  productName?: string;
   make?: string | null;
-  documentType: "COA" | "MSDS" | "MHD" | "TDS" | "SPEC" | "COC" | "GMP" | "ISO" | "DMF" | "CATALOGUE" | "PRICE_LIST" | "OTHER";
+  targets?: AttachmentTarget[];
+  scope?: "product" | "manufacturer" | "multi_product_confirm";
+  existingStoragePath?: string | null;
+  documentType: "COA" | "MSDS" | "MHD" | "TDS" | "SPEC" | "COC" | "GMP" | "HALAL" | "ISO" | "DMF" | "PURCHASE_ORDER" | "PRODUCT_CATALOGUE" | "PRICE_LIST" | "CATALOGUE" | "OTHER";
   sourceEmailSubject?: string | null;
 }
 
@@ -132,71 +141,87 @@ Deno.serve(async (req: Request) => {
     if (!canSave) return json({ success: false, code: "DOCUMENT_SAVE_FORBIDDEN" }, 403);
 
     const body = await req.json() as RequestBody;
-    if (!body.messageId || !body.attachmentId || !body.inquiryId || !body.productName) {
+    const rawTargets: AttachmentTarget[] = Array.isArray(body.targets) && body.targets.length > 0
+      ? body.targets.filter((t) => t && t.inquiryId && t.productName)
+      : (body.inquiryId && body.productName
+          ? [{ inquiryId: body.inquiryId, productName: body.productName, make: body.make || null }]
+          : []);
+
+    if (!body.messageId || !body.attachmentId || rawTargets.length === 0) {
       return json({ success: false, code: "MISSING_REQUIRED_FIELDS" }, 400);
     }
 
-    const connection = await getConnection(supabase, user.id);
-    if (!connection) return json({ success: false, code: "NO_GMAIL_CONNECTED" }, 200);
-    const accessToken = await getValidAccessToken(supabase, connection);
+    let storagePath = (body.existingStoragePath || "").trim();
+    if (!storagePath) {
+      const connection = await getConnection(supabase, user.id);
+      if (!connection) return json({ success: false, code: "NO_GMAIL_CONNECTED" }, 200);
+      const accessToken = await getValidAccessToken(supabase, connection);
 
-    const attachmentUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(body.messageId)}/attachments/${encodeURIComponent(body.attachmentId)}`;
-    const response = await fetch(attachmentUrl, { headers: { Authorization: `Bearer ${accessToken}` } });
-    if (!response.ok) return json({ success: false, code: "GMAIL_ATTACHMENT_FAILED" }, 502);
-    const attachment = await response.json();
-    const bytes = decodeBase64UrlToBytes(attachment.data || "");
-    if (bytes.length === 0) return json({ success: false, code: "EMPTY_ATTACHMENT" }, 400);
+      const attachmentUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(body.messageId)}/attachments/${encodeURIComponent(body.attachmentId)}`;
+      const response = await fetch(attachmentUrl, { headers: { Authorization: `Bearer ${accessToken}` } });
+      if (!response.ok) return json({ success: false, code: "GMAIL_ATTACHMENT_FAILED" }, 502);
+      const attachment = await response.json();
+      const bytes = decodeBase64UrlToBytes(attachment.data || "");
+      if (bytes.length === 0) return json({ success: false, code: "EMPTY_ATTACHMENT" }, 400);
 
-    const displayName = safePart(body.displayFileName || body.originalFileName || "document");
-    const folder = `gmail-attachments/${user.id}/${safePart(body.messageId)}`;
-    const storagePath = `${folder}/${Date.now()}_${displayName}`;
-    const contentType = body.mimeType || "application/octet-stream";
+      const displayName = safePart(body.displayFileName || body.originalFileName || "document");
+      const folder = `gmail-attachments/${user.id}/${safePart(body.messageId)}`;
+      storagePath = `${folder}/${Date.now()}_${displayName}`;
+      const contentType = body.mimeType || "application/octet-stream";
 
-    const { error: uploadError } = await supabase.storage
-      .from("crm-documents")
-      .upload(storagePath, bytes, {
-        contentType,
-        upsert: false,
-      });
-    if (uploadError) return json({ success: false, code: "STORAGE_UPLOAD_FAILED", error: uploadError.message }, 500);
+      const { error: uploadError } = await supabase.storage
+        .from("crm-documents")
+        .upload(storagePath, bytes, {
+          contentType,
+          upsert: false,
+        });
+      if (uploadError) return json({ success: false, code: "STORAGE_UPLOAD_FAILED", error: uploadError.message }, 500);
+    }
 
-    // DB CHECK currently allows COA/MSDS/MHD/TDS/SPEC/COC/GMP/ISO/DMF/OTHER.
-    // CATALOGUE / PRICE_LIST are detected upstream but fold to OTHER on insert
-    // until the CHECK constraint is widened (keeps this change migration-free).
-    const DB_DOC_TYPES = ["COA","MSDS","MHD","TDS","SPEC","COC","GMP","ISO","DMF","OTHER"];
-    const requestedType = body.documentType || "OTHER";
+    const DB_DOC_TYPES = ["COA","MSDS","MHD","TDS","SPEC","COC","GMP","HALAL","ISO","DMF","PURCHASE_ORDER","PRODUCT_CATALOGUE","PRICE_LIST","OTHER"];
+    const requestedType = body.documentType === "CATALOGUE" ? "PRODUCT_CATALOGUE" : (body.documentType || "OTHER");
     const docType = DB_DOC_TYPES.includes(requestedType) ? requestedType : "OTHER";
-    const { data: doc, error: docError } = await supabase
+
+    const rowsToInsert = rawTargets.map((t) => ({
+      inquiry_id: t.inquiryId,
+      product_name: t.productName,
+      make: t.make ?? body.make ?? null,
+      document_type: docType,
+      original_file_name: body.originalFileName,
+      display_file_name: body.displayFileName || body.originalFileName,
+      storage_bucket: "crm-documents",
+      storage_path: storagePath,
+      source_gmail_message_id: body.messageId,
+      source_gmail_thread_id: body.threadId || null,
+      source_email_subject: body.sourceEmailSubject || null,
+      ai_extraction: {
+        gmailAttachmentId: body.attachmentId,
+        sourceFilename: body.originalFileName,
+        scope: body.scope || (rawTargets.length > 1 ? "manufacturer" : "product"),
+      },
+      uploaded_by: user.id,
+    }));
+
+    const { data: docs, error: docError } = await supabase
       .from("crm_product_documents")
-      .insert({
-        inquiry_id: body.inquiryId,
-        product_name: body.productName,
-        make: body.make || null,
-        document_type: docType,
-        original_file_name: body.originalFileName,
-        display_file_name: body.displayFileName || body.originalFileName,
-        storage_bucket: "crm-documents",
-        storage_path: storagePath,
-        source_gmail_message_id: body.messageId,
-        source_gmail_thread_id: body.threadId || null,
-        source_email_subject: body.sourceEmailSubject || null,
-        uploaded_by: user.id,
-      })
-      .select("id,storage_bucket,storage_path,display_file_name,document_type")
-      .single();
+      .insert(rowsToInsert)
+      .select("id,inquiry_id,product_name,make,storage_bucket,storage_path,display_file_name,document_type");
     if (docError) return json({ success: false, code: "DOCUMENT_INSERT_FAILED", error: docError.message }, 500);
 
-    await Promise.resolve(supabase.from("email_inquiry_links").insert({
-      gmail_message_id: body.messageId,
-      gmail_thread_id: body.threadId || null,
-      inquiry_id: body.inquiryId,
-      link_type: "generic",
-      created_by: user.id,
-    })).catch(() => {});
+    for (const t of rawTargets) {
+      await Promise.resolve(supabase.from("email_inquiry_links").insert({
+        gmail_message_id: body.messageId,
+        gmail_thread_id: body.threadId || null,
+        inquiry_id: t.inquiryId,
+        link_type: "generic",
+        created_by: user.id,
+      })).catch(() => {});
+    }
 
     return json({
       success: true,
-      document: doc,
+      document: docs?.[0] || null,
+      documents: docs || [],
       storageBucket: "crm-documents",
       storagePath,
       requestedDocumentType: requestedType,

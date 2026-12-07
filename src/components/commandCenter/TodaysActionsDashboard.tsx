@@ -106,6 +106,7 @@ export function TodaysActionsDashboard({
           )
         `)
         .eq('is_completed', false)
+        .eq('is_cancelled', false)
         .gte('due_date', today.toISOString())
         .lt('due_date', tomorrow.toISOString())
         .order('due_date', { ascending: true })
@@ -124,6 +125,7 @@ export function TodaysActionsDashboard({
           )
         `)
         .eq('is_completed', false)
+        .eq('is_cancelled', false)
         .lt('due_date', today.toISOString())
         .order('due_date', { ascending: true })
         .limit(5);

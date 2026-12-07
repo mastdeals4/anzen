@@ -86,6 +86,7 @@ export function CrmGlobalSearchModal({
           supabase
             .from('crm_inquiries')
             .select('id, inquiry_number, company_name, product_name, status, pipeline_status')
+            .eq('is_archived', false)
             .or(`inquiry_number.ilike.${pattern},company_name.ilike.${pattern},product_name.ilike.${pattern}`)
             .limit(6),
 

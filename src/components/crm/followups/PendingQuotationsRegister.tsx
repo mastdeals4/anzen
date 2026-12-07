@@ -73,6 +73,7 @@ export function PendingQuotationsRegister({
         supabase
           .from('crm_inquiries')
           .select('*')
+          .eq('is_archived', false)
           .order('created_at', { ascending: false }),
         supabase
           .from('crm_inquiry_items')

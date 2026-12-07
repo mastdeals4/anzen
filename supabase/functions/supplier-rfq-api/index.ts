@@ -278,6 +278,7 @@ Deno.serve(async (req: Request) => {
             "id, last_sourcing_sent_at, inquiry_number, aceerp_no, product_name, specification, quantity, supplier_name, supplier_country, source_type, delivery_date, reminder_count, last_reminder_sent_at, source_status, document_status, kunal_price_status, purchase_price, price_ready, quote_status, pipeline_status, coa_required, coa_sent_at, sample_required, sample_sent_at, agency_letter_required, agency_letter_sent_at, others_required, others_sent_at"
           )
           .not("last_sourcing_sent_at", "is", null)
+          .eq("is_archived", false)
           .order("last_sourcing_sent_at", { ascending: false })
           .limit(500),
       ]);
@@ -304,6 +305,7 @@ Deno.serve(async (req: Request) => {
           adminClient
             .from("crm_inquiry_pricing_options")
             .select("inquiry_id, source_price, source_currency, offered_make, moq, lead_time, availability, remark, submitted_by_email, submitted_at, source_channel, is_selected, updated_at, created_at")
+            .eq("is_archived", false)
             .in("inquiry_id", inqIds)
             .eq("source_type", "india")
             .order("updated_at", { ascending: false }),

@@ -15,6 +15,10 @@ export interface ExtractedSupplierOffer {
   sourcePrice: number | null;
   sourceCurrency: 'INR' | 'USD';
   priceUnit: string;
+  packing: string;
+  moq: string;
+  availability: 'available' | 'partial' | 'na';
+  rawExcerpt: string;
   remark: string;
 }
 
@@ -24,13 +28,23 @@ export interface ExtractedSupplierProduct {
   itemCode: string;
   inquiryNumber: string;
   aceerpNo: string;
+  matchedInquiryId: string;
+  matchStatus: 'auto_matched' | 'needs_manual_link';
   requestedMake: string;
   specification: string;
   quantity: string;
   unit: string;
   deliveryDate: string;
   quotationValidity: string;
+  documentsRequired: string;
   offers: ExtractedSupplierOffer[];
+}
+
+export interface UnmappedPriceAmount {
+  price: number;
+  currency: 'INR' | 'USD';
+  unit: string;
+  rawLine: string;
 }
 
 export interface OfferCalculatorOverrides {
@@ -75,9 +89,24 @@ export function isPriceLikeText(text: string | null | undefined): boolean {
 function normalizeProductKey(name: string): string {
   return name
     .toLowerCase()
-    .replace(/\b(usp|bp|ep|ip|nf|ph\.?\s*eur|grade)\b/g, ' ')
+    .replace(/\b(usp|bp|ep|ip|nf|ph\.?\s*eur|fcc|grade)\b/g, ' ')
     .replace(/[^a-z0-9]+/g, ' ')
     .trim();
+}
+
+function normalizeSpecKey(spec: string | null | undefined): string {
+  return (spec || '')
+    .toLowerCase()
+    .replace(/\b(grade)\b/g, ' ')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function buildProductGroupKey(name: string, spec: string | null | undefined): string {
+  const p = normalizeProductKey(name);
+  if (!p) return '';
+  const s = normalizeSpecKey(spec);
+  return s ? `${p}::${s}` : p;
 }
 
 function parsePriceMatchesFromText(text: string): Array<{
@@ -170,6 +199,7 @@ export function buildSupplierQuotationDrafts(params: {
   products: ExtractedSupplierProduct[];
   supplierName: string;
   supplierContact: string;
+  unmappedAmounts: UnmappedPriceAmount[];
 } {
   const { parsedRows, emailSubject, emailBody, fromEmail, fromName } = params;
   const combinedText = `${emailSubject || ''}\n${emailBody || ''}`;
@@ -189,7 +219,7 @@ export function buildSupplierQuotationDrafts(params: {
     /^(?:validity|quote\s*validity|valid\s*(?:till|until))\s*[:\-–—]\s*(.+)$/i
   );
   const fallbackInqNum =
-    (combinedText.match(/\b(INQ-\d{2,4}-\d+)\b/i)?.[1] || '').toUpperCase();
+    (combinedText.match(/\b(INQ-\d{2,4}-\d+(?:\.\d+)?)\b/i)?.[1] || '').toUpperCase();
   const fallbackAceRef =
     (combinedText.match(/\b(ACE[-\s]?\d{2,4}[-\s]?\d+)\b/i)?.[1] || '').toUpperCase();
 
@@ -205,11 +235,12 @@ export function buildSupplierQuotationDrafts(params: {
 
   const ensureGroup = (rawName: string, row?: ParsedSourceRow): ExtractedSupplierProduct => {
     const cleanName = !isPriceLikeText(rawName) ? rawName.trim() : headerProduct;
-    const key = normalizeProductKey(cleanName) || 'product-1';
+    const rowSpec = (row?.specification || row?.grade || (parsedRows.length <= 1 ? fallbackSpec : '') || '').trim();
+    const key = buildProductGroupKey(cleanName, rowSpec) || 'product-1';
     const existing = grouped.get(key);
     if (existing) {
-      if (!existing.specification && (row?.specification || row?.grade)) {
-        existing.specification = (row.specification || row.grade || '').trim();
+      if (!existing.specification && rowSpec) {
+        existing.specification = rowSpec;
       }
       if (!existing.quantity && row?.quantity) {
         existing.quantity = String(row.quantity).trim();
@@ -220,21 +251,27 @@ export function buildSupplierQuotationDrafts(params: {
       if (!existing.aceerpNo && row?.aceerp_no) {
         existing.aceerpNo = String(row.aceerp_no).trim();
       }
+      if (!existing.documentsRequired && row?.documents_required) {
+        existing.documentsRequired = String(row.documents_required).trim();
+      }
       return existing;
     }
 
     const created: ExtractedSupplierProduct = {
-      id: `sp-${grouped.size + 1}-${Date.now()}`,
+      id: `sp-${grouped.size + 1}-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
       productName: cleanName,
       itemCode: '',
-      inquiryNumber: (row?.inquiry_number || fallbackInqNum || '').trim(),
-      aceerpNo: (row?.aceerp_no || fallbackAceRef || '').trim(),
+      inquiryNumber: (row?.inquiry_number || (parsedRows.length <= 1 ? fallbackInqNum : '') || '').trim(),
+      aceerpNo: (row?.aceerp_no || (parsedRows.length <= 1 ? fallbackAceRef : '') || '').trim(),
+      matchedInquiryId: '',
+      matchStatus: 'needs_manual_link',
       requestedMake: (row?.preferred_manufacturer || '').trim(),
-      specification: (row?.specification || row?.grade || fallbackSpec || '').trim(),
-      quantity: (row?.quantity || fallbackQty || '').trim(),
+      specification: rowSpec,
+      quantity: (row?.quantity || (parsedRows.length <= 1 ? fallbackQty : '') || '').trim(),
       unit: (row?.unit || 'KG').trim(),
-      deliveryDate: (row?.delivery || row?.lead_time || fallbackDelivery || '').trim(),
+      deliveryDate: (row?.delivery || row?.lead_time || (parsedRows.length <= 1 ? fallbackDelivery : '') || '').trim(),
       quotationValidity: fallbackValidity,
+      documentsRequired: (row?.documents_required || '').trim(),
       offers: [],
     };
     grouped.set(key, created);
@@ -244,37 +281,79 @@ export function buildSupplierQuotationDrafts(params: {
   for (const row of parsedRows) {
     const group = ensureGroup(row.product_name, row);
     const makeLabel = (row.offered_make || '').trim();
-    const hasPrice = row.source_price !== null && Number(row.source_price) > 0;
-    if (!hasPrice && !makeLabel) continue;
+    const hasPositivePrice = row.source_price !== null && Number.isFinite(Number(row.source_price)) && Number(row.source_price) > 0;
+    // Never create artificial zero-price or blank placeholder offers
+    if (!hasPositivePrice) continue;
+
+    const cleanPacking = (row.pack || '').trim();
+    const cleanMoq = (row.moq || '').trim();
+    const cleanRemark = (row.remark || '').trim();
+    // Guard: never treat Documents Required ("Both", "COA", etc.) as remark or make
+    const docsReqNorm = (row.documents_required || '').trim().toLowerCase();
+    const finalRemark = cleanRemark && cleanRemark.toLowerCase() !== docsReqNorm ? cleanRemark : '';
+    const finalMake = makeLabel.toLowerCase() !== docsReqNorm && makeLabel.toLowerCase() !== supplierName.toLowerCase() ? makeLabel : '';
 
     const dup = group.offers.some(
       (o) =>
-        o.sourcePrice === (row.source_price ?? null) &&
-        o.offeredMake.toLowerCase() === makeLabel.toLowerCase()
+        o.sourcePrice === Number(row.source_price) &&
+        o.sourceCurrency === (row.source_currency === 'USD' ? 'USD' : 'INR') &&
+        o.offeredMake.toLowerCase() === finalMake.toLowerCase() &&
+        o.packing.toLowerCase() === cleanPacking.toLowerCase()
     );
     if (!dup) {
       group.offers.push({
         id: `offer-${group.offers.length + 1}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        offeredMake: makeLabel,
+        offeredMake: finalMake,
         alternateMake: '',
-        supplierName: supplierName || makeLabel,
+        supplierName,
         supplierContact,
-        sourcePrice: row.source_price !== null ? Number(row.source_price) : null,
+        sourcePrice: Number(row.source_price),
         sourceCurrency: row.source_currency === 'USD' ? 'USD' : 'INR',
         priceUnit: (row.unit || 'KG').toUpperCase(),
-        remark: (row.remark || '').trim(),
+        packing: cleanPacking,
+        moq: cleanMoq,
+        availability: row.availability || 'available',
+        rawExcerpt: (row.raw_excerpt || '').trim(),
+        remark: finalRemark,
       });
     }
   }
 
-  // Fallback / enrichment from raw email body lines (catches multiple offers like
-  // "S Kant - INR 175/-" and "Prachin Pharmachem - INR 160/-" when AI missed one)
+  // Raw-text fallback may ONLY enrich when:
+  //  1) AI parsed 0 rows AND there is a single product header (legacy 1-product email), OR
+  //  2) A raw line explicitly contains the exact normalized product name of ONE unique group.
+  // It NEVER appends unscoped amounts onto the first product.
+  const unmappedAmounts: UnmappedPriceAmount[] = [];
   const textOffers = parsePriceMatchesFromText(emailBody);
-  if (textOffers.length > 0) {
-    const primaryGroup =
-      grouped.values().next().value || ensureGroup(headerProduct);
+  if (textOffers.length > 0 && parsedRows.length === 0) {
+    if (grouped.size === 0 && headerProduct) {
+      ensureGroup(headerProduct);
+    }
+    const groupsList = Array.from(grouped.values());
     for (const to of textOffers) {
-      const exists = primaryGroup.offers.some(
+      const lineLower = to.rawLine.toLowerCase();
+      const matchingGroups = groupsList.filter((g) => {
+        const normName = normalizeProductKey(g.productName);
+        return normName.length >= 3 && lineLower.includes(normName);
+      });
+      const targetGroup =
+        matchingGroups.length === 1
+          ? matchingGroups[0]
+          : groupsList.length === 1
+            ? groupsList[0]
+            : null;
+
+      if (!targetGroup) {
+        unmappedAmounts.push({
+          price: to.price,
+          currency: to.currency,
+          unit: to.unit,
+          rawLine: to.rawLine,
+        });
+        continue;
+      }
+
+      const exists = targetGroup.offers.some(
         (o) =>
           o.sourcePrice === to.price &&
           o.sourceCurrency === to.currency &&
@@ -283,43 +362,192 @@ export function buildSupplierQuotationDrafts(params: {
             to.makeOrSupplier.toLowerCase().includes(o.offeredMake.toLowerCase()))
       );
       if (!exists) {
-        primaryGroup.offers.push({
-          id: `offer-${primaryGroup.offers.length + 1}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        targetGroup.offers.push({
+          id: `offer-${targetGroup.offers.length + 1}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           offeredMake: to.makeOrSupplier,
           alternateMake: '',
-          supplierName: supplierName || to.makeOrSupplier,
+          supplierName,
           supplierContact,
           sourcePrice: to.price,
           sourceCurrency: to.currency,
           priceUnit: to.unit,
-          remark: to.rawLine,
+          packing: '',
+          moq: '',
+          availability: 'available',
+          rawExcerpt: to.rawLine,
+          remark: '',
         });
       }
     }
   }
 
-  if (grouped.size === 0) {
+  if (grouped.size === 0 && headerProduct) {
     ensureGroup(headerProduct);
   }
 
-  const products = Array.from(grouped.values()).map((prod) => {
-    if (prod.offers.length === 0) {
-      prod.offers.push({
-        id: `offer-1-${Date.now()}`,
-        offeredMake: '',
-        alternateMake: '',
-        supplierName,
-        supplierContact,
-        sourcePrice: null,
-        sourceCurrency: 'INR',
-        priceUnit: prod.unit || 'KG',
-        remark: '',
-      });
+  // Never insert artificial zero-price / Any Make placeholder offers!
+  const products = Array.from(grouped.values());
+
+  return { products, supplierName, supplierContact, unmappedAmounts };
+}
+
+export interface CandidateInquiryForMatching {
+  id: string;
+  inquiry_number: string;
+  ace_erp_no?: string | null;
+  product_name: string | null;
+  specification?: string | null;
+  company_name?: string | null;
+  requested_make?: string | null;
+}
+
+/**
+ * Matches each extracted product independently to its OWN unambiguous CRM inquiry.
+ * Prevents silently attaching one price row to multiple unrelated inquiries.
+ */
+export function matchProductsToInquiries(
+  products: ExtractedSupplierProduct[],
+  candidates: CandidateInquiryForMatching[],
+  preferredThreadInquiryIds: string[] = []
+): ExtractedSupplierProduct[] {
+  const usedInquiryIds = new Set<string>();
+  const preferredSet = new Set(preferredThreadInquiryIds);
+
+  return products.map((prod) => {
+    const prodKey = normalizeProductKey(prod.productName);
+    const prodSpec = normalizeSpecKey(prod.specification);
+
+    const scoreCandidate = (cand: CandidateInquiryForMatching): number => {
+      if (prod.inquiryNumber && cand.inquiry_number?.toLowerCase() === prod.inquiryNumber.toLowerCase()) {
+        return 100;
+      }
+      if (prod.aceerpNo && cand.ace_erp_no && cand.ace_erp_no.toLowerCase() === prod.aceerpNo.toLowerCase()) {
+        return 95;
+      }
+      const candKey = normalizeProductKey(cand.product_name || '');
+      if (!prodKey || !candKey) return 0;
+      let score = 0;
+      if (candKey === prodKey) {
+        score = 80;
+      } else if (candKey.includes(prodKey) || prodKey.includes(candKey)) {
+        score = 55;
+      }
+      if (score === 0) return 0;
+      const candSpec = normalizeSpecKey(cand.specification);
+      if (prodSpec && candSpec && prodSpec === candSpec) score += 10;
+      if (preferredSet.has(cand.id)) score += 5;
+      return score;
+    };
+
+    const scored = candidates
+      .filter((c) => !usedInquiryIds.has(c.id))
+      .map((c) => ({ cand: c, score: scoreCandidate(c) }))
+      .filter((x) => x.score >= 55)
+      .sort((a, b) => b.score - a.score);
+
+    const isUnambiguous =
+      scored.length === 1 ||
+      (scored.length > 1 && scored[0].score >= 80 && scored[0].score > scored[1].score);
+
+    if (isUnambiguous) {
+      const matched = scored[0].cand;
+      usedInquiryIds.add(matched.id);
+      return {
+        ...prod,
+        matchedInquiryId: matched.id,
+        matchStatus: 'auto_matched',
+        inquiryNumber: prod.inquiryNumber || matched.inquiry_number || '',
+        aceerpNo: prod.aceerpNo || matched.ace_erp_no || '',
+      };
     }
-    return prod;
+
+    return {
+      ...prod,
+      matchedInquiryId: '',
+      matchStatus: 'needs_manual_link',
+    };
+  });
+}
+
+export type SuggestedDocType = 'COA' | 'MSDS' | 'HALAL' | 'GMP' | 'ISO' | 'DMF' | 'SPEC' | 'TDS' | 'MHD' | 'COC' | 'OTHER';
+export type SuggestedDocScope = 'product' | 'manufacturer' | 'multi_product_confirm';
+
+export interface AttachmentSuggestion {
+  documentType: SuggestedDocType;
+  scope: SuggestedDocScope;
+  suggestedProductIds: string[];
+  suggestedMake: string;
+}
+
+/**
+ * Suggests certificate type, product(s), and manufacturer scope from attachment filename
+ * and extracted products/offers (suggestions only — user confirms before saving).
+ */
+export function suggestAttachmentMapping(
+  filename: string,
+  products: ExtractedSupplierProduct[]
+): AttachmentSuggestion {
+  const lower = (filename || '').toLowerCase();
+  const tokenized = lower.replace(/[^a-z0-9]+/g, ' ').trim();
+  let documentType: SuggestedDocType = 'OTHER';
+  if (/(?:^|\s)coa(?:\s|$)|certificate\s*of\s*analysis/.test(tokenized)) documentType = 'COA';
+  else if (/(?:^|\s)(?:msds|sds)(?:\s|$)|material\s*safety/.test(tokenized)) documentType = 'MSDS';
+  else if (/halal/.test(tokenized)) documentType = 'HALAL';
+  else if (/(?:^|\s)gmp(?:\s|$)|gmpcertificate/.test(tokenized)) documentType = 'GMP';
+  else if (/(?:^|\s)iso(?:\s|$)/.test(tokenized)) documentType = 'ISO';
+  else if (/(?:^|\s)dmf(?:\s|$)/.test(tokenized)) documentType = 'DMF';
+  else if (/(?:^|\s)spec(?:\s|$)|specification/.test(tokenized)) documentType = 'SPEC';
+  else if (/(?:^|\s)tds(?:\s|$)/.test(tokenized)) documentType = 'TDS';
+
+  const compactFilename = lower.replace(/[^a-z0-9]+/g, '');
+  const matchedProducts = products.filter((p) => {
+    const compactProd = (p.productName || '').toLowerCase().replace(/[^a-z0-9]+/g, '');
+    return compactProd.length >= 3 && compactFilename.includes(compactProd);
   });
 
-  return { products, supplierName, supplierContact };
+  const allMakes = Array.from(
+    new Set(
+      products
+        .flatMap((p) => [p.requestedMake, ...p.offers.map((o) => o.offeredMake)])
+        .map((m) => (m || '').trim())
+        .filter(Boolean)
+    )
+  );
+  const matchedMake =
+    allMakes.find((m) => compactFilename.includes(m.toLowerCase().replace(/[^a-z0-9]+/g, ''))) ||
+    allMakes[0] ||
+    '';
+
+  const isManufacturerWideType = documentType === 'HALAL' || documentType === 'GMP' || documentType === 'ISO' || documentType === 'DMF';
+  if (isManufacturerWideType && matchedProducts.length === 0) {
+    const sameMakeProducts = matchedMake
+      ? products.filter((p) =>
+          p.offers.some((o) => o.offeredMake.toLowerCase() === matchedMake.toLowerCase())
+        )
+      : [];
+    return {
+      documentType,
+      scope: 'manufacturer',
+      suggestedProductIds: sameMakeProducts.map((p) => p.id),
+      suggestedMake: matchedMake,
+    };
+  }
+
+  if (matchedProducts.length === 1) {
+    return {
+      documentType,
+      scope: 'product',
+      suggestedProductIds: [matchedProducts[0].id],
+      suggestedMake: matchedProducts[0].offers[0]?.offeredMake || matchedMake,
+    };
+  }
+
+  return {
+    documentType,
+    scope: 'multi_product_confirm',
+    suggestedProductIds: matchedProducts.map((p) => p.id),
+    suggestedMake: matchedMake,
+  };
 }
 
 /**

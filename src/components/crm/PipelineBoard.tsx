@@ -85,6 +85,7 @@ export function PipelineBoard({
       const { data, error } = await supabase
         .from('crm_inquiries')
         .select(CRM_INQUIRY_SELECT_FIELDS)
+        .eq('is_archived', false)
         .order('created_at', { ascending: false });
 
       if (error) {

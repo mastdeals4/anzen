@@ -87,6 +87,9 @@ export interface Inquiry {
   quoted_price?: number | null;
   quoted_currency?: string | null;
   accepted_pricing_option_id?: string | null;
+  is_archived?: boolean;
+  archived_at?: string | null;
+  archive_reason?: string | null;
   user_profiles?: {
     full_name: string;
   } | Array<{ full_name: string }> | null;
@@ -276,6 +279,7 @@ export function computeKpiCounts(rows: Array<Record<string, any>>): InquiryKpiCo
 }
 
 function applyBaseFilters(query: any, params: InquiryQueryParams) {
+  query = query.eq('is_archived', false);
   const { startDate, endDate } = getJakartaDateBounds(params.datePreset, new Date(), {
     startDate: params.customStartDate,
     endDate: params.customEndDate,

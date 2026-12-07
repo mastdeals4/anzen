@@ -309,6 +309,7 @@ export function CrmCustomerDrawer({
       const inquiryQuery = supabase
         .from('crm_inquiries')
         .select('id, inquiry_number, inquiry_date, product_name, quantity, status, pipeline_status, offered_price, offered_price_currency, next_follow_up, assigned_to, crm_contact_id, customer_id')
+        .eq('is_archived', false)
         .or(`crm_contact_id.eq.${customer.id},company_name.ilike.%${customer.company_name.trim()}%`)
         .order('created_at', { ascending: false });
 

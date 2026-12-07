@@ -41,6 +41,8 @@ interface ParsedRow {
   gst: boolean | string | null;
   availability: "available" | "partial" | "na";
   document_status: "pending" | "received" | "not_required" | "partial";
+  documents_required?: string | null;
+  moq?: string | null;
   lead_time: string | null;
   remark: string | null;
   confidence: number;
@@ -83,14 +85,16 @@ Return STRICT JSON with this shape only:
       "source_price": number | null,     // numeric only, no symbol
       "source_currency": "INR" | "USD" | "CNY" | "IDR" | "EUR" | "GBP",
       "quantity": string | null,
-      "pack": string | null,             // standard pack, e.g. "25 kg", "drum"
+      "pack": string | null,             // exact standard pack size, e.g. "25 kg HMDHPE drum", "50 kg Open top carboys"
+      "moq": string | null,              // minimum order quantity if stated
       "delivery": string | null,         // delivery term, e.g. "Ready", "Ready Stock", "2-3 weeks"
       "ex_location": string | null,      // dispatch location, e.g. "Bhiwandi", "Ex-factory"
       "gst": boolean | string | null,    // true if "+ GST" or tax indicated
       "availability": "available" | "partial" | "na",
       "document_status": "pending" | "received" | "not_required" | "partial",
+      "documents_required": string | null, // e.g. "Both", "COA, MSDS", "Halal" — from Documents Required column
       "lead_time": string | null,
-      "remark": string | null,
+      "remark": string | null,           // genuine free-text commercial comments only (NOT packing, price, make, MOQ, or documents_required)
       "confidence": number,              // 0..1
       "raw_excerpt": string,             // 1-2 line excerpt from email body
       "grade": string | null,            // pharma/food grade, e.g. "USP", "BP", "IP", "Food Grade"
@@ -119,7 +123,9 @@ EXTRACTION RULES:
 - "Awaiting COA" / "COA pending" → document_status="pending".
 - "COA attached" / "COA available" → document_status="received".
 - grade/cas/unit/specification/preferred_manufacturer/required_origin: extract ONLY if clearly present; otherwise null. Never guess a CAS number.
-- offered_make is what the supplier is offering; preferred_manufacturer is what the buyer requested — keep them distinct.
+- offered_make is what the supplier is offering (the table's Make/Brand column); NEVER put the supplier company name or Documents Required into offered_make.
+- preferred_manufacturer is what the buyer requested — keep them distinct.
+- Standard Pack Size / Packing goes into "pack" verbatim; Documents Required goes into "documents_required"; keep "remark" strictly for free-text commercial comments.
 - If product, make, or price is ambiguous, lower confidence.
 - raw_excerpt must be present and verbatim (1-2 lines max).
 - DO NOT invent products that are not in the body.
@@ -183,6 +189,8 @@ Return ONLY the JSON object described in the system prompt.`;
       gst:              typeof r.gst === "boolean" ? r.gst : (r.gst ? String(r.gst).slice(0, 40) : null),
       availability:     ["available","partial","na"].includes(r.availability) ? r.availability : "available",
       document_status:  ["pending","received","not_required","partial"].includes(r.document_status) ? r.document_status : "pending",
+      documents_required: r.documents_required ? String(r.documents_required).slice(0, 120) : null,
+      moq:              r.moq ? String(r.moq).slice(0, 80) : null,
       lead_time:        r.lead_time ? String(r.lead_time).slice(0, 120) : (r.delivery ? String(r.delivery).slice(0, 120) : null),
       remark:           r.remark ? String(r.remark).slice(0, 500) : null,
       confidence:       typeof r.confidence === "number" ? Math.max(0, Math.min(1, r.confidence)) : 0.5,

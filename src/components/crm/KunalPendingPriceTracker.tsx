@@ -135,6 +135,7 @@ export function KunalPendingPriceTracker({
       const { data: indiaOptions } = await supabase
         .from('crm_inquiry_pricing_options')
         .select('inquiry_id, source_price, source_type')
+        .eq('is_archived', false)
         .eq('source_type', 'india')
         .not('source_price', 'is', null);
 
@@ -148,6 +149,7 @@ export function KunalPendingPriceTracker({
         const { data: inquiries } = await supabase
           .from('crm_inquiries')
           .select('id, kunal_price_status, purchase_price, offered_price')
+          .eq('is_archived', false)
           .in('id', inquiryIds);
 
         const { data: replyEvents } = await supabase

@@ -89,7 +89,8 @@ export function ReminderCalendar({ onReminderCreated }: ReminderCalendarProps) {
             company_name,
             product_name
           )
-        `);
+        `)
+        .eq('is_cancelled', false);
 
       if (view === 'month') {
         const startOfMonth = new Date(currentDate.getFullYear(), currentDate.getMonth(), 1);

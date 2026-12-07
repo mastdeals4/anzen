@@ -134,6 +134,7 @@ export function CrmCustomersWorkspace({
       const { data: inqSummary } = await supabase
         .from('crm_inquiries')
         .select('id, company_name, crm_contact_id, customer_id, created_at, status, pipeline_status')
+        .eq('is_archived', false)
         .order('created_at', { ascending: false });
 
       // Group inquiries by contact_id and normalized company_name

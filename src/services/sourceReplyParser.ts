@@ -26,6 +26,8 @@ export interface ParsedSourceRow {
   gst?: boolean | string | null;
   availability: 'available' | 'partial' | 'na';
   document_status: 'pending' | 'received' | 'not_required' | 'partial';
+  documents_required?: string | null;
+  moq?: string | null;
   lead_time: string | null;
   remark: string | null;
   confidence: number;
@@ -108,21 +110,17 @@ export interface SaveSourceReplyArgs {
 export async function saveSourceReplyRow(args: SaveSourceReplyArgs): Promise<{ ok: boolean; error?: string }> {
   const { inquiryId, sourceType, row, gmailMessageId, gmailThreadId, parserConfidence, actorId } = args;
 
+  if (row.source_price == null || !Number.isFinite(Number(row.source_price)) || Number(row.source_price) <= 0) {
+    return { ok: false, error: 'Cannot save a supplier pricing option without a positive source price.' };
+  }
+
   // 1. Insert pricing option (NOT marked selected — Kunal picks one later)
-  // Part 4 fields have no dedicated columns yet, so fold any present ones into
-  // the remark alongside lead time (backward-compatible, no schema change).
+  // Structured fields (packing, moq, lead_time, specification, offered_make) go into
+  // their dedicated columns; remark holds genuine free-text commercial comments only.
   const extraBits = [
     row.remark,
-    row.lead_time ? `Lead time: ${row.lead_time}` : null,
-    row.pack ? `Pack: ${row.pack}` : null,
-    row.delivery ? `Delivery: ${row.delivery}` : null,
     row.ex_location ? `Ex: ${row.ex_location}` : null,
     row.gst ? '+GST' : null,
-    row.grade ? `Grade: ${row.grade}` : null,
-    row.cas ? `CAS: ${row.cas}` : null,
-    row.unit ? `Unit: ${row.unit}` : null,
-    row.specification ? `Spec: ${row.specification}` : null,
-    row.preferred_manufacturer ? `Preferred mfr: ${row.preferred_manufacturer}` : null,
     row.required_origin ? `Origin: ${row.required_origin}` : null,
   ].filter(Boolean);
   const { error: optErr } = await supabase
@@ -130,9 +128,13 @@ export async function saveSourceReplyRow(args: SaveSourceReplyArgs): Promise<{ o
     .insert({
       inquiry_id:      inquiryId,
       source_type:     sourceType,
-      offered_make:    row.offered_make,
+      offered_make:    row.offered_make?.trim() || null,
       source_price:    row.source_price,
       source_currency: row.source_currency,
+      specification:   row.specification?.trim() || row.grade?.trim() || null,
+      packing:         row.pack?.trim() || null,
+      moq:             row.moq?.trim() || null,
+      lead_time:       row.lead_time?.trim() || row.delivery?.trim() || null,
       availability:    row.availability,
       document_status: row.document_status,
       remark:          extraBits.join(' · ') || null,
@@ -376,7 +378,8 @@ export async function findInquiryCandidatesWithContext(
     const term = ctx.product_name.split(/\s+/).slice(0, 4).join(' ');
     const { data } = await supabase
       .from('crm_inquiries')
-      .select('id,inquiry_number,aceerp_no,product_name,specification,company_name,source_status,email_subject,mail_subject,quantity,created_at')
+      .select('id,inquiry_number,aceerp_no,product_name,specification,company_name,source_status,email_subject,mail_subject,quantity,created_at,is_archived')
+      .eq('is_archived', false)
       .ilike('product_name', `%${term}%`)
       .in('pipeline_status', ['new','in_progress','follow_up'])
       .order('created_at', { ascending: false })
@@ -391,7 +394,8 @@ export async function findInquiryCandidatesWithContext(
       const term = stripped.split(/\s+/).slice(0, 4).join(' ');
       const { data } = await supabase
         .from('crm_inquiries')
-        .select('id,inquiry_number,aceerp_no,product_name,specification,company_name,source_status,email_subject,mail_subject,quantity,created_at')
+        .select('id,inquiry_number,aceerp_no,product_name,specification,company_name,source_status,email_subject,mail_subject,quantity,created_at,is_archived')
+        .eq('is_archived', false)
         .ilike('product_name', `%${term}%`)
         .in('pipeline_status', ['new','in_progress','follow_up'])
         .order('created_at', { ascending: false })
@@ -406,7 +410,8 @@ export async function findInquiryCandidatesWithContext(
     const term = cleanCustomer ? cleanCustomer.split(/\s+/).slice(0, 3).join(' ') : ctx.customerName;
     const { data } = await supabase
       .from('crm_inquiries')
-      .select('id,inquiry_number,aceerp_no,product_name,specification,company_name,source_status,email_subject,mail_subject,quantity,created_at')
+      .select('id,inquiry_number,aceerp_no,product_name,specification,company_name,source_status,email_subject,mail_subject,quantity,created_at,is_archived')
+      .eq('is_archived', false)
       .or(`company_name.ilike.%${term}%,company_name.ilike.%${ctx.customerName}%`)
       .in('pipeline_status', ['new','in_progress','follow_up'])
       .order('created_at', { ascending: false })
