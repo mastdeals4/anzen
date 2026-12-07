@@ -57,6 +57,11 @@ import {
   executePostDeliveryCrmLogging,
   type SendAttemptState,
 } from '../../utils/emailSendAttempt';
+import {
+  enqueuePostDeliveryLogging,
+  isCustomerDirectedQuotation,
+} from '../../services/crm/postDeliveryLoggingService';
+import { showToast } from '../ToastNotification';
 
 interface Inquiry {
   id: string;
@@ -122,6 +127,7 @@ interface CrmDoc {
 interface GmailLikeComposerProps {
   isOpen: boolean;
   onClose: () => void;
+  onSentSuccess?: () => void;
   inquiry: Inquiry;
   inquiries?: Inquiry[]; // multiple for multi-product email
   mode?: 'price' | 'followup' | 'coa' | 'general' | 'india' | 'china';
@@ -270,7 +276,7 @@ function buildPriceTable(
   return buildCustomerQuotationTableHtml(items, optionsByInquiryId);
 }
 
-export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 'general', defaultTo, defaultCc, defaultBcc, initialOptionsMap, openedAtPerfMs, replyTo }: GmailLikeComposerProps) {
+export function GmailLikeComposer({ isOpen, onClose, onSentSuccess, inquiry, inquiries, mode = 'general', defaultTo, defaultCc, defaultBcc, initialOptionsMap, openedAtPerfMs, replyTo }: GmailLikeComposerProps) {
   // All inquiries to include (multi-product support)
   const allInquiries = inquiries && inquiries.length > 0 ? inquiries : [inquiry];
 
@@ -1177,6 +1183,10 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
           body: sanitizedBody,
           isHtml: true,
           inquiryId: inquiry.id,
+          additionalInquiryIds: allInquiries.map(i => i.id).filter(id => id && id !== inquiry.id),
+          quotedInquiryIds,
+          pendingInquiryIds,
+          mode,
           attachmentUrls,
           sendAttemptId: attemptId,
           threadId: replyThreadMeta.threadId || replyTo?.threadId || undefined,
@@ -1234,6 +1244,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
         messageId: fnData?.messageId || null,
         threadId: fnData?.threadId || null,
         activityId: fnData?.activityId || null,
+        outboxId: fnData?.outboxId || null,
         to: toList,
         cc: ccList,
         bcc: bccList,
@@ -1268,14 +1279,46 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
         pendingInquiryIds,
       };
 
-      const { failedSteps } = await runPostDeliveryCrmLogging(confirmedDelivery, pendingLoggingContextRef.current);
-      if (failedSteps.length > 0) {
-        const withFailures = { ...confirmedDelivery, failedLoggingSteps: failedSteps };
-        setSendAttempt(withFailures);
-        setLastDelivery(withFailures);
+      const closeStart = performance.now();
+      enqueuePostDeliveryLogging(confirmedDelivery, {
+        mode,
+        primaryInquiry: inquiry,
+        allInquiries,
+        userId: user.id,
+        senderMailbox,
+        toList,
+        ccList,
+        bccList,
+        finalRecipientList,
+        subject,
+        body,
+        allAttachmentPaths,
+        attachmentUrlsCount: attachmentUrls.length,
+        uploadedFiles,
+        beforeWorkflowRows,
+        shouldMarkCoaSent,
+        quotedInquiryIds,
+        pendingInquiryIds,
+      });
+
+      const w = window as unknown as { __sendPricePerf?: Record<string, number> };
+      w.__sendPricePerf = {
+        ...(w.__sendPricePerf || {}),
+        composerClosedAfterDeliveryMs: Math.round((performance.now() - closeStart) * 10) / 10,
+      };
+      pendingLoggingContextRef.current = null;
+      if (fnData?.deliveredButSyncPending) {
+        showToast({
+          type: 'warning',
+          title: 'Email sent via Gmail',
+          message: 'Delivered via Gmail. CRM outbox sync is pending background recovery.',
+        });
       } else {
-        pendingLoggingContextRef.current = null;
+        showToast({ type: 'success', title: 'Email sent successfully', message: '' });
       }
+      onSentSuccess?.();
+      onClose();
+      return;
     } catch (err: unknown) {
       console.error('Email send error:', err);
       const errorMessage = err instanceof Error ? err.message : (typeof err === 'string' ? err : 'Failed to send email. Please try again.');
@@ -1571,9 +1614,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
             seenParentIds.add(inq.id);
 
             const updateData: Record<string, unknown> = {};
-            const hasExternalRecipient = ctx.finalRecipientList.some(
-              (addr: string) => addr.includes('@') && !isInternalGroupEmail(addr)
-            );
+            const hasExternalRecipient = isCustomerDirectedQuotation(ctx.toList, allInquiries);
             if (mode === 'price') {
               if (hasExternalRecipient && !isPendingInPrice) {
                 updateData.price_quoted = true;

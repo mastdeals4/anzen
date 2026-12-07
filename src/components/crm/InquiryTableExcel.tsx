@@ -4454,6 +4454,7 @@ return (
             setIndiaDefaultCc('');
             onRefresh();
           }}
+          onSentSuccess={() => setSelectedRows(new Set())}
           inquiry={selectedInquiryForEmail}
           inquiries={
             emailMode === 'india' || emailMode === 'china'

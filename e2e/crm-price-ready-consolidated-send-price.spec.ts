@@ -115,6 +115,9 @@ test.describe('CRM Price Ready — Consolidated Send Price & Instant Composer (I
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(mockUser) });
     });
 
+    await page.route('**/storage/v1/**', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([]) });
+    });
     await page.route('**/rest/v1/**', async (route) => {
       const url = route.request().url();
       if (url.includes('lookup_login_email')) {
@@ -370,6 +373,9 @@ test.describe('CRM Price Ready — Consolidated Send Price & Instant Composer (I
     await page.route('**/auth/v1/user*', async (route) => {
       await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(mockUser) });
     });
+    await page.route('**/storage/v1/**', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([]) });
+    });
     await page.route('**/rest/v1/**', async (route) => {
       const url = route.request().url();
       if (url.includes('lookup_login_email')) {
@@ -449,5 +455,236 @@ test.describe('CRM Price Ready — Consolidated Send Price & Instant Composer (I
     await expect(editor).toContainText('Hindustan Phosphates Pvt Ltd');
     await expect(editor).toContainText('Aarti Industries');
     await expect(editor).not.toContainText('Devansh - Shubham Pharmachem Pvt Ltd');
+  });
+
+  test('Immediate composer closure after mocked Gmail delivery while CRM logging completes in background', async ({
+    page,
+  }) => {
+    const mockUser = {
+      id: '1075a773-bb55-4296-bc71-af2eab9a0780',
+      aud: 'authenticated',
+      role: 'authenticated',
+      email: 'kunal@avira.co.id',
+      app_metadata: { provider: 'email', providers: ['email'] },
+      user_metadata: { full_name: 'Kunal Lunkad' },
+      created_at: '2025-10-31T12:00:00.000Z',
+      updated_at: '2025-10-31T12:00:00.000Z',
+    };
+    const mockSession = {
+      access_token: anonKey,
+      token_type: 'bearer',
+      expires_in: 3600,
+      expires_at: Math.floor(Date.now() / 1000) + 7200,
+      refresh_token: 'dummy-refresh-token',
+      user: mockUser,
+    };
+
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const inq1 = {
+      id: 'ee362ac2-e452-49a8-84e0-bc5fe1ec7465',
+      inquiry_number: 'INQ-26-0154.1',
+      inquiry_date: todayStr,
+      company_name: 'PT. Mahakam Beta Farma',
+      crm_contact_id: 'cust-mbf',
+      contact_person: 'Purchasing',
+      contact_email: 'adam.setiono@mbf.co.id',
+      product_name: 'THIAMINE DISULFIDE',
+      specification: 'BP',
+      quantity: '50 kg',
+      price_ready: false,
+      offered_price: null,
+      offered_price_currency: 'USD',
+      quote_status: 'not_sent',
+      kunal_price_status: 'pending',
+      pipeline_status: 'new',
+      status: 'pending',
+      mail_subject: 'Re: Inquiry Thiamine',
+      source_email_id: null,
+      has_items: true,
+      is_multi_product: true,
+      created_at: new Date().toISOString(),
+    };
+    const inq2 = {
+      ...inq1,
+      id: 'b605cf39-2341-46b9-af49-3372fc84d16f',
+      inquiry_number: 'INQ-26-0154.2',
+      product_name: 'THIAMINE MONONITRATE',
+      price_ready: true,
+      offered_price: 41.91,
+      kunal_price_status: 'entered',
+      status: 'price_ready',
+    };
+
+    const opt2 = {
+      id: '7cc86f0f-3e64-4764-a499-c20d73624814',
+      inquiry_id: inq2.id,
+      offered_make: 'Prachi Pharmachem',
+      selling_price: 41.91,
+      selling_currency: 'USD',
+      include_in_customer_quote: false,
+      is_selected: true,
+    };
+
+    const patchedIds: string[] = [];
+    let sendBulkBody: Record<string, unknown> | null = null;
+    let outboxRpcCalled = false;
+
+    await page.route('**/auth/v1/token?grant_type=password*', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(mockSession) });
+    });
+    await page.route('**/auth/v1/user*', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(mockUser) });
+    });
+    await page.route('**/storage/v1/**', async (route) => {
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([]) });
+    });
+    await page.route('**/rest/v1/**', async (route) => {
+      const url = route.request().url();
+      const method = route.request().method();
+      if (url.includes('lookup_login_email')) {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ email: 'kunal@avira.co.id', is_active: true }) });
+        return;
+      }
+      if (url.includes('user_permissions')) {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([{ module: 'crm', can_access: true }]) });
+        return;
+      }
+      if (url.includes('/rest/v1/user_profiles')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ id: mockUser.id, email: mockUser.email, full_name: 'Kunal Lunkad', role: 'admin', is_active: true }),
+        });
+        return;
+      }
+      if (url.includes('get_approved_customer_quote_options')) {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([opt2]) });
+        return;
+      }
+      if (url.includes('crm_inquiry_pricing_options')) {
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([opt2]) });
+        return;
+      }
+      if (url.includes('/rest/v1/rpc/process_crm_email_delivery_outbox')) {
+        const rpcBody = (route.request().postDataJSON() || {}) as Record<string, unknown>;
+        if (rpcBody.p_outbox_id === 'outbox-e2e-154') {
+          // Simulate slow 800ms server outbox reconciliation — composer MUST close long before this finishes!
+          await new Promise((r) => setTimeout(r, 800));
+          outboxRpcCalled = true;
+          patchedIds.push(inq2.id);
+          await route.fulfill({
+            status: 200,
+            contentType: 'application/json',
+            body: JSON.stringify([{ outbox_id: 'outbox-e2e-154', status: 'completed', error_message: null }]),
+          });
+          return;
+        }
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([]) });
+        return;
+      }
+      if (url.includes('crm_email_activities') && method === 'POST') {
+        // Simulate slow 800ms CRM activity insert — composer MUST close long before this finishes!
+        await new Promise((r) => setTimeout(r, 800));
+        await route.fulfill({ status: 201, contentType: 'application/json', body: JSON.stringify({ id: 'act-e2e-1' }) });
+        return;
+      }
+      if (url.includes('bulk_email_campaigns') && method === 'POST') {
+        await route.fulfill({ status: 201, contentType: 'application/json', body: JSON.stringify({ id: 'camp-e2e-1' }) });
+        return;
+      }
+      if (url.includes('crm_inquiries') && method === 'PATCH') {
+        const body = route.request().postDataJSON() as Record<string, unknown>;
+        if (body?.quote_status === 'sent' && url.includes(inq2.id)) {
+          patchedIds.push(inq2.id);
+        }
+        await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([inq2]) });
+        return;
+      }
+      if (url.includes('crm_inquiries')) {
+        const rows = patchedIds.includes(inq2.id) ? [inq1, { ...inq2, quote_status: 'sent', price_quoted: true }] : [inq1, inq2];
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          headers: { 'content-range': '0-1/2' },
+          body: JSON.stringify(rows),
+        });
+        return;
+      }
+      if (url.includes('email_inquiry_links')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify([{ inquiry_id: inq2.id, gmail_message_id: 'msg-154', gmail_thread_id: 'thread-154', link_type: 'customer_inquiry' }]),
+        });
+        return;
+      }
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify([]) });
+    });
+    await page.route('**/functions/v1/**', async (route) => {
+      const url = route.request().url();
+      if (url.includes('send-bulk-email')) {
+        sendBulkBody = route.request().postDataJSON() as Record<string, unknown>;
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({
+            success: true,
+            outboxId: 'outbox-e2e-154',
+            messageId: 'e2e-msg-154',
+            threadId: 'thread-154',
+          }),
+        });
+        return;
+      }
+      if (url.includes('gmail-inbox-message')) {
+        await route.fulfill({
+          status: 200,
+          contentType: 'application/json',
+          body: JSON.stringify({ messageId: 'msg-154', threadId: 'thread-154', subject: 'Re: Inquiry Thiamine', from: 'adam.setiono@mbf.co.id', to: 'sales@avira.co.id' }),
+        });
+        return;
+      }
+      await route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ connected: true }) });
+    });
+
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/crm/inquiries');
+    const signInBtn = page.getByRole('button', { name: 'Sign In' });
+    const groupRow = page.locator('tr[data-parent-inquiry-number="INQ-26-0154"]').first();
+    await Promise.race([
+      signInBtn.waitFor({ state: 'visible', timeout: 15000 }),
+      groupRow.waitFor({ state: 'visible', timeout: 15000 }),
+    ]);
+    if (await signInBtn.isVisible().catch(() => false)) {
+      await page.locator('input[type="text"], input[type="email"]').first().fill('kunal@avira.co.id');
+      await page.locator('input[type="password"]').fill('password123');
+      await signInBtn.click();
+    }
+
+    await expect(groupRow).toBeVisible({ timeout: 15000 });
+    await groupRow.locator('input[type="checkbox"]').check();
+    await expect(page.getByText('2 selected', { exact: true })).toBeVisible({ timeout: 10000 });
+    await page.getByRole('button', { name: /Send Price/i }).click();
+
+    await expect(page.getByText('Quotation Summary (2 products)')).toBeVisible({ timeout: 5000 });
+    const unthreadedToggle = page.getByLabel(/send as a new unthreaded email/i);
+    await expect(unthreadedToggle).toBeVisible({ timeout: 6000 });
+    await unthreadedToggle.check();
+    const sendBtn = page.getByRole('button', { name: /^Send$/i });
+    await expect(sendBtn).toBeEnabled({ timeout: 8000 });
+    await sendBtn.click();
+
+    // Composer MUST close immediately (< 500ms after Gmail delivery, before 800ms delayed server outbox RPC!) and show toast
+    await expect(page.getByText('Quotation Summary (2 products)')).toBeHidden({ timeout: 3000 });
+    await expect(page.getByText('Email sent successfully')).toBeVisible({ timeout: 3000 });
+    const perfImmediate = await page.evaluate(() => (window as unknown as { __sendPricePerf?: Record<string, number> }).__sendPricePerf);
+    expect(perfImmediate?.composerClosedAfterDeliveryMs ?? 999).toBeLessThan(500);
+
+    // Background server outbox reconciliation completes and marks INQ-26-0154.2 as quote_status=sent
+    await expect.poll(() => outboxRpcCalled && patchedIds.includes(inq2.id), { timeout: 5000 }).toBe(true);
+    expect(sendBulkBody?.mode).toBe('price');
+    expect(sendBulkBody?.quotedInquiryIds).toEqual([inq2.id]);
+    expect(sendBulkBody?.pendingInquiryIds).toEqual([inq1.id]);
+    console.log('[E2E Closure Perf]', perfImmediate);
   });
 });

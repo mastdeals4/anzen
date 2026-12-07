@@ -409,6 +409,9 @@ Deno.serve(async (req: Request) => {
       inquiryId: rawInquiryId,
       inquiry_id: snakeInquiryId,
       additionalInquiryIds,
+      quotedInquiryIds: rawQuotedInquiryIds,
+      pendingInquiryIds: rawPendingInquiryIds,
+      mode: rawMode,
       threadId,               // preserve email threading
       inReplyTo,              // MIME In-Reply-To header
       references,             // MIME References header
@@ -416,6 +419,99 @@ Deno.serve(async (req: Request) => {
     } = body as Record<string, any>;
 
     const inquiryId = rawInquiryId || snakeInquiryId || null;
+
+    const INTERNAL_GROUP_DOMAINS = ["avira.co.id", "anzen.co.in", "shubham.co.in", "sapharmajaya.co.id"];
+    const normalizeEmailAddr = (raw: string): string => {
+      const trimmed = String(raw || "").trim().toLowerCase();
+      const bracketMatch = trimmed.match(/<([^>]+)>/);
+      return (bracketMatch ? bracketMatch[1] : trimmed).trim();
+    };
+    const isInternalAddress = (email: string): boolean => {
+      const domain = email.split("@")[1] || "";
+      return !domain || INTERNAL_GROUP_DOMAINS.includes(domain);
+    };
+    const extractNormalizedEmails = (input: unknown): string[] => {
+      if (!input) return [];
+      const items = Array.isArray(input) ? input : [input];
+      const out: string[] = [];
+      for (const item of items) {
+        if (typeof item === "string") {
+          for (const part of item.split(/[,;]+/)) {
+            const addr = normalizeEmailAddr(part);
+            if (addr.includes("@") && !isInternalAddress(addr)) out.push(addr);
+          }
+        } else if (item && typeof item === "object" && "email" in (item as Record<string, unknown>)) {
+          const addr = normalizeEmailAddr(String((item as Record<string, unknown>).email || ""));
+          if (addr.includes("@") && !isInternalAddress(addr)) out.push(addr);
+        }
+      }
+      return out;
+    };
+    const resolveCustomerDirectedDelivery = async (
+      sbClient: any,
+      deliveryMode: string,
+      inquiryIdList: string[],
+      toList: string[]
+    ): Promise<boolean> => {
+      if (deliveryMode === "india" || deliveryMode === "china") return false;
+      if (inquiryIdList.length === 0) return false;
+      const toEmailsNormalized = extractNormalizedEmails(toList);
+      if (toEmailsNormalized.length === 0) return false;
+
+      const authoritative = new Set<string>();
+      const { data: inqRows } = await sbClient
+        .from("crm_inquiries")
+        .select("id, contact_email, crm_contact_id, customer_id")
+        .in("id", inquiryIdList);
+
+      const contactIds = new Set<string>();
+      const customerIds = new Set<string>();
+      for (const row of inqRows || []) {
+        for (const e of extractNormalizedEmails(row.contact_email)) authoritative.add(e);
+        if (typeof row.crm_contact_id === "string" && row.crm_contact_id) contactIds.add(row.crm_contact_id);
+        if (typeof row.customer_id === "string" && row.customer_id) customerIds.add(row.customer_id);
+      }
+
+      if (contactIds.size > 0) {
+        const { data: contactRows } = await sbClient
+          .from("crm_contacts")
+          .select("id, email, additional_contacts")
+          .in("id", Array.from(contactIds));
+        for (const c of contactRows || []) {
+          for (const e of extractNormalizedEmails(c.email)) authoritative.add(e);
+          let extra = c.additional_contacts;
+          if (typeof extra === "string") {
+            try { extra = JSON.parse(extra); } catch { /* ignore */ }
+          }
+          for (const e of extractNormalizedEmails(extra)) authoritative.add(e);
+        }
+      }
+
+      if (customerIds.size > 0) {
+        const { data: custRows } = await sbClient
+          .from("customers")
+          .select("id, email")
+          .in("id", Array.from(customerIds));
+        for (const cu of custRows || []) {
+          for (const e of extractNormalizedEmails(cu.email)) authoritative.add(e);
+        }
+      }
+
+      if (authoritative.size === 0) return false;
+      return toEmailsNormalized.some((addr) => authoritative.has(addr));
+    };
+    const dedupeUuidList = (values: unknown[]): string[] => {
+      const seen = new Set<string>();
+      const out: string[] = [];
+      for (const v of values) {
+        if (typeof v !== "string") continue;
+        const trimmed = v.trim();
+        if (!trimmed || seen.has(trimmed)) continue;
+        seen.add(trimmed);
+        out.push(trimmed);
+      }
+      return out;
+    };
 
     void contactId;
 
@@ -1094,9 +1190,104 @@ Deno.serve(async (req: Request) => {
       }
     }
 
+    // Persist durable server-side delivery outbox record BEFORE returning success to the frontend
+    let outboxId: string | null = null;
+    const normalizedTo = (Array.isArray(toEmails) ? toEmails : [toEmails])
+      .map((e: any) => String(e || "").trim())
+      .filter(Boolean);
+    const normalizedCc = (Array.isArray(cc) ? cc : [])
+      .map((e: any) => String(e || "").trim())
+      .filter(Boolean);
+    const normalizedBcc = (Array.isArray(bcc) ? bcc : [])
+      .map((e: any) => String(e || "").trim())
+      .filter(Boolean);
+    const outboxSendAttemptId = cleanAttemptId || `gmail-${result.id}`;
+    const outboxMode = typeof rawMode === "string" && rawMode.trim() ? rawMode.trim() : "price";
+    const outboxQuotedIds = dedupeUuidList(Array.isArray(rawQuotedInquiryIds) ? rawQuotedInquiryIds : []);
+    const outboxPendingIds = dedupeUuidList(Array.isArray(rawPendingInquiryIds) ? rawPendingInquiryIds : []);
+    const outboxInquiryIds = dedupeUuidList([
+      inquiryId,
+      ...(Array.isArray(additionalInquiryIds) ? additionalInquiryIds : []),
+      ...outboxQuotedIds,
+      ...outboxPendingIds,
+    ]);
+    const isCustomerDirected = await resolveCustomerDirectedDelivery(
+      supabase,
+      outboxMode,
+      outboxInquiryIds,
+      normalizedTo
+    );
+
+    let outboxErrorMsg: string | null = null;
+    try {
+      const { data: outboxRow, error: outboxErr } = await supabase
+        .from("crm_email_delivery_outbox")
+        .upsert(
+          {
+            send_attempt_id: outboxSendAttemptId,
+            gmail_message_id: result.id || null,
+            gmail_thread_id: result.threadId || result.id || null,
+            sender_mailbox: connection.email_address,
+            to_emails: normalizedTo,
+            cc_emails: normalizedCc,
+            bcc_emails: normalizedBcc,
+            subject: subject || "",
+            body: emailBody || null,
+            mode: outboxMode,
+            is_customer_directed: isCustomerDirected,
+            inquiry_ids: outboxInquiryIds,
+            quoted_inquiry_ids: outboxQuotedIds,
+            pending_inquiry_ids: outboxPendingIds,
+            attachment_paths: attUrls,
+            delivered_at: sentDate,
+            crm_logging_status: "pending",
+            created_by: authUserId || null,
+          },
+          { onConflict: "send_attempt_id" }
+        )
+        .select("id")
+        .maybeSingle();
+
+      if (outboxErr) {
+        outboxErrorMsg = outboxErr.message || "Outbox upsert error";
+        console.error("[send-bulk-email] Failed to persist crm_email_delivery_outbox:", outboxErr);
+      } else {
+        outboxId = outboxRow?.id || null;
+        if (!outboxId) {
+          outboxErrorMsg = "Outbox upsert returned no record id";
+        }
+      }
+    } catch (outboxEx) {
+      outboxErrorMsg = outboxEx instanceof Error ? outboxEx.message : String(outboxEx);
+      console.error("[send-bulk-email] Unexpected error persisting crm_email_delivery_outbox:", outboxEx);
+    }
+
+    if (outboxId) {
+      const bgProcessPromise = supabase
+        .rpc("process_crm_email_delivery_outbox", { p_outbox_id: outboxId })
+        .then(({ error: rpcErr }: { error: any }) => {
+          if (rpcErr) {
+            console.error("[send-bulk-email] Background process_crm_email_delivery_outbox error:", rpcErr);
+          }
+        })
+        .catch((err: unknown) => {
+          console.error("[send-bulk-email] Background process_crm_email_delivery_outbox exception:", err);
+        });
+      const edgeRuntime = (globalThis as unknown as { EdgeRuntime?: { waitUntil?: (p: Promise<unknown>) => void } }).EdgeRuntime;
+      if (edgeRuntime?.waitUntil) {
+        edgeRuntime.waitUntil(bgProcessPromise);
+      }
+    }
+
     return new Response(
       JSON.stringify({
         success: true,
+        outboxId,
+        outboxPersisted: Boolean(outboxId),
+        deliveredButSyncPending: !outboxId,
+        outboxError: outboxErrorMsg,
+        sendAttemptId: outboxSendAttemptId,
+        isCustomerDirected,
         messageId: result.id || null,
         threadId: result.threadId || null,
         conversationId: mirrorRes?.conversationId || null,

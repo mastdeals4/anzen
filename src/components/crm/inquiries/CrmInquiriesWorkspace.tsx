@@ -11,6 +11,10 @@ import { CustomerFollowUpModal } from '../CustomerFollowUpModal';
 import { useCrmInquiries, normalizeCrmStatusFilter, isInquiryNeedsAttention } from './useCrmInquiries';
 import { getJakartaDateBounds } from './inquiryDateRange';
 import {
+  getPendingDeliverySyncSummary,
+  recoverPendingDeliveryLogging,
+} from '../../../services/crm/postDeliveryLoggingService';
+import {
   Search,
   List,
   LayoutGrid,
@@ -185,6 +189,18 @@ export function CrmInquiriesWorkspace({
   } = useCrmInquiries();
 
   const loadInquiries = () => refreshInquiries({ force: true });
+  const [failedSyncCount, setFailedSyncCount] = useState<number>(() => getPendingDeliverySyncSummary().failedCount);
+
+  // Recover any durable post-delivery CRM logging jobs on mount / browser reload
+  useEffect(() => {
+    void recoverPendingDeliveryLogging();
+    const onSyncStatus = (e: Event) => {
+      const detail = (e as CustomEvent<{ pendingCount: number; failedCount: number }>).detail;
+      if (detail) setFailedSyncCount(detail.failedCount);
+    };
+    window.addEventListener('crm-delivery-sync-status', onSyncStatus);
+    return () => window.removeEventListener('crm-delivery-sync-status', onSyncStatus);
+  }, []);
 
   // Apply external filter/date preset passed from Pricing Overview (e.g. Ready for Sales)
   useEffect(() => {
@@ -610,6 +626,17 @@ export function CrmInquiriesWorkspace({
           </div>
 
           {/* Compact Date Range Picker (default: 1 calendar month before today through today) */}
+          {failedSyncCount > 0 && (
+            <button
+              type="button"
+              onClick={() => void recoverPendingDeliveryLogging()}
+              className="inline-flex items-center gap-1 h-6 px-2 text-[10.5px] font-medium bg-amber-50 text-amber-800 border border-amber-300 rounded hover:bg-amber-100 shrink-0"
+              title="Some sent emails are still syncing to CRM activity history. Click to retry now."
+            >
+              <AlertTriangle className="w-3 h-3" />
+              CRM sync pending ({failedSyncCount}) — Retry
+            </button>
+          )}
           <div className="flex items-center gap-1 h-6 text-[10.5px] bg-slate-50 border border-slate-200 px-1.5 rounded shrink-0">
             <Calendar className="w-3 h-3 text-slate-400 shrink-0" />
             <input

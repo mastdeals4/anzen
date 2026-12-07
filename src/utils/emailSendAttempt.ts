@@ -16,6 +16,7 @@ export interface SendAttemptState {
   messageId: string | null;
   threadId: string | null;
   activityId: string | null;
+  outboxId?: string | null;
   to: string[];
   cc: string[];
   bcc: string[];
