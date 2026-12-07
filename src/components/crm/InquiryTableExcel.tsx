@@ -43,8 +43,8 @@ import { showConfirm } from '../ConfirmDialog';
 import { loadAllRouteRecipients, recipientConfigurationError } from '../../services/sourcingRecipients';
 import { deriveSourcingRoute, getOperationalStatus, calculateSourcingAging, isQuotationSent } from '../../utils/sourcingWorkflowStatus';
 import { uploadOptimizedFile } from '../../services/storage/uploadOptimizationService';
-import { isInquiryQuotationReady, partitionConsolidatedInquiries } from '../../utils/emailFormatting';
-import { findConsolidatedSiblingInquiries } from '../../utils/consolidatedQuotation';
+import { isInquiryQuotationReady, partitionConsolidatedInquiries, type CustomerQuoteOptionInput } from '../../utils/emailFormatting';
+import { fetchConsolidatedSiblingInquiries } from '../../utils/consolidatedQuotation';
 
 interface InquiryItem {
   id: string;
@@ -259,6 +259,8 @@ export function InquiryTableExcel({
   const [emailModalOpen, setEmailModalOpen] = useState(false);
   const [selectedInquiryForEmail, setSelectedInquiryForEmail] = useState<Inquiry | null>(null);
   const [selectedInquiriesForEmail, setSelectedInquiriesForEmail] = useState<Inquiry[]>([]);
+  const [emailInitialOptionsMap, setEmailInitialOptionsMap] = useState<Record<string, CustomerQuoteOptionInput[]> | undefined>(undefined);
+  const [sendPriceClickedAt, setSendPriceClickedAt] = useState<number | undefined>(undefined);
   const [consolidatedPrompt, setConsolidatedPrompt] = useState<{
     selected: Inquiry[];
     allRelated: Inquiry[];
@@ -1973,14 +1975,21 @@ return (
     }
   };
 
-  const openPriceComposer = (rowsToSend: Inquiry[]) => {
+  const openPriceComposer = (
+    rowsToSend: Inquiry[],
+    optionsMap?: Record<string, CustomerQuoteOptionInput[]>,
+    clickedAt?: number
+  ) => {
     setSelectedInquiryForEmail(rowsToSend[0]);
     setSelectedInquiriesForEmail(rowsToSend);
+    setEmailInitialOptionsMap(optionsMap ?? inquiryOptionsMap);
+    setSendPriceClickedAt(clickedAt ?? performance.now());
     setEmailMode('price');
     setEmailModalOpen(true);
   };
 
-  const handleSendQuote = () => {
+  const handleSendQuote = async () => {
+    const clickStart = performance.now();
     const selected = filteredData.filter(i => selectedRows.has(i.id));
     if (!selected.length) return;
 
@@ -2013,9 +2022,16 @@ return (
       return;
     }
 
-    const allRelated = findConsolidatedSiblingInquiries(selected, inquiries);
+    // Shared DB-backed consolidated sibling discovery (works identically in All Inquiries, Price Ready, Search, etc.)
+    const { siblings: allRelated, optionsByInquiryId: mergedOptionsMap } =
+      await fetchConsolidatedSiblingInquiries(selected, inquiries, inquiryOptionsMap).catch(() => ({
+        siblings: selected,
+        optionsByInquiryId: inquiryOptionsMap,
+      }));
+
     if (allRelated.length > selected.length) {
-      const { quotedItems, pendingItems } = partitionConsolidatedInquiries(allRelated, inquiryOptionsMap);
+      const { quotedItems, pendingItems } = partitionConsolidatedInquiries(allRelated, mergedOptionsMap);
+      setEmailInitialOptionsMap(mergedOptionsMap);
       setConsolidatedPrompt({
         selected,
         allRelated,
@@ -2025,7 +2041,7 @@ return (
       return;
     }
 
-    openPriceComposer(selected);
+    openPriceComposer(selected, mergedOptionsMap, clickStart);
   };
 
   const handleSendCOAMSDS = async () => {
@@ -4400,7 +4416,7 @@ return (
                 onClick={() => {
                   const chosen = consolidatedPrompt.selected;
                   setConsolidatedPrompt(null);
-                  openPriceComposer(chosen);
+                  openPriceComposer(chosen, emailInitialOptionsMap, performance.now());
                 }}
                 className="px-3 py-1.5 text-xs font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50"
               >
@@ -4411,7 +4427,7 @@ return (
                 onClick={() => {
                   const chosen = consolidatedPrompt.allRelated;
                   setConsolidatedPrompt(null);
-                  openPriceComposer(chosen);
+                  openPriceComposer(chosen, emailInitialOptionsMap, performance.now());
                 }}
                 className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700"
               >
@@ -4431,6 +4447,8 @@ return (
             setEmailModalOpen(false);
             setSelectedInquiryForEmail(null);
             setSelectedInquiriesForEmail([]);
+            setEmailInitialOptionsMap(undefined);
+            setSendPriceClickedAt(undefined);
             setEmailMode('general');
             setIndiaDefaultTo('');
             setIndiaDefaultCc('');
@@ -4443,6 +4461,8 @@ return (
               : (selectedInquiriesForEmail.length > 1 ? selectedInquiriesForEmail : undefined)
           }
           mode={emailMode}
+          initialOptionsMap={emailInitialOptionsMap}
+          openedAtPerfMs={sendPriceClickedAt}
           defaultTo={(emailMode === 'india' || emailMode === 'china') ? indiaDefaultTo : undefined}
           defaultCc={(emailMode === 'india' || emailMode === 'china') ? indiaDefaultCc : undefined}
           defaultBcc={(emailMode === 'india' || emailMode === 'china') ? indiaDefaultBcc : undefined}

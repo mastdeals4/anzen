@@ -294,7 +294,243 @@ test('Scenarios G-L: Source wiring ensures individual status updates, pending qu
 
   // L: InquiryTableExcel offers consolidated prompt without leaking internal pricing
   assert.ok(
-    tableSrc.includes('findConsolidatedSiblingInquiries'),
+    tableSrc.includes('fetchConsolidatedSiblingInquiries'),
     'InquiryTableExcel detects consolidated siblings'
   );
+});
+
+test('INQ-26-0145 regression: 3 sibling products with distinct manufacturers and pricing options render individual Makes in HTML', async () => {
+  const { fmt, cons } = await loadHelpers();
+
+  const inq1 = {
+    id: '2b3ab978-b9e8-431f-92d8-209578524cd4',
+    inquiry_number: 'INQ-26-0145.1',
+    company_name: 'PT. Novell Pharmaceutical Laboratories',
+    product_name: 'Monobasic Sodium PO 4 .H 2 O',
+    specification: 'BP/USP',
+    quantity: '1000 kg',
+    price_ready: true,
+    offered_price: 7.55,
+    offered_price_currency: 'USD',
+    requested_make: null,
+  };
+  const inq2 = {
+    id: '85cc7bde-24c7-41a1-b7b1-31e0868b839f',
+    inquiry_number: 'INQ-26-0145.2',
+    company_name: 'PT. Novell Pharmaceutical Laboratories',
+    product_name: 'Dibasic Sodium PO 4 .7H 2 O',
+    specification: 'BP/USP',
+    quantity: '1000 kg',
+    price_ready: true,
+    offered_price: 6.93,
+    offered_price_currency: 'USD',
+    requested_make: null,
+  };
+  const inq3 = {
+    id: 'a74ce60f-4e7b-417d-82e7-24b7d5014c7e',
+    inquiry_number: 'INQ-26-0145.3',
+    company_name: 'PT. Novell Pharmaceutical Laboratories',
+    product_name: 'IPRATROPIUM BROMIDE',
+    specification: 'BP',
+    quantity: '1 kg',
+    price_ready: true,
+    offered_price: 4.85,
+    offered_price_currency: 'USD',
+    requested_make: 'Aarti',
+  };
+
+  // Sibling grouping from selecting just INQ-26-0145.3 finds all 3 siblings
+  const siblings = cons.findConsolidatedSiblingInquiries([inq3], [inq1, inq2, inq3]);
+  assert.deepEqual(
+    siblings.map((s) => s.inquiry_number),
+    ['INQ-26-0145.1', 'INQ-26-0145.2', 'INQ-26-0145.3']
+  );
+
+  // Options returned by get_approved_customer_quote_options (each with its own Make, even when include_in_customer_quote was false)
+  const optionsByInquiryId = {
+    [inq1.id]: [
+      {
+        id: '9b924a93-4ddb-4a2d-b071-387c588da8f6',
+        inquiry_id: inq1.id,
+        offered_make: 'Hindustan Phosphates Pvt Ltd',
+        supplier: 'Devansh - Shubham Pharmachem Pvt Ltd',
+        selling_price: 7.55,
+        selling_currency: 'USD',
+        include_in_customer_quote: false,
+        is_selected: true,
+      },
+    ],
+    [inq2.id]: [
+      {
+        id: '9ada6155-2eb9-4cef-929a-72245508b632',
+        inquiry_id: inq2.id,
+        offered_make: 'Hindustan Phosphates Pvt Ltd',
+        supplier: 'Devansh - Shubham Pharmachem Pvt Ltd',
+        selling_price: 6.93,
+        selling_currency: 'USD',
+        include_in_customer_quote: false,
+        is_selected: true,
+      },
+    ],
+    [inq3.id]: [
+      {
+        id: '8e926381-c107-4a96-a7b3-04a85d589588',
+        inquiry_id: inq3.id,
+        offered_make: 'Aarti Industries',
+        supplier: 'Devansh - Shubham Pharmachem Pvt Ltd',
+        selling_price: 4.85,
+        selling_currency: 'USD',
+        include_in_customer_quote: false,
+        is_selected: true,
+      },
+    ],
+  };
+
+  const html = fmt.buildConsolidatedQuotationTablesHtml(siblings, optionsByInquiryId);
+  assert.ok(html.includes('INQ-26-0145.1'));
+  assert.ok(html.includes('INQ-26-0145.2'));
+  assert.ok(html.includes('INQ-26-0145.3'));
+  assert.ok(html.includes('Hindustan Phosphates Pvt Ltd'), 'Monobasic and Dibasic must display Hindustan Phosphates Pvt Ltd');
+  assert.ok(html.includes('Aarti Industries'), 'Ipratropium Bromide must display Aarti Industries');
+  assert.ok(!html.includes('Devansh - Shubham Pharmachem Pvt Ltd'), 'Must never expose supplier company name');
+});
+
+test('Price Ready sibling discovery finds pending INQ-26-0154.1 independently of active Price Ready filter', async () => {
+  const { fmt, cons } = await loadHelpers();
+
+  const inq154_1 = makeInquiry(1, {
+    id: 'ee362ac2-e452-49a8-84e0-bc5fe1ec7465',
+    inquiry_number: 'INQ-26-0154.1',
+    product_name: 'THIAMINE DISULFIDE',
+    price_ready: false,
+    offered_price: null,
+    kunal_price_status: 'pending',
+    source_email_id: null,
+  });
+  const inq154_2 = makeInquiry(2, {
+    id: 'b605cf39-2341-46b9-af49-3372fc84d16f',
+    inquiry_number: 'INQ-26-0154.2',
+    product_name: 'THIAMINE MONONITRATE',
+    price_ready: true,
+    offered_price: 41.91,
+    kunal_price_status: 'entered',
+    source_email_id: null,
+  });
+
+  // Mock Supabase client returning both INQ-26-0154.1 and INQ-26-0154.2 even though
+  // the in-memory Price Ready table only contains INQ-26-0154.2.
+  const mockSupabase = {
+    from() {
+      return {
+        select() {
+          return {
+            or() {
+              return {
+                limit: async () => ({ data: [inq154_1, inq154_2], error: null }),
+              };
+            },
+          };
+        },
+      };
+    },
+    rpc: async () => ({
+      data: [
+        {
+          id: '7cc86f0f-3e64-4764-a499-c20d73624814',
+          inquiry_id: inq154_2.id,
+          offered_make: 'Prachi Pharmachem',
+          supplier: 'Devansh - Shubham Pharmachem Pvt Ltd',
+          selling_price: 41.91,
+          selling_currency: 'USD',
+          include_in_customer_quote: false,
+          is_selected: true,
+        },
+      ],
+      error: null,
+    }),
+  };
+
+  // Price Ready filtered view only has inq154_2 in memory
+  const { siblings, optionsByInquiryId } = await cons.fetchConsolidatedSiblingInquiries(
+    [inq154_2],
+    [inq154_2],
+    {},
+    mockSupabase
+  );
+
+  assert.deepEqual(
+    siblings.map((s) => s.inquiry_number),
+    ['INQ-26-0154.1', 'INQ-26-0154.2'],
+    'Price Ready selection must discover pending INQ-26-0154.1'
+  );
+
+  const { quotedItems, pendingItems } = fmt.partitionConsolidatedInquiries(siblings, optionsByInquiryId);
+  assert.equal(quotedItems.length, 1);
+  assert.equal(pendingItems.length, 1);
+
+  const html = fmt.buildConsolidatedQuotationTablesHtml(siblings, optionsByInquiryId);
+  assert.ok(html.includes('THIAMINE MONONITRATE'));
+  assert.ok(html.includes('THIAMINE DISULFIDE'));
+  assert.ok(html.includes('Prachi Pharmachem'));
+  assert.ok(!html.includes('Devansh - Shubham Pharmachem Pvt Ltd'));
+  assert.ok(html.includes(fmt.PENDING_ITEMS_CUSTOMER_NOTICE));
+});
+
+test('Instant Send Price composer renders draft immediately and runs thread/docs/connection checks asynchronously', () => {
+  const composerSrc = readFileSync(new URL('../src/components/crm/GmailLikeComposer.tsx', import.meta.url), 'utf8');
+  const tableSrc = readFileSync(new URL('../src/components/crm/InquiryTableExcel.tsx', import.meta.url), 'utf8');
+
+  assert.ok(
+    tableSrc.includes('fetchConsolidatedSiblingInquiries'),
+    'InquiryTableExcel uses shared DB-backed consolidated sibling discovery'
+  );
+  assert.ok(
+    composerSrc.includes('generateBody(mode, undefined, crmDocs, initialOpts)'),
+    'GmailLikeComposer generates initial draft body synchronously before background awaits'
+  );
+  assert.ok(
+    composerSrc.includes('threadResolving'),
+    'GmailLikeComposer tracks non-blocking thread resolution state'
+  );
+  assert.ok(
+    composerSrc.includes('COMPOSER_STATIC_CACHE_TTL_MS'),
+    'GmailLikeComposer caches static profile/template/default-CC lookups'
+  );
+});
+
+test('Intentional customer-quotation exclusion is never overridden by selected-option fallback', async () => {
+  const { fmt } = await loadHelpers();
+
+  const inq = makeInquiry(10, {
+    id: 'inq-excl',
+    inquiry_number: 'INQ-26-0199.1',
+    price_ready: true,
+    offered_price: 50,
+  });
+
+  // Option A is selected but intentionally excluded; Option B is explicitly included
+  const opts = [
+    {
+      id: 'opt-excluded',
+      inquiry_id: inq.id,
+      offered_make: 'Excluded Make',
+      selling_price: 45,
+      selling_currency: 'USD',
+      include_in_customer_quote: false,
+      is_selected: true,
+    },
+    {
+      id: 'opt-included',
+      inquiry_id: inq.id,
+      offered_make: 'Included Make',
+      selling_price: 50,
+      selling_currency: 'USD',
+      include_in_customer_quote: true,
+      is_selected: false,
+    },
+  ];
+
+  const html = fmt.buildConsolidatedQuotationTablesHtml([inq], { [inq.id]: opts });
+  assert.ok(html.includes('Included Make'), 'Included option must appear');
+  assert.ok(!html.includes('Excluded Make'), 'Intentionally excluded option must NOT appear');
 });

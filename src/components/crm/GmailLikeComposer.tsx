@@ -128,6 +128,8 @@ interface GmailLikeComposerProps {
   defaultTo?: string;   // overrides inquiry.contact_email (used by india / china mode)
   defaultCc?: string;   // pre-fills CC field (used by india mode)
   defaultBcc?: string;  // pre-fills BCC field (used by india / china mode)
+  initialOptionsMap?: Record<string, CustomerQuoteOptionInput[]>;
+  openedAtPerfMs?: number;
   replyTo?: {
     email_id: string;
     subject: string;
@@ -138,6 +140,12 @@ interface GmailLikeComposerProps {
     references?: string;
   };
 }
+
+// Short-lived in-memory caches so Send Price opens immediately without re-fetching static settings
+const COMPOSER_STATIC_CACHE_TTL_MS = 5 * 60 * 1000;
+let cachedCompanyProfile: { data: CompanySnapshot; ts: number } | null = null;
+let cachedTemplatesList: { data: EmailTemplate[]; ts: number } | null = null;
+let cachedDefaultCcList: { data: string[]; ts: number } | null = null;
 
 interface AttachedFile {
   file: File;
@@ -262,7 +270,7 @@ function buildPriceTable(
   return buildCustomerQuotationTableHtml(items, optionsByInquiryId);
 }
 
-export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 'general', defaultTo, defaultCc, defaultBcc, replyTo }: GmailLikeComposerProps) {
+export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 'general', defaultTo, defaultCc, defaultBcc, initialOptionsMap, openedAtPerfMs, replyTo }: GmailLikeComposerProps) {
   // All inquiries to include (multi-product support)
   const allInquiries = inquiries && inquiries.length > 0 ? inquiries : [inquiry];
 
@@ -312,7 +320,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
     quotedInquiryIds: string[];
     pendingInquiryIds: string[];
   } | null>(null);
-  const [companyCo, setCompanyCo] = useState<CompanySnapshot>(FALLBACK_COMPANY);
+  const [companyCo, setCompanyCo] = useState<CompanySnapshot>(() => cachedCompanyProfile?.data ?? FALLBACK_COMPANY);
   const [senderDisplayNames, setSenderDisplayNames] = useState<SenderDisplayNames>(DEFAULT_SENDER_DISPLAY_NAMES);
   const [replyThreadMeta, setReplyThreadMeta] = useState<{
     threadId?: string;
@@ -320,10 +328,11 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
     references?: string;
   }>({});
   const [replyLookupReason, setReplyLookupReason] = useState<ReplyContextLookupReason | null>(null);
+  const [threadResolving, setThreadResolving] = useState(false);
   const [followupResolutionError, setFollowupResolutionError] = useState<string | null>(null);
   const [confirmUnthreadedSend, setConfirmUnthreadedSend] = useState(false);
   const [ambiguousCandidates, setAmbiguousCandidates] = useState<SmartReplyCandidate[]>([]);
-  const [cachedDefaultCc, setCachedDefaultCc] = useState<string[]>([]);
+  const [cachedDefaultCc, setCachedDefaultCc] = useState<string[]>(() => cachedDefaultCcList?.data ?? []);
 
   // CRM docs panel
   const [crmDocs, setCrmDocs] = useState<CrmDoc[]>([]);
@@ -331,11 +340,15 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
   const [selectedCrmDocs, setSelectedCrmDocs] = useState<Set<string>>(new Set());
   const [showDocPanel, setShowDocPanel] = useState(false);
   const [quoteOptionsSummary, setQuoteOptionsSummary] = useState<{ saved: number; included: number } | null>(null);
-  const [loadedQuoteOptionsMap, setLoadedQuoteOptionsMap] = useState<Record<string, CustomerQuoteOptionInput[]>>({});
+  const [loadedQuoteOptionsMap, setLoadedQuoteOptionsMap] = useState<Record<string, CustomerQuoteOptionInput[]>>(
+    () => initialOptionsMap ?? {}
+  );
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const htmlPreviewRef = useRef<HTMLDivElement>(null);
   const subjectManuallyEditedRef = useRef(false);
+  const bodyManuallyEditedRef = useRef(false);
+  const perfStartRef = useRef<number>(openedAtPerfMs ?? performance.now());
 
   const supplierInquiriesKey = allInquiries
     .map(i => `${i.id}:${i.aceerp_no ?? ''}:${i.company_name ?? ''}:${i.product_name ?? ''}:${i.inquiry_number ?? ''}`)
@@ -348,6 +361,10 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
   const reactQuillRef = useRef<ReactQuillType>(null);
 
   useEffect(() => {
+    if (cachedCompanyProfile && Date.now() - cachedCompanyProfile.ts < COMPOSER_STATIC_CACHE_TTL_MS) {
+      setCompanyCo(cachedCompanyProfile.data);
+      return;
+    }
     supabase
       .from('company_profiles')
       .select('company_name, company_address, company_phone, company_email, company_tax_id, company_logo_url, pbf_license, cdob_certificate')
@@ -355,7 +372,12 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
       .order('effective_from', { ascending: false })
       .limit(1)
       .maybeSingle()
-      .then(({ data }) => { if (data) setCompanyCo(data as CompanySnapshot); });
+      .then(({ data }) => {
+        if (data) {
+          cachedCompanyProfile = { data: data as CompanySnapshot, ts: Date.now() };
+          setCompanyCo(data as CompanySnapshot);
+        }
+      });
   }, []);
 
   useEffect(() => {
@@ -400,10 +422,24 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
         setQuoteOptionsSummary(null);
         return {};
       }
+      // If InquiryTableExcel already passed options for all inquiry IDs, avoid a redundant RPC roundtrip
+      const preloaded = initialOptionsMap || {};
+      const allPreloaded = ids.every(id => Array.isArray(preloaded[id]) && preloaded[id].length > 0);
+      if (allPreloaded) {
+        const savedCount = Object.values(preloaded).reduce((acc, arr) => acc + arr.length, 0);
+        const includedCount = Object.values(preloaded).reduce(
+          (acc, arr) => acc + arr.filter(r => r.include_in_customer_quote !== false && r.selling_price != null && Number(r.selling_price) > 0).length,
+          0
+        );
+        setQuoteOptionsSummary(savedCount > 0 ? { saved: savedCount, included: includedCount } : null);
+        setLoadedQuoteOptionsMap(preloaded);
+        return preloaded;
+      }
+
       const { data } = await supabase.rpc('get_approved_customer_quote_options', {
         p_inquiry_ids: ids,
       });
-      const map: Record<string, CustomerQuoteOptionInput[]> = {};
+      const map: Record<string, CustomerQuoteOptionInput[]> = { ...preloaded };
       let savedCount = 0;
       let includedCount = 0;
       for (const row of (data || []) as any[]) {
@@ -412,20 +448,36 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
         if (row.include_in_customer_quote !== false && row.selling_price != null && Number(row.selling_price) > 0) {
           includedCount += 1;
         }
-        if (!map[row.inquiry_id]) map[row.inquiry_id] = [];
-        map[row.inquiry_id].push(row);
+        if (!map[row.inquiry_id] || !preloaded[row.inquiry_id]?.length) {
+          if (!map[row.inquiry_id] || map[row.inquiry_id] === preloaded[row.inquiry_id]) {
+            map[row.inquiry_id] = [];
+          }
+          map[row.inquiry_id].push(row);
+        }
       }
       setQuoteOptionsSummary(savedCount > 0 ? { saved: savedCount, included: includedCount } : null);
       setLoadedQuoteOptionsMap(map);
       return map;
     };
 
+    const recordPerf = (key: string) => {
+      const elapsed = Math.round((performance.now() - perfStartRef.current) * 10) / 10;
+      const w = window as unknown as { __sendPricePerf?: Record<string, number> };
+      w.__sendPricePerf = { ...(w.__sendPricePerf || {}), [key]: elapsed };
+    };
+
     const initialiseComposer = async () => {
+      let cancelled = false;
+      perfStartRef.current = openedAtPerfMs ?? performance.now();
+      bodyManuallyEditedRef.current = false;
       setFollowupResolutionError(null);
+      recordPerf('shellVisibleMs');
+
       if (mode === 'followup' && !replyTo) {
         setToEmail('');
         setCcEmail('');
         setBccEmail('');
+        setThreadResolving(true);
         const [userName, docs, quoteOptsMap, followUpResolved] = await Promise.all([
           loadUserInfo(),
           loadCrmDocs(),
@@ -435,6 +487,9 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
             selfEmails: DEFAULT_COMPANY_SELF_EMAILS,
           }).catch(() => null),
         ]);
+        if (cancelled) return;
+        setThreadResolving(false);
+        recordPerf('threadResolvedMs');
 
         if (followUpResolved?.found) {
           setToEmail(followUpResolved.to.join(', '));
@@ -461,44 +516,112 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
           setReplyLookupReason('not_found');
         }
         generateBody('followup', userName, docs, quoteOptsMap);
+        recordPerf('bodyReadyMs');
         return;
       }
 
-      const [userName, docs, quoteOptsMap, resolvedReply, customerDefaultCc] = await Promise.all([
-        loadUserInfo(),
-        loadCrmDocs(),
-        loadApprovedQuoteOptions().catch(() => ({} as Record<string, CustomerQuoteOptionInput[]>)),
-        !replyTo && (mode === 'price' || mode === 'coa')
-          ? resolveInquiryReplyContext({
-              inquiryId: inquiry.id,
-              sourceEmailId: inquiry.source_email_id,
-              fallbackSubject: buildSubject(inquiry, mode, replyTo),
-              subjectHint: inquiry.mail_subject || inquiry.email_subject,
-              contactEmail: inquiry.contact_email,
-              productName: inquiry.product_name,
-              companyName: inquiry.company_name,
-              inquiryNumber: inquiry.inquiry_number,
-              inquiryDate: inquiry.inquiry_date || inquiry.created_at,
-              selfEmails: DEFAULT_COMPANY_SELF_EMAILS,
-            }).catch(() => null)
-          : Promise.resolve(null),
-        !replyTo && (mode === 'price' || mode === 'followup' || mode === 'coa')
-          ? loadCustomerDefaultCc().catch(() => [] as string[])
-          : Promise.resolve([] as string[]),
+      // 1. Render draft body & summary IMMEDIATELY using in-memory data (zero blank screen)
+      const initialOpts = initialOptionsMap ?? {};
+      if (replyTo) {
+        const quotedBody = `<br><br><div style="border-left:3px solid #e2e8f0;padding-left:12px;margin-left:8px;color:#64748b"><p><strong>${replyTo.from_email} wrote:</strong></p>${replyTo.body}</div>`;
+        setBody(quotedBody);
+      } else {
+        generateBody(mode, undefined, crmDocs, initialOpts);
+      }
+      recordPerf('summaryReadyMs');
+      recordPerf('bodyReadyMs');
+
+      // 2. Run independent enrichments in parallel WITHOUT blocking the visible draft
+      let latestUserName: string | undefined;
+      let latestDocs: CrmDoc[] = crmDocs;
+      let latestOpts: Record<string, CustomerQuoteOptionInput[]> = initialOpts;
+
+      const refreshDraftIfUnedited = () => {
+        if (!cancelled && !replyTo && !bodyManuallyEditedRef.current) {
+          generateBody(mode, latestUserName, latestDocs, latestOpts);
+        }
+      };
+
+      const optionsPromise = loadApprovedQuoteOptions()
+        .then((opts) => {
+          latestOpts = opts;
+          recordPerf('optionsLoadedMs');
+          refreshDraftIfUnedited();
+          return opts;
+        })
+        .catch(() => initialOpts);
+
+      const userPromise = loadUserInfo().then((uName) => {
+        latestUserName = uName || undefined;
+        refreshDraftIfUnedited();
+        return uName;
+      });
+
+      const docsPromise = loadCrmDocs().then((docs) => {
+        latestDocs = docs;
+        recordPerf('docsLoadedMs');
+        refreshDraftIfUnedited();
+        return docs;
+      });
+
+      const defaultCcPromise: Promise<string[]> = !replyTo && (mode === 'price' || mode === 'followup' || mode === 'coa')
+        ? (cachedDefaultCcList && Date.now() - cachedDefaultCcList.ts < COMPOSER_STATIC_CACHE_TTL_MS
+            ? Promise.resolve(cachedDefaultCcList.data)
+            : loadCustomerDefaultCc()
+                .then((list) => {
+                  cachedDefaultCcList = { data: list, ts: Date.now() };
+                  return list;
+                })
+                .catch(() => [] as string[]))
+        : Promise.resolve([] as string[]);
+
+      const needsThreadLookup = !replyTo && (mode === 'price' || mode === 'coa');
+      if (needsThreadLookup) setThreadResolving(true);
+
+      const replyPromise = needsThreadLookup
+        ? resolveInquiryReplyContext({
+            inquiryId: inquiry.id,
+            sourceEmailId: inquiry.source_email_id,
+            fallbackSubject: buildSubject(inquiry, mode, replyTo),
+            subjectHint: inquiry.mail_subject || inquiry.email_subject,
+            contactEmail: inquiry.contact_email,
+            productName: inquiry.product_name,
+            companyName: inquiry.company_name,
+            inquiryNumber: inquiry.inquiry_number,
+            inquiryDate: inquiry.inquiry_date || inquiry.created_at,
+            selfEmails: DEFAULT_COMPANY_SELF_EMAILS,
+          }).catch(() => null)
+        : Promise.resolve(null);
+
+      const multiLinksPromise = !replyTo && mode === 'price' && allInquiries.length > 1
+        ? supabase
+            .from('email_inquiry_links')
+            .select('inquiry_id, gmail_thread_id, gmail_message_id, link_type')
+            .in('inquiry_id', allInquiries.map(i => i.id))
+            .in('link_type', ['customer_inquiry', 'customer_quote', 'generic'])
+            .then(({ data }) => data || [], () => [])
+        : Promise.resolve([] as any[]);
+
+      const [resolvedReply, customerDefaultCc, allThreadLinks] = await Promise.all([
+        replyPromise,
+        defaultCcPromise,
+        multiLinksPromise,
+        optionsPromise,
+        userPromise,
+        docsPromise,
       ]);
+
+      if (cancelled) return;
+      if (needsThreadLookup) setThreadResolving(false);
+      recordPerf('threadResolvedMs');
+      recordPerf('sendEnabledMs');
 
       setCachedDefaultCc(customerDefaultCc);
 
-      // Verify consolidated inquiries share a single customer reply thread (if multiple products)
       let threadConflictDetected = false;
       if (!replyTo && mode === 'price' && allInquiries.length > 1) {
-        const { data: allThreadLinks } = await supabase
-          .from('email_inquiry_links')
-          .select('inquiry_id, gmail_thread_id, gmail_message_id, link_type')
-          .in('inquiry_id', allInquiries.map(i => i.id))
-          .in('link_type', ['customer_inquiry', 'customer_quote', 'generic']);
         const threadByInq: Record<string, string> = {};
-        for (const l of (allThreadLinks || []) as any[]) {
+        for (const l of allThreadLinks as any[]) {
           if (l.inquiry_id && l.gmail_thread_id && !threadByInq[l.inquiry_id]) {
             threadByInq[l.inquiry_id] = l.gmail_thread_id;
           }
@@ -547,7 +670,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
           setCcEmail(mergedCc.join(', '));
           setShowCc(true);
         }
-        if (resolvedReply.subject) {
+        if (resolvedReply.subject && !subjectManuallyEditedRef.current) {
           setSubject(resolvedReply.subject);
         }
         setReplyThreadMeta({
@@ -558,22 +681,24 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
         setReplyLookupReason('found');
         setAmbiguousCandidates([]);
 
-        // Persist smart-matched link so future Send Price calls use it directly without searching
+        // Persist smart-matched link in background so future Send Price calls use it directly
         if (resolvedReply.matchedViaSearch && resolvedReply.gmailMessageId && resolvedReply.threadId) {
-          const { data: existingLinks } = await supabase
+          supabase
             .from('email_inquiry_links')
             .select('id')
             .eq('inquiry_id', inquiry.id)
             .eq('gmail_message_id', resolvedReply.gmailMessageId)
-            .limit(1);
-          if (!existingLinks || existingLinks.length === 0) {
-            await supabase.from('email_inquiry_links').insert({
-              inquiry_id: inquiry.id,
-              gmail_message_id: resolvedReply.gmailMessageId,
-              gmail_thread_id: resolvedReply.threadId,
-              link_type: 'customer_inquiry',
-            }).then(() => {}, () => {});
-          }
+            .limit(1)
+            .then(({ data: existingLinks }) => {
+              if (!existingLinks || existingLinks.length === 0) {
+                supabase.from('email_inquiry_links').insert({
+                  inquiry_id: inquiry.id,
+                  gmail_message_id: resolvedReply.gmailMessageId,
+                  gmail_thread_id: resolvedReply.threadId,
+                  link_type: 'customer_inquiry',
+                }).then(() => {}, () => {});
+              }
+            }, () => {});
         }
       } else if (!replyTo && (mode === 'price' || mode === 'followup' || mode === 'coa')) {
         setReplyLookupReason(resolvedReply?.reason || 'not_found');
@@ -587,19 +712,12 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
           }
         }
       }
-
-      if (replyTo) {
-        const quotedBody = `<br><br><div style="border-left:3px solid #e2e8f0;padding-left:12px;margin-left:8px;color:#64748b"><p><strong>${replyTo.from_email} wrote:</strong></p>${replyTo.body}</div>`;
-        logEmailHtmlEvidence('Generated reply body before inserting into editor', quotedBody, { mode, inquiryIds: allInquiries.map(i => i.id) });
-        setBody(quotedBody);
-      } else {
-        generateBody(mode, userName, docs, quoteOptsMap);
-      }
+      return () => { cancelled = true; };
     };
 
     initialiseComposer();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, inquiry.id, mode]);
+  }, [isOpen, inquiry.id, supplierInquiriesKey, mode]);
 
   useEffect(() => {
     if (!isOpen || subjectManuallyEditedRef.current) return;
@@ -633,57 +751,32 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
       const isSupplierRoute = mode === 'india' || mode === 'china';
       const targetMailbox = isSupplierRoute ? 'kunal@avira.co.id' : 'sales@avira.co.id';
 
-      const profilePromise = supabase.from('user_profiles').select('full_name').eq('id', user.id).maybeSingle();
-      const displayNamesPromise = loadSenderDisplayNames();
-
-      // Check connection status via backend edge function (which bypasses RLS securely)
-      // and fall back to direct query only for personal mailbox where RLS permits SELECT
-      let isConnected: boolean | null = null;
-      try {
-        const { data: statusData, error: statusErr } = await supabase.functions.invoke('send-bulk-email', {
-          body: {
-            checkConnectionOnly: true,
-            requiredSenderEmail: targetMailbox,
-            senderEmail: targetMailbox,
-            workflowType: isSupplierRoute ? 'india_pricing' : 'customer_quote',
-          },
-        });
-        if (!statusErr && statusData && typeof statusData.connected === 'boolean') {
-          isConnected = statusData.connected;
-        } else if (targetMailbox === user.email) {
-          const { data: directConn } = await supabase
-            .from('gmail_connections')
-            .select('id')
-            .ilike('email_address', targetMailbox)
-            .eq('is_connected', true)
-            .limit(1)
-            .maybeSingle();
-          isConnected = !!directConn;
-        } else {
-          // For shared company mailbox (sales@avira.co.id), RLS blocks direct client SELECT.
-          // If the edge function explicitly reported disconnected, record false; otherwise keep null.
-          if (statusData && statusData.connected === false) {
-            isConnected = false;
+      // Fire Gmail connection check in background so it never blocks draft rendering
+      void supabase.functions.invoke('send-bulk-email', {
+        body: {
+          checkConnectionOnly: true,
+          requiredSenderEmail: targetMailbox,
+          senderEmail: targetMailbox,
+          workflowType: isSupplierRoute ? 'india_pricing' : 'customer_quote',
+        },
+      }).then(
+        ({ data: statusData, error: statusErr }) => {
+          if (!statusErr && statusData && typeof statusData.connected === 'boolean') {
+            setGmailConnected(statusData.connected);
+          } else if (statusData && statusData.connected === false) {
+            setGmailConnected(false);
           }
-        }
-      } catch {
-        if (targetMailbox === user.email) {
-          const { data: directConn } = await supabase
-            .from('gmail_connections')
-            .select('id')
-            .ilike('email_address', targetMailbox)
-            .eq('is_connected', true)
-            .limit(1)
-            .maybeSingle();
-          isConnected = !!directConn;
-        }
-      }
+        },
+        () => {}
+      );
 
-      const [profileRes, displayNames] = await Promise.all([profilePromise, displayNamesPromise]);
+      const [profileRes, displayNames] = await Promise.all([
+        supabase.from('user_profiles').select('full_name').eq('id', user.id).maybeSingle(),
+        loadSenderDisplayNames(),
+      ]);
       const fullName = profileRes.data?.full_name || '';
       setCurrentUserName(fullName);
       setSenderDisplayNames(displayNames);
-      setGmailConnected(isConnected);
       return isSupplierRoute ? displayNames.kunal : displayNames.sales;
     } catch (err) {
       console.error('Error loading user info:', err);
@@ -711,8 +804,14 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
 
   const loadTemplates = async () => {
     try {
+      if (cachedTemplatesList && Date.now() - cachedTemplatesList.ts < COMPOSER_STATIC_CACHE_TTL_MS) {
+        setTemplates(cachedTemplatesList.data);
+        return;
+      }
       const { data } = await supabase.from('crm_email_templates').select('*').eq('is_active', true).order('template_name');
-      setTemplates(data || []);
+      const rows = data || [];
+      cachedTemplatesList = { data: rows, ts: Date.now() };
+      setTemplates(rows);
     } catch (err) {
       console.error('Error loading templates:', err);
     }
@@ -1736,6 +1835,12 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
                 {quoteOptionsSummary.saved} saved / {quoteOptionsSummary.included} included in quotation
               </span>
             )}
+            {!minimized && threadResolving && (
+              <span className="shrink-0 inline-flex items-center gap-1 text-[11px] px-2 py-0.5 rounded bg-amber-500/20 text-amber-200">
+                <Loader className="w-3 h-3 animate-spin" />
+                Checking Gmail thread…
+              </span>
+            )}
           </div>
           <div className="flex items-center gap-1 shrink-0" onClick={e => e.stopPropagation()}>
             {templates.length > 0 && !minimized && (
@@ -2128,6 +2233,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
                     ref={htmlPreviewRef}
                     contentEditable
                     suppressContentEditableWarning
+                    onInput={() => { bodyManuallyEditedRef.current = true; }}
                     onBlur={(event) => setBody(DOMPurify.sanitize(event.currentTarget.innerHTML, { ADD_ATTR: ['target'] }))}
                     dangerouslySetInnerHTML={{ __html: sanitizedPreviewBody }}
                     className="crm-html-editor"
@@ -2137,7 +2243,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
               ) : (
                 <div ref={quillWrapRef} onPasteCapture={handleQuillPasteCapture}>
                   <Suspense fallback={<div className="p-4 text-xs text-gray-500">Loading editor...</div>}>
-                  <ReactQuill ref={reactQuillRef} theme="snow" value={sanitizedQuillBody} onChange={setBody}
+                  <ReactQuill ref={reactQuillRef} theme="snow" value={sanitizedQuillBody} onChange={(val: string) => { bodyManuallyEditedRef.current = true; setBody(val); }}
                     modules={quillModules} formats={quillFormats}
                     style={{ height: fullscreen ? '100%' : 220, border: 'none' }}
                     className="crm-quill-composer" />
@@ -2186,6 +2292,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
                 onClick={sendEmail}
                 disabled={
                   sending ||
+                  threadResolving ||
                   isAttemptBlockedByUncertainty(sendAttempt) ||
                   !toEmail.trim() ||
                   !subject.trim() ||

@@ -278,9 +278,24 @@ export function getApprovedQuoteOptionsForInquiry(
   inquiry: CustomerQuoteInquiryInput,
   optionsByInquiryId: Record<string, CustomerQuoteOptionInput[]> = {}
 ): CustomerQuoteOptionInput[] {
-  return (optionsByInquiryId[inquiry.id] || []).filter(
-    (o) => o.include_in_customer_quote !== false && o.selling_price !== null && Number(o.selling_price) > 0
+  const withPrice = (optionsByInquiryId[inquiry.id] || []).filter(
+    (o) => o.selling_price !== null && Number(o.selling_price) > 0
   );
+  const explicitlyIncluded = withPrice.filter((o) => o.include_in_customer_quote !== false);
+  if (explicitlyIncluded.length > 0) return explicitlyIncluded;
+
+  // Fallback for inquiries where price_ready is true and a selected/accepted option
+  // exists with selling_price > 0, even if include_in_customer_quote was left false.
+  if (inquiry.price_ready) {
+    const selectedOrAccepted = withPrice.filter(
+      (o) =>
+        (inquiry.accepted_pricing_option_id && o.id === inquiry.accepted_pricing_option_id) ||
+        o.is_accepted === true ||
+        o.is_selected === true
+    );
+    if (selectedOrAccepted.length > 0) return selectedOrAccepted;
+  }
+  return [];
 }
 
 export function isInquiryQuotationReady(

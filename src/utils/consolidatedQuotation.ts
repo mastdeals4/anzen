@@ -1,5 +1,6 @@
 import { extractParentInquiryNumber } from '../components/crm/inquiries/inquiryGridUtils';
-import type { CustomerQuoteInquiryInput } from './emailFormatting';
+import { supabase } from '../lib/supabase';
+import type { CustomerQuoteInquiryInput, CustomerQuoteOptionInput } from './emailFormatting';
 
 function normalizeCustomerKey(inq: CustomerQuoteInquiryInput): string {
   return (inq.crm_contact_id || inq.customer_id || inq.company_name || '').trim().toLowerCase();
@@ -130,4 +131,119 @@ export function analyzeConsolidatedThreadConsistency(
     return { status: 'multiple_threads', threadId: null, distinctThreadIds: list };
   }
   return { status: 'no_thread', threadId: null, distinctThreadIds: [] };
+}
+
+const CONSOLIDATED_INQUIRY_SELECT_FIELDS = `
+  id, inquiry_number, inquiry_date, product_name, specification, quantity,
+  company_name, customer_id, contact_person, contact_email, contact_phone,
+  supplier_name, requested_make, supplier_country, status, pipeline_status, priority,
+  purchase_price, purchase_price_currency, offered_price, offered_price_currency,
+  delivery_date, delivery_terms, remarks, internal_notes, assigned_to, created_at,
+  updated_at, next_follow_up, last_contact_date, price_ready, source_status,
+  source_type, document_status, kunal_price_status, quote_status, quote_sent_at,
+  last_sourcing_sent_at, last_reminder_sent_at, reminder_count, aceerp_no,
+  coa_required, coa_sent, coa_sent_at, sample_required, sample_sent,
+  price_required, price_quoted, price_sent_at, mail_subject, email_subject,
+  source_email_id, is_multi_product, has_items, crm_contact_id,
+  accepted_pricing_option_id, canonical_inquiry_id
+`;
+
+/**
+ * Shared DB-backed consolidated sibling discovery used across All Inquiries, Price Ready,
+ * search results, and other CRM inquiry views.
+ *
+ * Queries Supabase independently of any active `price_ready`, `statusFilter`, `search`,
+ * or pagination filter, fetching ONLY rows that match the selected inquiry's explicit
+ * `.N` parent inquiry number (e.g. `INQ-26-0154.%`), `parent_inquiry_id`, or `source_email_id`,
+ * plus their approved customer quote options in parallel.
+ */
+export async function fetchConsolidatedSiblingInquiries<
+  T extends CustomerQuoteInquiryInput & { parent_inquiry_id?: string | null }
+>(
+  selected: T[],
+  inMemoryPool: T[] = [],
+  existingOptionsMap: Record<string, CustomerQuoteOptionInput[]> = {},
+  client: typeof supabase = supabase
+): Promise<{
+  siblings: T[];
+  optionsByInquiryId: Record<string, CustomerQuoteOptionInput[]>;
+}> {
+  if (selected.length === 0) {
+    return { siblings: [], optionsByInquiryId: { ...existingOptionsMap } };
+  }
+
+  const orFilters: string[] = [];
+  const seenBase = new Set<string>();
+  const seenSource = new Set<string>();
+  const seenParent = new Set<string>();
+
+  for (const s of selected) {
+    const base = extractParentInquiryNumber(s.inquiry_number);
+    if (base && (hasMultiProductDotSuffix(s.inquiry_number) || /^INQ-\d+-\d+$/i.test(base))) {
+      const upperBase = base.toUpperCase();
+      if (!seenBase.has(upperBase)) {
+        seenBase.add(upperBase);
+        orFilters.push(`inquiry_number.ilike.${base}.%`);
+        orFilters.push(`inquiry_number.eq.${base}`);
+      }
+    }
+    const srcId = (s.source_email_id || '').trim();
+    if (srcId && !seenSource.has(srcId)) {
+      seenSource.add(srcId);
+      orFilters.push(`source_email_id.eq.${srcId}`);
+    }
+    const parentId = (s.parent_inquiry_id || '').trim();
+    if (parentId && !seenParent.has(parentId)) {
+      seenParent.add(parentId);
+      orFilters.push(`id.eq.${parentId}`);
+    }
+  }
+
+  let fetchedRows: T[] = [];
+  if (orFilters.length > 0) {
+    const { data, error } = await client
+      .from('crm_inquiries')
+      .select(CONSOLIDATED_INQUIRY_SELECT_FIELDS)
+      .or(orFilters.join(','))
+      .limit(100);
+    if (!error && Array.isArray(data)) {
+      fetchedRows = data as unknown as T[];
+    }
+  }
+
+  // Merge fetched DB rows with inMemoryPool (preferring fresher DB rows if present, or inMemoryPool)
+  const mergedById = new Map<string, T>();
+  for (const row of inMemoryPool) {
+    mergedById.set(row.id, row);
+  }
+  for (const row of fetchedRows) {
+    const existing = mergedById.get(row.id);
+    mergedById.set(row.id, existing ? { ...existing, ...row } : row);
+  }
+  for (const row of selected) {
+    if (!mergedById.has(row.id)) mergedById.set(row.id, row);
+  }
+
+  const siblings = findConsolidatedSiblingInquiries(selected, Array.from(mergedById.values()));
+
+  // Fetch approved quote options in a single batch for any sibling not already in existingOptionsMap
+  const mergedOptionsMap: Record<string, CustomerQuoteOptionInput[]> = { ...existingOptionsMap };
+  const missingOptionIds = siblings
+    .map((s) => s.id)
+    .filter((id) => !mergedOptionsMap[id]);
+
+  if (missingOptionIds.length > 0) {
+    const { data: rpcOpts, error: rpcErr } = await client.rpc('get_approved_customer_quote_options', {
+      p_inquiry_ids: missingOptionIds,
+    });
+    if (!rpcErr && Array.isArray(rpcOpts)) {
+      for (const opt of rpcOpts as CustomerQuoteOptionInput[]) {
+        if (!opt.inquiry_id) continue;
+        if (!mergedOptionsMap[opt.inquiry_id]) mergedOptionsMap[opt.inquiry_id] = [];
+        mergedOptionsMap[opt.inquiry_id].push(opt);
+      }
+    }
+  }
+
+  return { siblings, optionsByInquiryId: mergedOptionsMap };
 }

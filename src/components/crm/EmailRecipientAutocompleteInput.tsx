@@ -43,6 +43,7 @@ export function EmailRecipientAutocompleteInput({
   const inputRef = useRef<HTMLInputElement>(null);
 
   const chips = useMemo(() => parseUniqueRecipientList(value), [value]);
+  const excludeEmailsKey = excludeEmails.join(',');
   const allExcluded = useMemo(() => {
     const set = new Set<string>();
     for (const e of chips) set.add(e.toLowerCase());
@@ -51,7 +52,8 @@ export function EmailRecipientAutocompleteInput({
       if (t) set.add(t);
     }
     return Array.from(set);
-  }, [chips, excludeEmails]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [chips, excludeEmailsKey]);
 
   const commitEmails = (rawTokens: string[]) => {
     const next = [...chips];
@@ -119,9 +121,9 @@ export function EmailRecipientAutocompleteInput({
     if (disabled) return;
     const q = draft.trim();
     if (!q) {
-      setSuggestions([]);
-      setOpen(false);
-      setActiveIndex(-1);
+      setSuggestions((prev) => (prev.length === 0 ? prev : []));
+      setOpen((prev) => (prev ? false : prev));
+      setActiveIndex((prev) => (prev === -1 ? prev : -1));
       return;
     }
 
