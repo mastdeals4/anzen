@@ -1218,7 +1218,7 @@ export function CreditNotes() {
     setModalOpen(true);
   }, [approvedReturns]);
 
-  const canManage = hasPermission('action.sales.manage') || hasPermission('action.delivery_challan.manage');
+  const canManage = hasPermission('module.credit-notes');
   const isManager = profile?.role === 'admin' || profile?.role === 'manager';
 
   const columns = [
