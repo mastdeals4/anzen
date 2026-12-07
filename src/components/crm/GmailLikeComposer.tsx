@@ -20,12 +20,16 @@ import {
   escapeHtml,
   buildCompanySignature,
   buildCustomerQuotationTableHtml,
+  buildConsolidatedQuotationTablesHtml,
+  partitionConsolidatedInquiries,
+  resolveCustomerQuoteMake,
   buildIndiaRfqEmail,
   buildIndiaRfqSubject,
   buildChinaRfqEmail,
   buildChinaRfqSubject,
   type CustomerQuoteOptionInput,
 } from '../../utils/emailFormatting';
+import { analyzeConsolidatedThreadConsistency } from '../../utils/consolidatedQuotation';
 import { type CompanySnapshot, FALLBACK_COMPANY } from '../../types/company';
 import { uploadOptimizedFile } from '../../services/storage/uploadOptimizationService';
 import {
@@ -75,6 +79,13 @@ interface Inquiry {
   offered_price_currency?: string;
   purchase_price?: number | null;
   purchase_price_currency?: string;
+  price_ready?: boolean | null;
+  offered_make?: string | null;
+  requested_make?: string | null;
+  required_make?: string | null;
+  accepted_pricing_option_id?: string | null;
+  quote_status?: string | null;
+  kunal_price_status?: string | null;
   remarks?: string | null;
   aceerp_no?: string | null;
   delivery_date?: string | null;
@@ -298,6 +309,8 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
     uploadedFiles: Array<{ storagePath: string; fileName: string }>;
     beforeWorkflowRows: Array<{ id: string; quote_status?: string | null }>;
     shouldMarkCoaSent: boolean;
+    quotedInquiryIds: string[];
+    pendingInquiryIds: string[];
   } | null>(null);
   const [companyCo, setCompanyCo] = useState<CompanySnapshot>(FALLBACK_COMPANY);
   const [senderDisplayNames, setSenderDisplayNames] = useState<SenderDisplayNames>(DEFAULT_SENDER_DISPLAY_NAMES);
@@ -318,6 +331,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
   const [selectedCrmDocs, setSelectedCrmDocs] = useState<Set<string>>(new Set());
   const [showDocPanel, setShowDocPanel] = useState(false);
   const [quoteOptionsSummary, setQuoteOptionsSummary] = useState<{ saved: number; included: number } | null>(null);
+  const [loadedQuoteOptionsMap, setLoadedQuoteOptionsMap] = useState<Record<string, CustomerQuoteOptionInput[]>>({});
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const htmlPreviewRef = useRef<HTMLDivElement>(null);
@@ -326,6 +340,10 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
   const supplierInquiriesKey = allInquiries
     .map(i => `${i.id}:${i.aceerp_no ?? ''}:${i.company_name ?? ''}:${i.product_name ?? ''}:${i.inquiry_number ?? ''}`)
     .join('|');
+  const pricePartition = useMemo(
+    () => partitionConsolidatedInquiries(allInquiries, loadedQuoteOptionsMap),
+    [allInquiries, loadedQuoteOptionsMap]
+  );
   const quillWrapRef = useRef<HTMLDivElement>(null);
   const reactQuillRef = useRef<ReactQuillType>(null);
 
@@ -398,6 +416,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
         map[row.inquiry_id].push(row);
       }
       setQuoteOptionsSummary(savedCount > 0 ? { saved: savedCount, included: includedCount } : null);
+      setLoadedQuoteOptionsMap(map);
       return map;
     };
 
@@ -469,7 +488,52 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
       ]);
 
       setCachedDefaultCc(customerDefaultCc);
-      if (resolvedReply?.found) {
+
+      // Verify consolidated inquiries share a single customer reply thread (if multiple products)
+      let threadConflictDetected = false;
+      if (!replyTo && mode === 'price' && allInquiries.length > 1) {
+        const { data: allThreadLinks } = await supabase
+          .from('email_inquiry_links')
+          .select('inquiry_id, gmail_thread_id, gmail_message_id, link_type')
+          .in('inquiry_id', allInquiries.map(i => i.id))
+          .in('link_type', ['customer_inquiry', 'customer_quote', 'generic']);
+        const threadByInq: Record<string, string> = {};
+        for (const l of (allThreadLinks || []) as any[]) {
+          if (l.inquiry_id && l.gmail_thread_id && !threadByInq[l.inquiry_id]) {
+            threadByInq[l.inquiry_id] = l.gmail_thread_id;
+          }
+        }
+        const consistency = analyzeConsolidatedThreadConsistency(
+          allInquiries.map(i => i.id),
+          threadByInq
+        );
+        if (consistency.status === 'multiple_threads') {
+          threadConflictDetected = true;
+          setReplyThreadMeta({});
+          setReplyLookupReason('ambiguous');
+          setAmbiguousCandidates(
+            resolvedReply?.candidates?.length
+              ? resolvedReply.candidates
+              : consistency.distinctThreadIds.map((tId) => ({
+                  messageId: tId,
+                  threadId: tId,
+                  subject: buildSubject(inquiry, mode, replyTo),
+                  replySubject: buildSubject(inquiry, mode, replyTo),
+                  from: inquiry.contact_email || '',
+                  to: parseEmailRecipients(inquiry.contact_email ?? ''),
+                  cc: [],
+                  date: inquiry.inquiry_date || inquiry.created_at || new Date().toISOString(),
+                  snippet: `Linked customer thread (${tId})`,
+                  inReplyTo: undefined,
+                  references: undefined,
+                  score: 100,
+                  matchReasons: ['Consolidated inquiry thread'],
+                }))
+          );
+        }
+      }
+
+      if (resolvedReply?.found && !threadConflictDetected) {
         const finalTo = !defaultTo && resolvedReply.to.length > 0
           ? resolvedReply.to
           : parseEmailRecipients(defaultTo ?? inquiry.contact_email ?? '');
@@ -680,12 +744,17 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
     }
 
     if (emailMode === 'price') {
+      const { quotedItems, pendingItems } = partitionConsolidatedInquiries(allInquiries, quoteOptsMap);
       let html = salutation;
       html += `<p>Thank you for your inquiry.</p>`;
-      html += `<p>Please find our quotation below:</p>`;
-      html += buildPriceTable(allInquiries, quoteOptsMap);
+      if (quotedItems.length > 0) {
+        html += `<p>Please find our quotation below:</p>`;
+        html += buildConsolidatedQuotationTablesHtml(allInquiries, quoteOptsMap);
+      } else {
+        html += `<p>All selected items are currently pending pricing.</p>`;
+      }
       html += buildSupportingDocsHtml(docs);
-      html += `<p>Please let us know if you require additional information.</p>`;
+      html += `<p>${pendingItems.length > 0 ? 'Please let us know if you require additional information while we finalize the remaining items.' : 'Please let us know if you require additional information.'}</p>`;
       html += signature;
       logEmailHtmlEvidence('Generated HTML before inserting into editor', html, { mode: emailMode, inquiryIds: allInquiries.map(i => i.id) });
       setBody(html);
@@ -897,6 +966,18 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
 
       if (toList.length === 0) throw new Error('At least one TO recipient is required.');
 
+      const { quotedItems: sendQuotedItems, pendingItems: sendPendingItems } =
+        mode === 'price'
+          ? partitionConsolidatedInquiries(allInquiries, loadedQuoteOptionsMap)
+          : { quotedItems: allInquiries, pendingItems: [] as Inquiry[] };
+
+      if (mode === 'price' && sendQuotedItems.length === 0) {
+        throw new Error('Cannot send an empty quotation. At least one product must have an approved customer price.');
+      }
+
+      const quotedInquiryIds = sendQuotedItems.map(i => i.id);
+      const pendingInquiryIds = sendPendingItems.map(i => i.id);
+
       const hasExternalCustomerRecipient = finalRecipientList.some(
         addr => addr.includes('@') && !isInternalGroupEmail(addr)
       );
@@ -1035,6 +1116,8 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
             uploadedFiles,
             beforeWorkflowRows,
             shouldMarkCoaSent,
+            quotedInquiryIds,
+            pendingInquiryIds,
           };
           setSentInspection({ loading: false, inspected: false, error: null, messages: [] });
           return;
@@ -1082,6 +1165,8 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
         uploadedFiles,
         beforeWorkflowRows,
         shouldMarkCoaSent,
+        quotedInquiryIds,
+        pendingInquiryIds,
       };
 
       const { failedSteps } = await runPostDeliveryCrmLogging(confirmedDelivery, pendingLoggingContextRef.current);
@@ -1113,15 +1198,16 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
   ) => {
     const quoteSentAt = delivery.sentAt;
     const activityIds: string[] = delivery.activityId ? [delivery.activityId] : [];
+    const pendingSet = new Set(ctx.pendingInquiryIds || []);
 
     const steps = [
       {
         name: 'email_inquiry_links',
         run: async () => {
           if (!delivery.messageId && !delivery.threadId) return;
-          const linkType = mode === 'india' ? 'india_rfq' : (mode === 'price' || mode === 'followup') ? 'customer_quote' : 'generic';
           const targets = mode === 'india' || mode === 'price' || mode === 'followup' ? allInquiries : [inquiry];
           for (const inq of targets) {
+            const linkType = mode === 'india' ? 'india_rfq' : (mode === 'price' ? (pendingSet.has(inq.id) ? 'customer_inquiry' : 'customer_quote') : mode === 'followup' ? 'customer_quote' : 'generic');
             const { data: existingLinks } = await supabase
               .from('email_inquiry_links')
               .select('id')
@@ -1259,17 +1345,35 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
       {
         name: 'crm_inquiry_timeline',
         run: async () => {
-          const timelineRows = allInquiries.map(inq => ({
-            inquiry_id: inq.id,
-            event_type: 'email_sent',
-            event_title: mode === 'price' ? 'Quotation email sent' : mode === 'followup' ? 'Follow-up reminder email sent' : mode === 'coa' ? 'COA/MSDS email sent' : mode === 'india' ? 'Sent To India' : mode === 'china' ? 'Sent To China Team' : 'Email sent',
-            event_description: `Subject: ${ctx.subject}`,
-            old_value: ctx.beforeWorkflowRows.find(row => row.id === inq.id)?.quote_status || 'not_sent',
-            new_value: mode === 'price' ? 'sent' : null,
-            related_email_id: activityIds[0] || null,
-            performed_by: ctx.userId,
-            event_timestamp: quoteSentAt,
-          }));
+          const timelineRows = allInquiries.map(inq => {
+            const isPendingInPrice = mode === 'price' && pendingSet.has(inq.id);
+            const prevQuoteStatus = ctx.beforeWorkflowRows.find(row => row.id === inq.id)?.quote_status || 'not_sent';
+            return {
+              inquiry_id: inq.id,
+              event_type: 'email_sent',
+              event_title: isPendingInPrice
+                ? 'Partial quotation update sent (product pending)'
+                : mode === 'price'
+                  ? 'Quotation email sent'
+                  : mode === 'followup'
+                    ? 'Follow-up reminder email sent'
+                    : mode === 'coa'
+                      ? 'COA/MSDS email sent'
+                      : mode === 'india'
+                        ? 'Sent To India'
+                        : mode === 'china'
+                          ? 'Sent To China Team'
+                          : 'Email sent',
+              event_description: isPendingInPrice
+                ? `Customer informed that pricing is pending. Subject: ${ctx.subject}`
+                : `Subject: ${ctx.subject}`,
+              old_value: prevQuoteStatus,
+              new_value: isPendingInPrice ? prevQuoteStatus : mode === 'price' ? 'sent' : null,
+              related_email_id: activityIds[0] || null,
+              performed_by: ctx.userId,
+              event_timestamp: quoteSentAt,
+            };
+          });
           const { error } = await supabase.from('crm_inquiry_timeline').insert(timelineRows);
           if (error) throw error;
         },
@@ -1277,15 +1381,32 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
       {
         name: 'crm_activity_logs',
         run: async () => {
-          const activityLogRows = allInquiries.map(inq => ({
-            inquiry_id: inq.id,
-            activity_type: 'email_sent',
-            activity_title: mode === 'price' ? 'Quotation email sent' : mode === 'followup' ? 'Follow-up reminder email sent' : mode === 'coa' ? 'COA/MSDS email sent' : mode === 'india' ? 'Sent To India' : mode === 'china' ? 'Sent To China Team' : 'Email sent',
-            activity_description: `Subject: ${ctx.subject}`,
-            activity_date: quoteSentAt,
-            attachments: ctx.allAttachmentPaths.length > 0 ? ctx.allAttachmentPaths : null,
-            created_by: ctx.userId,
-          }));
+          const activityLogRows = allInquiries.map(inq => {
+            const isPendingInPrice = mode === 'price' && pendingSet.has(inq.id);
+            return {
+              inquiry_id: inq.id,
+              activity_type: 'email_sent',
+              activity_title: isPendingInPrice
+                ? 'Partial quotation update sent (product pending)'
+                : mode === 'price'
+                  ? 'Quotation email sent'
+                  : mode === 'followup'
+                    ? 'Follow-up reminder email sent'
+                    : mode === 'coa'
+                      ? 'COA/MSDS email sent'
+                      : mode === 'india'
+                        ? 'Sent To India'
+                        : mode === 'china'
+                          ? 'Sent To China Team'
+                          : 'Email sent',
+              activity_description: isPendingInPrice
+                ? `Customer informed that pricing is pending. Subject: ${ctx.subject}`
+                : `Subject: ${ctx.subject}`,
+              activity_date: quoteSentAt,
+              attachments: ctx.allAttachmentPaths.length > 0 ? ctx.allAttachmentPaths : null,
+              created_by: ctx.userId,
+            };
+          });
           const { error } = await supabase.from('crm_activity_logs').insert(activityLogRows);
           if (error) throw error;
         },
@@ -1295,20 +1416,31 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
         run: async () => {
           const seenParentIds = new Set<string>();
           for (const inq of allInquiries) {
+            const isPendingInPrice = mode === 'price' && pendingSet.has(inq.id);
+
             // Product-level update when this row represents a specific crm_inquiry_items line
             if (inq.inquiryItemId) {
               if (mode === 'price') {
-                const { error: itemErr } = await supabase
-                  .from('crm_inquiry_items')
-                  .update({
-                    quote_status: 'sent',
-                    quote_sent_at: quoteSentAt,
-                    price_sent_at: quoteSentAt,
-                    status: 'price_quoted',
-                    last_contact_date: quoteSentAt,
-                  })
-                  .eq('id', inq.inquiryItemId);
-                if (itemErr) throw itemErr;
+                if (isPendingInPrice) {
+                  // Pending items must NOT be marked sent or price_ready
+                  const { error: itemErr } = await supabase
+                    .from('crm_inquiry_items')
+                    .update({ last_contact_date: quoteSentAt })
+                    .eq('id', inq.inquiryItemId);
+                  if (itemErr) throw itemErr;
+                } else {
+                  const { error: itemErr } = await supabase
+                    .from('crm_inquiry_items')
+                    .update({
+                      quote_status: 'sent',
+                      quote_sent_at: quoteSentAt,
+                      price_sent_at: quoteSentAt,
+                      status: 'price_quoted',
+                      last_contact_date: quoteSentAt,
+                    })
+                    .eq('id', inq.inquiryItemId);
+                  if (itemErr) throw itemErr;
+                }
               } else if (mode === 'followup') {
                 // Preserve original quote_sent_at / aging; record follow-up date separately
                 const { error: itemErr } = await supabase
@@ -1344,7 +1476,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
               (addr: string) => addr.includes('@') && !isInternalGroupEmail(addr)
             );
             if (mode === 'price') {
-              if (hasExternalRecipient) {
+              if (hasExternalRecipient && !isPendingInPrice) {
                 updateData.price_quoted = true;
                 updateData.price_quoted_date = new Date().toISOString().split('T')[0];
                 updateData.status = 'price_quoted';
@@ -1353,7 +1485,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
                 updateData.quote_sent_at = quoteSentAt;
                 updateData.last_contact_date = quoteSentAt;
               } else {
-                // Internal-only email must NOT mark customer quotation as sent
+                // Pending items or internal-only emails must NOT mark customer quotation as sent
                 updateData.last_contact_date = quoteSentAt;
               }
             } else if (mode === 'followup') {
@@ -1639,13 +1771,60 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
               </div>
             )}
 
-            {/* Multi-product indicator */}
-            {isMulti && (
+            {/* Multi-product / Consolidated Quotation indicator */}
+            {mode === 'price' ? (
+              <div className="px-4 py-2 bg-slate-50 border-b border-slate-200 text-xs space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-slate-800">
+                    Quotation Summary ({allInquiries.length} {allInquiries.length === 1 ? 'product' : 'products'})
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-100 text-emerald-800">
+                      {pricePartition.quotedItems.length} Quoted
+                    </span>
+                    {pricePartition.pendingItems.length > 0 && (
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-100 text-amber-800">
+                        {pricePartition.pendingItems.length} Pending
+                      </span>
+                    )}
+                  </div>
+                </div>
+                {pricePartition.quotedItems.length === 0 && (
+                  <div className="text-red-700 font-medium">
+                    Cannot send an empty quotation — at least one product must have an approved customer price.
+                  </div>
+                )}
+                {(isMulti || pricePartition.pendingItems.length > 0) && (
+                  <div className="flex flex-wrap gap-1.5 max-h-20 overflow-y-auto pt-0.5">
+                    {allInquiries.map((inq) => {
+                      const opts = loadedQuoteOptionsMap[inq.id] || [];
+                      const isQuoted = pricePartition.quotedItems.some(q => q.id === inq.id);
+                      const makeText = resolveCustomerQuoteMake(inq, null, opts);
+                      return (
+                        <span
+                          key={inq.id}
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border text-[11px] ${
+                            isQuoted
+                              ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                              : 'bg-amber-50 border-amber-200 text-amber-900'
+                          }`}
+                        >
+                          <span className="font-semibold">{inq.inquiry_number}</span>
+                          <span className="truncate max-w-[140px]">{inq.product_name}</span>
+                          {makeText !== '-' && <span className="text-slate-600">({makeText})</span>}
+                          <span className="font-semibold">{isQuoted ? '· Quoted' : '· Pending'}</span>
+                        </span>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            ) : isMulti ? (
               <div className="px-4 py-2 bg-blue-50 border-b border-blue-100 text-xs text-blue-800">
                 <strong>{allInquiries.length} products</strong> from the same inquiry thread:{' '}
                 {allInquiries.map(i => i.product_name).join(', ')}
               </div>
-            )}
+            ) : null}
 
             {/* Templates dropdown */}
             {showTemplates && templates.length > 0 && (
@@ -2010,6 +2189,7 @@ export function GmailLikeComposer({ isOpen, onClose, inquiry, inquiries, mode = 
                   isAttemptBlockedByUncertainty(sendAttempt) ||
                   !toEmail.trim() ||
                   !subject.trim() ||
+                  (mode === 'price' && pricePartition.quotedItems.length === 0) ||
                   (mode === 'followup' && Boolean(followupResolutionError)) ||
                   [...parseEmailRecipients(toEmail), ...parseEmailRecipients(ccEmail), ...parseEmailRecipients(bccEmail)]
                     .some((addr) => isAutomatedSystemAddress(addr)) ||

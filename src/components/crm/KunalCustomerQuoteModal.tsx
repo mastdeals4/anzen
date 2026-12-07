@@ -11,6 +11,7 @@ import {
   buildCompanySignature,
   buildCustomerQuoteTable,
   escapeHtml,
+  resolveCustomerQuoteMake,
   type CustomerQuoteRow,
 } from '../../utils/emailFormatting';
 import { type CompanySnapshot, FALLBACK_COMPANY } from '../../types/company';
@@ -97,7 +98,12 @@ function buildBody(
   }
 
   const rows: CustomerQuoteRow[] = candidateOptions.map((opt, idx) => {
-    let makeLabel = opt.offered_make || null;
+    const resolvedMake = resolveCustomerQuoteMake(inquiry, {
+      inquiry_id: inquiry.id,
+      offered_make: opt.offered_make,
+      selling_price: opt.selling_price ?? null,
+    });
+    let makeLabel: string | null = resolvedMake !== '-' ? resolvedMake : null;
     if (candidateOptions.length > 1 && makeLabel) {
       makeLabel = `${makeLabel} (Option ${String.fromCharCode(65 + idx)}${idx === 0 ? ' — Primary' : ' — Alternate'})`;
     }

@@ -13,7 +13,7 @@ import {
   PricingConfig, FCLPackingType, FCLCapacity, CalcResult, LCLPackingType,
   FreightType, PurchaseCurrency,
   applyFX, calculateFCL, calculateLCL, calculateAir, FCL_PACKING_OPTIONS, LCL_PACKING_OPTIONS,
-  getEffectiveINRRate, fetchLiveINRRate,
+  getEffectiveINRRate, loadPricingConfigWithId, refreshLiveINRRateForConfig, clearLiveInrCache,
 } from '../services/pricingService';
 import { usdToWords, idrToWords } from '../utils/numberToWords';
 
@@ -331,50 +331,9 @@ export function PriceCalculator() {
   useEffect(() => {
     (async () => {
       try {
-        const { data } = await supabase.from('pricing_settings').select('*').maybeSingle();
-        let merged: PricingConfig = JSON.parse(JSON.stringify(DEFAULT_CONFIG));
-        if (data) {
-          const raw = data.config as any;
-          if (raw.general) Object.assign(merged.general, raw.general);
-          if (raw.fcl) {
-            for (const ct of ['20ft', '40ft'] as const) {
-              if (raw.fcl[ct]) {
-                merged.fcl[ct].clearance = raw.fcl[ct].clearance ?? merged.fcl[ct].clearance;
-                if (raw.fcl[ct].capacity) Object.assign(merged.fcl[ct].capacity, raw.fcl[ct].capacity);
-              }
-            }
-          }
-          if (raw.lcl) {
-            const savedPkg = raw.lcl.packaging;
-            Object.assign(merged.lcl, raw.lcl);
-            merged.lcl.packaging = { ...DEFAULT_CONFIG.lcl.packaging };
-            if (savedPkg) {
-              for (const pk of Object.keys(savedPkg)) {
-                if (merged.lcl.packaging[pk as keyof typeof merged.lcl.packaging]) {
-                  Object.assign(merged.lcl.packaging[pk as keyof typeof merged.lcl.packaging], savedPkg[pk]);
-                } else {
-                  (merged.lcl.packaging as any)[pk] = savedPkg[pk];
-                }
-              }
-            }
-          }
-          if (raw.air) Object.assign(merged.air, raw.air);
-          setConfigId(data.id);
-        }
-
-        const staleMs = 4 * 60 * 60 * 1000;
-        const cachedAt = merged.general.inr_usd_cached_at || 0;
-        const isStale = Date.now() - cachedAt > staleMs;
-        if (merged.general.inr_usd_mode === 'auto' && isStale) {
-          try {
-            const live = await fetchLiveINRRate();
-            merged = JSON.parse(JSON.stringify(merged));
-            merged.general.inr_usd_cached_rate = live;
-            merged.general.inr_usd_cached_at = Date.now();
-          } catch { /* Continue with the last cached exchange rate. */ }
-        }
-
-        setConfig(merged);
+        const { id, config: resolvedConfig } = await loadPricingConfigWithId(supabase);
+        if (id) setConfigId(id);
+        setConfig(resolvedConfig);
       } catch (e) { console.error('Failed to load pricing config', e); }
       finally { setLoading(false); }
     })();
@@ -459,6 +418,7 @@ export function PriceCalculator() {
   const saveConfig = async () => {
     setSavingConfig(true);
     try {
+      clearLiveInrCache();
       if (configId) {
         await supabase.from('pricing_settings').update({ config, updated_at: new Date().toISOString() }).eq('id', configId);
       } else {
@@ -472,13 +432,8 @@ export function PriceCalculator() {
   const handleFetchINRRate = async () => {
     setFetchingINR(true);
     try {
-      const live = await fetchLiveINRRate();
-      setConfig(prev => {
-        const next = JSON.parse(JSON.stringify(prev)) as PricingConfig;
-        next.general.inr_usd_cached_rate = live;
-        next.general.inr_usd_cached_at = Date.now();
-        return next;
-      });
+      const next = await refreshLiveINRRateForConfig(config);
+      setConfig(next);
     } catch (e) {
       console.error('Failed to fetch INR rate', e);
     } finally {

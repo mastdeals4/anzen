@@ -1,6 +1,6 @@
 import {
-  calculateFCL,
-  type FCLInput,
+  CANONICAL_FCL_DEFAULTS,
+  calculateCanonicalFCLFromSource,
   type FCLPackingType,
   type PricingConfig,
 } from '../services/pricingService';
@@ -344,13 +344,13 @@ export function calculateSupplierOfferPricing(
     };
   }
 
-  const containerType = overrides?.containerType || '20ft';
-  const packingType = overrides?.packingType || 'mixed';
-  const indiaMarginPct = overrides?.indiaMarginPct ?? 4.0;
-  const freightUsdPerKg = overrides?.freightUsdPerKg ?? 0.08;
-  const dutyPct = overrides?.dutyPct ?? 4.0;
-  const insurancePct = overrides?.insurancePct ?? 0.1;
-  const indonesiaMarginPct = overrides?.indonesiaMarginPct ?? 4.0;
+  const containerType = overrides?.containerType || CANONICAL_FCL_DEFAULTS.container_type;
+  const packingType = overrides?.packingType || CANONICAL_FCL_DEFAULTS.packing_type;
+  const indiaMarginPct = overrides?.indiaMarginPct ?? CANONICAL_FCL_DEFAULTS.india_margin_percent;
+  const freightUsdPerKg = overrides?.freightUsdPerKg ?? CANONICAL_FCL_DEFAULTS.freight_value;
+  const dutyPct = overrides?.dutyPct ?? CANONICAL_FCL_DEFAULTS.duty_percent;
+  const insurancePct = overrides?.insurancePct ?? CANONICAL_FCL_DEFAULTS.insurance_percent;
+  const indonesiaMarginPct = overrides?.indonesiaMarginPct ?? CANONICAL_FCL_DEFAULTS.indonesia_margin_percent;
   const clearanceUsd = overrides?.clearanceUsd ?? (config.fcl[containerType]?.clearance || 1100);
 
   // Convert tonnage quantities (e.g. "26T" / "26 MT") into KG for FCL calculation
@@ -364,29 +364,18 @@ export function calculateSupplierOfferPricing(
         : numericQty
       : 12000;
 
-  const rowConfig: PricingConfig = JSON.parse(JSON.stringify(config));
-  rowConfig.fcl[containerType].clearance = clearanceUsd;
-  if (overrides?.effectiveInrRate && overrides.effectiveInrRate > 0) {
-    rowConfig.general.inr_usd_mode = 'manual';
-    rowConfig.general.inr_usd_manual_rate = overrides.effectiveInrRate;
-  }
-
-  const fclInput: FCLInput = {
-    purchase_currency: offer.sourceCurrency,
-    purchase_price: offer.sourceCurrency === 'USD' ? offer.sourcePrice : 0,
-    inr_price: offer.sourceCurrency === 'INR' ? offer.sourcePrice : 0,
-    india_margin_percent: indiaMarginPct,
-    indonesia_margin_percent: indonesiaMarginPct,
-    freight_type: 'usd_per_kg',
-    freight_value: freightUsdPerKg,
-    insurance_percent: insurancePct,
-    duty_percent: dutyPct,
-    container_type: containerType,
-    packing_type: packingType,
-    selling_quantity: sellingQtyKg,
-  };
-
-  const res = calculateFCL(fclInput, rowConfig, 16000);
+  const res = calculateCanonicalFCLFromSource(offer.sourcePrice, offer.sourceCurrency, config, {
+    containerType,
+    packingType,
+    effectiveInrRate: overrides?.effectiveInrRate,
+    indiaMarginPct,
+    freightUsdPerKg,
+    dutyPct,
+    insurancePct,
+    clearanceUsd,
+    indonesiaMarginPct,
+    sellingQuantityKg: sellingQtyKg,
+  });
   if (res.is_zero) {
     return {
       purchasePriceUsdPerKg: null,

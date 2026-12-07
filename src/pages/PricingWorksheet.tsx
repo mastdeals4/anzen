@@ -8,11 +8,11 @@ import { loadMakeSuggestions } from '../services/makeSuggestions';
 import { runSapjGmailAgent, fetchHistoricalReconciliation, resyncHistoricalDocuments, type AgentScanSummary } from '../services/kunalIndiaPrice';
 import { showToast } from '../components/ToastNotification';
 import {
-  calculateFCL,
   loadPricingConfig,
   getEffectiveINRRate,
   type PricingConfig,
-  type FCLInput,
+  CANONICAL_FCL_DEFAULTS,
+  calculateCanonicalFCLFromSource,
   type FCLPackingType,
   DEFAULT_CONFIG,
 } from '../services/pricingService';
@@ -307,42 +307,30 @@ function calculateCanonicalPricing(
     };
   }
 
-  const containerType = overrides?.containerType || '20ft';
-  const packingType = overrides?.packingType || 'mixed';
-  const indiaMarginPct = overrides?.indiaMarginPct ?? 4.0;
-  const freightUsdPerKg = overrides?.freightUsdPerKg ?? 0.08;
-  const dutyPct = overrides?.dutyPct ?? 4.0;
-  const insurancePct = overrides?.insurancePct ?? 0.1;
-  const indonesiaMarginPct = overrides?.indonesiaMarginPct ?? 4.0;
+  const containerType = overrides?.containerType || CANONICAL_FCL_DEFAULTS.container_type;
+  const packingType = overrides?.packingType || CANONICAL_FCL_DEFAULTS.packing_type;
+  const indiaMarginPct = overrides?.indiaMarginPct ?? CANONICAL_FCL_DEFAULTS.india_margin_percent;
+  const freightUsdPerKg = overrides?.freightUsdPerKg ?? CANONICAL_FCL_DEFAULTS.freight_value;
+  const dutyPct = overrides?.dutyPct ?? CANONICAL_FCL_DEFAULTS.duty_percent;
+  const insurancePct = overrides?.insurancePct ?? CANONICAL_FCL_DEFAULTS.insurance_percent;
+  const indonesiaMarginPct = overrides?.indonesiaMarginPct ?? CANONICAL_FCL_DEFAULTS.indonesia_margin_percent;
   const clearanceUsd = overrides?.clearanceUsd ?? (config.fcl[containerType]?.clearance || 1100);
 
   const parsedQty = parseFloat(String(quantityStr || '0').replace(/[^0-9.]/g, ''));
   const sellingQty = parsedQty > 0 ? parsedQty : 12000;
 
-  // Custom copy of config with overridden clearance and effective INR rate
-  const rowConfig: PricingConfig = JSON.parse(JSON.stringify(config));
-  rowConfig.fcl[containerType].clearance = clearanceUsd;
-  if (overrides?.effectiveInrRate && overrides.effectiveInrRate > 0) {
-    rowConfig.general.inr_usd_mode = 'manual';
-    rowConfig.general.inr_usd_manual_rate = overrides.effectiveInrRate;
-  }
-
-  const fclInput: FCLInput = {
-    purchase_currency: sourceCurrency,
-    purchase_price: sourceCurrency === 'USD' ? sourcePrice : 0,
-    inr_price: sourceCurrency === 'INR' ? sourcePrice : 0,
-    india_margin_percent: indiaMarginPct,
-    indonesia_margin_percent: indonesiaMarginPct,
-    freight_type: 'usd_per_kg',
-    freight_value: freightUsdPerKg,
-    insurance_percent: insurancePct,
-    duty_percent: dutyPct,
-    container_type: containerType,
-    packing_type: packingType,
-    selling_quantity: sellingQty,
-  };
-
-  const res = calculateFCL(fclInput, rowConfig, 16000);
+  const res = calculateCanonicalFCLFromSource(sourcePrice, sourceCurrency, config, {
+    containerType,
+    packingType,
+    effectiveInrRate: overrides?.effectiveInrRate,
+    indiaMarginPct,
+    freightUsdPerKg,
+    dutyPct,
+    insurancePct,
+    clearanceUsd,
+    indonesiaMarginPct,
+    sellingQuantityKg: sellingQty,
+  });
   if (res.is_zero) {
     return {
       purchasePriceUsdPerKg: null,
@@ -1056,7 +1044,7 @@ export function PricingWorksheet() {
                 indiaMarginPct: 4.0,
                 freightUsdPerKg: 0.08,
                 dutyPct: 4.0,
-                insurancePct: 0.1,
+                insurancePct: CANONICAL_FCL_DEFAULTS.insurance_percent,
                 clearanceUsd: clearance20ft,
                 indonesiaMarginPct: Number(opt.margin_pct) || 4.0,
                 quotePriceOverride: optSellingPrice,
@@ -1148,8 +1136,8 @@ export function PricingWorksheet() {
         const capacityKg = capacity20ftMixed;
         const indiaMarginPct = 4.0;
         const freightUsdPerKg = 0.08;
-        const dutyPct = 4.0;
-        const insurancePct = 0.1;
+        const dutyPct = CANONICAL_FCL_DEFAULTS.duty_percent;
+        const insurancePct = CANONICAL_FCL_DEFAULTS.insurance_percent;
         const clearanceUsd = clearance20ft;
         const indonesiaMarginPct = 4.0;
 
@@ -1594,7 +1582,7 @@ export function PricingWorksheet() {
               indiaMarginPct: 4.0,
               freightUsdPerKg: 0.08,
               dutyPct: 4.0,
-              insurancePct: 0.1,
+              insurancePct: CANONICAL_FCL_DEFAULTS.insurance_percent,
               clearanceUsd: clearance20ft,
               indonesiaMarginPct: 4.0,
             },
@@ -1627,7 +1615,7 @@ export function PricingWorksheet() {
             indiaMarginPct: 4.0,
             freightUsdPerKg: 0.08,
             dutyPct: 4.0,
-            insurancePct: 0.1,
+            insurancePct: CANONICAL_FCL_DEFAULTS.insurance_percent,
             clearanceUsd: clearance20ft,
             indonesiaMarginPct: 4.0,
             purchasePriceUsdPerKg: calc.purchasePriceUsdPerKg,

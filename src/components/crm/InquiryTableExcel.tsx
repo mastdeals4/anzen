@@ -43,6 +43,8 @@ import { showConfirm } from '../ConfirmDialog';
 import { loadAllRouteRecipients, recipientConfigurationError } from '../../services/sourcingRecipients';
 import { deriveSourcingRoute, getOperationalStatus, calculateSourcingAging, isQuotationSent } from '../../utils/sourcingWorkflowStatus';
 import { uploadOptimizedFile } from '../../services/storage/uploadOptimizationService';
+import { isInquiryQuotationReady, partitionConsolidatedInquiries } from '../../utils/emailFormatting';
+import { findConsolidatedSiblingInquiries } from '../../utils/consolidatedQuotation';
 
 interface InquiryItem {
   id: string;
@@ -257,6 +259,12 @@ export function InquiryTableExcel({
   const [emailModalOpen, setEmailModalOpen] = useState(false);
   const [selectedInquiryForEmail, setSelectedInquiryForEmail] = useState<Inquiry | null>(null);
   const [selectedInquiriesForEmail, setSelectedInquiriesForEmail] = useState<Inquiry[]>([]);
+  const [consolidatedPrompt, setConsolidatedPrompt] = useState<{
+    selected: Inquiry[];
+    allRelated: Inquiry[];
+    quotedCount: number;
+    pendingCount: number;
+  } | null>(null);
   const [optionsManagerInquiry, setOptionsManagerInquiry] = useState<Inquiry | null>(null);
   const [inquiryOptionsMap, setInquiryOptionsMap] = useState<
     Record<
@@ -1965,12 +1973,19 @@ return (
     }
   };
 
+  const openPriceComposer = (rowsToSend: Inquiry[]) => {
+    setSelectedInquiryForEmail(rowsToSend[0]);
+    setSelectedInquiriesForEmail(rowsToSend);
+    setEmailMode('price');
+    setEmailModalOpen(true);
+  };
+
   const handleSendQuote = () => {
     const selected = filteredData.filter(i => selectedRows.has(i.id));
     if (!selected.length) return;
 
     if (selected.length > 1) {
-      // Allow combining multiple inquiries for the SAME customer, even across different subjects/products,
+      // Allow combining multiple inquiries for the SAME customer within a consolidated inquiry,
       // while strictly preventing mixing different customers in one quotation.
       const customerKey = (inq: Inquiry) =>
         (inq.crm_contact_id || inq.customer_id || inq.company_name || '').trim().toLowerCase();
@@ -1988,25 +2003,29 @@ return (
       }
     }
 
-    // Prevent sending unapproved supplier prices (must be marked Ready to Quote / have approved customer price)
-    const unapproved = selected.filter(inq => {
-      const opts = inquiryOptionsMap[inq.id] || [];
-      const hasApprovedOption = opts.some(o => o.selling_price != null && Number(o.selling_price) > 0);
-      return !inq.price_ready && !hasApprovedOption && !(inq.offered_price && inq.offered_price > 0);
-    });
-    if (unapproved.length > 0) {
+    const readySelected = selected.filter(inq => isInquiryQuotationReady(inq, inquiryOptionsMap));
+    if (readySelected.length === 0) {
       showToast({
         type: 'error',
-        title: 'Unapproved Pricing',
-        message: `Cannot send unapproved supplier prices for ${unapproved.map(u => u.inquiry_number).join(', ')}. Please approve & mark Ready to Quote in Kunal Pricing AI first.`,
+        title: 'No Quotation-Ready Products',
+        message: `All selected items (${selected.map(u => u.inquiry_number).join(', ')}) are still pending pricing. At least one product must have an approved customer price before sending a quotation.`,
       });
       return;
     }
 
-    setSelectedInquiryForEmail(selected[0]);
-    setSelectedInquiriesForEmail(selected);
-    setEmailMode('price');
-    setEmailModalOpen(true);
+    const allRelated = findConsolidatedSiblingInquiries(selected, inquiries);
+    if (allRelated.length > selected.length) {
+      const { quotedItems, pendingItems } = partitionConsolidatedInquiries(allRelated, inquiryOptionsMap);
+      setConsolidatedPrompt({
+        selected,
+        allRelated,
+        quotedCount: quotedItems.length,
+        pendingCount: pendingItems.length,
+      });
+      return;
+    }
+
+    openPriceComposer(selected);
   };
 
   const handleSendCOAMSDS = async () => {
@@ -4350,6 +4369,58 @@ return (
           </table>
         </div>
       </div>
+
+      {/* Consolidated Partial Quotation Prompt */}
+      {consolidatedPrompt && (
+        <Modal
+          isOpen={true}
+          onClose={() => setConsolidatedPrompt(null)}
+          title="Consolidated Customer Inquiry Detected"
+        >
+          <div className="space-y-4 text-sm text-gray-700">
+            <p>
+              Your selection is part of a consolidated inquiry with{' '}
+              <strong>{consolidatedPrompt.allRelated.length} products</strong> (
+              <span className="text-emerald-700 font-semibold">{consolidatedPrompt.quotedCount} ready to quote</span>
+              {consolidatedPrompt.pendingCount > 0 && (
+                <>
+                  , <span className="text-amber-700 font-semibold">{consolidatedPrompt.pendingCount} pending</span>
+                </>
+              )}
+              ).
+            </p>
+            <p className="text-xs text-gray-600">
+              Would you like to prepare one consolidated customer email in the original Gmail thread covering all{' '}
+              {consolidatedPrompt.allRelated.length} products (quoted items in Table A and pending items in Table B), or only send the{' '}
+              {consolidatedPrompt.selected.length} selected item(s)?
+            </p>
+            <div className="flex flex-wrap justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const chosen = consolidatedPrompt.selected;
+                  setConsolidatedPrompt(null);
+                  openPriceComposer(chosen);
+                }}
+                className="px-3 py-1.5 text-xs font-medium text-gray-700 bg-white border border-gray-300 rounded-lg hover:bg-gray-50"
+              >
+                Only Selected ({consolidatedPrompt.selected.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const chosen = consolidatedPrompt.allRelated;
+                  setConsolidatedPrompt(null);
+                  openPriceComposer(chosen);
+                }}
+                className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-600 rounded-lg hover:bg-blue-700"
+              >
+                Include All {consolidatedPrompt.allRelated.length} Related Products
+              </button>
+            </div>
+          </div>
+        </Modal>
+      )}
 
       {/* Gmail-like Email Composer Modal */}
       {emailModalOpen && selectedInquiryForEmail && (

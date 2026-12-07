@@ -180,16 +180,32 @@ export interface CustomerQuoteInquiryInput {
   offered_price_currency?: string | null;
   price_ready?: boolean | null;
   remarks?: string | null;
+  offered_make?: string | null;
+  requested_make?: string | null;
+  required_make?: string | null;
+  accepted_pricing_option_id?: string | null;
+  quote_status?: string | null;
+  kunal_price_status?: string | null;
+  source_email_id?: string | null;
+  mail_subject?: string | null;
+  email_subject?: string | null;
+  company_name?: string | null;
+  crm_contact_id?: string | null;
+  customer_id?: string | null;
 }
 
 export interface CustomerQuoteOptionInput {
   id?: string;
   inquiry_id: string;
   offered_make?: string | null;
+  manufacturer?: string | null;
   supplier?: string | null;
   selling_price: number | null;
   selling_currency?: string | null;
   include_in_customer_quote?: boolean | null;
+  is_selected?: boolean | null;
+  is_accepted?: boolean | null;
+  specification?: string | null;
 }
 
 function extractUnitLabel(quantity?: string | null): string {
@@ -216,8 +232,91 @@ function formatCustomerPriceCell(
 }
 
 /**
+ * Resolves the customer-facing Manufacturer / Make for a quotation row:
+ * 1. Explicitly selected/accepted pricing option's saved manufacturer/make.
+ * 2. The inquiry's saved `offered_make` (when representing the selected option).
+ * 3. The explicitly requested manufacturer/make (`requested_make`, `required_make`, or remarks).
+ * 4. Clear dash `-` when genuinely missing. Never substitutes `supplier` company name.
+ */
+export function resolveCustomerQuoteMake(
+  inquiry: CustomerQuoteInquiryInput,
+  option?: CustomerQuoteOptionInput | null,
+  allOptionsForInquiry?: CustomerQuoteOptionInput[]
+): string {
+  const fromOption = (opt?: CustomerQuoteOptionInput | null): string =>
+    (opt?.offered_make || opt?.manufacturer || '').trim();
+
+  if (option) {
+    const optMake = fromOption(option);
+    if (optMake) return optMake;
+  } else if (allOptionsForInquiry && allOptionsForInquiry.length > 0) {
+    const accepted = inquiry.accepted_pricing_option_id
+      ? allOptionsForInquiry.find((o) => o.id === inquiry.accepted_pricing_option_id)
+      : undefined;
+    const isAcceptedOpt = allOptionsForInquiry.find((o) => o.is_accepted);
+    const isSelectedOpt = allOptionsForInquiry.find((o) => o.is_selected);
+    const preferred = accepted || isAcceptedOpt || isSelectedOpt || allOptionsForInquiry[0];
+    const prefMake = fromOption(preferred);
+    if (prefMake) return prefMake;
+  }
+
+  const inquiryOfferedMake = (inquiry.offered_make || '').trim();
+  if (inquiryOfferedMake) return inquiryOfferedMake;
+
+  const requested = (
+    inquiry.requested_make ||
+    inquiry.required_make ||
+    extractMakeFromRemarks(inquiry.remarks) ||
+    ''
+  ).trim();
+  if (requested) return requested;
+
+  return '-';
+}
+
+export function getApprovedQuoteOptionsForInquiry(
+  inquiry: CustomerQuoteInquiryInput,
+  optionsByInquiryId: Record<string, CustomerQuoteOptionInput[]> = {}
+): CustomerQuoteOptionInput[] {
+  return (optionsByInquiryId[inquiry.id] || []).filter(
+    (o) => o.include_in_customer_quote !== false && o.selling_price !== null && Number(o.selling_price) > 0
+  );
+}
+
+export function isInquiryQuotationReady(
+  inquiry: CustomerQuoteInquiryInput,
+  optionsByInquiryId: Record<string, CustomerQuoteOptionInput[]> = {}
+): boolean {
+  const approvedOpts = getApprovedQuoteOptionsForInquiry(inquiry, optionsByInquiryId);
+  if (approvedOpts.length > 0) return true;
+  if (inquiry.price_ready === true && inquiry.offered_price != null && Number(inquiry.offered_price) > 0) {
+    return true;
+  }
+  if (inquiry.price_ready !== false && inquiry.offered_price != null && Number(inquiry.offered_price) > 0) {
+    return true;
+  }
+  return false;
+}
+
+export function partitionConsolidatedInquiries<T extends CustomerQuoteInquiryInput>(
+  items: T[],
+  optionsByInquiryId: Record<string, CustomerQuoteOptionInput[]> = {}
+): { quotedItems: T[]; pendingItems: T[] } {
+  const quotedItems: T[] = [];
+  const pendingItems: T[] = [];
+  for (const inq of items) {
+    if (isInquiryQuotationReady(inq, optionsByInquiryId)) {
+      quotedItems.push(inq);
+    } else {
+      pendingItems.push(inq);
+    }
+  }
+  return { quotedItems, pendingItems };
+}
+
+/**
  * Generates the customer-facing grouped HTML quotation table:
- * Inquiry No. | Product Name | Specification | Quantity | Make | Price
+ * Inquiry No. | Product Name | Specification | Quantity | Make | Quoted Price
  *
  * Strictly excludes internal notes, supplier remarks, landed costs, and margins.
  * Groups visually by inquiry & product while rendering each approved manufacturer
@@ -236,16 +335,15 @@ export function buildCustomerQuotationTableHtml(
   let rowIndex = 0;
 
   for (const inq of items) {
-    const inqOptions = (optionsByInquiryId[inq.id] || []).filter(
-      (o) => o.include_in_customer_quote !== false && o.selling_price !== null && Number(o.selling_price) > 0
-    );
+    const allOpts = optionsByInquiryId[inq.id] || [];
+    const inqOptions = getApprovedQuoteOptionsForInquiry(inq, optionsByInquiryId);
 
     if (inqOptions.length > 0) {
       for (let optIdx = 0; optIdx < inqOptions.length; optIdx++) {
         const opt = inqOptions[optIdx];
         const background = rowIndex % 2 === 0 ? '#ffffff' : '#f8fafc';
         rowIndex += 1;
-        const makeLabel = (opt.offered_make || opt.supplier || '').trim() || '-';
+        const makeLabel = resolveCustomerQuoteMake(inq, opt, allOpts);
         const priceLabel = formatCustomerPriceCell(
           opt.selling_price,
           opt.selling_currency || inq.offered_price_currency,
@@ -254,7 +352,7 @@ export function buildCustomerQuotationTableHtml(
         tableRows.push(`<tr style="background:${background};">
           <td style="${cellBase}white-space:nowrap;font-weight:600;">${escapeHtml(inq.inquiry_number || '-')}</td>
           <td style="${cellBase}font-weight:600;">${escapeHtml(inq.product_name || '-')}</td>
-          <td style="${cellBase}">${escapeHtml(inq.specification?.trim() || '-')}</td>
+          <td style="${cellBase}">${escapeHtml((opt.specification || inq.specification || '').trim() || '-')}</td>
           <td style="${cellBase}white-space:nowrap;">${escapeHtml(inq.quantity?.trim() || '-')}</td>
           <td style="${cellBase}">${escapeHtml(makeLabel)}</td>
           <td style="${cellBase}font-weight:600;white-space:nowrap;">${escapeHtml(priceLabel)}</td>
@@ -263,7 +361,7 @@ export function buildCustomerQuotationTableHtml(
     } else if (inq.price_ready || (inq.offered_price != null && Number(inq.offered_price) > 0)) {
       const background = rowIndex % 2 === 0 ? '#ffffff' : '#f8fafc';
       rowIndex += 1;
-      const makeLabel = extractMakeFromRemarks(inq.remarks) || '-';
+      const makeLabel = resolveCustomerQuoteMake(inq, null, allOpts);
       const priceLabel = formatCustomerPriceCell(
         inq.offered_price,
         inq.offered_price_currency,
@@ -287,10 +385,66 @@ export function buildCustomerQuotationTableHtml(
       <th style="${headerStyle}">Specification</th>
       <th style="${headerStyle}">Quantity</th>
       <th style="${headerStyle}">Make</th>
-      <th style="${headerStyle}">Price</th>
+      <th style="${headerStyle}">Quoted Price</th>
     </tr></thead>
     <tbody>${tableRows.join('')}</tbody>
   </table>`;
+}
+
+export const PENDING_ITEMS_CUSTOMER_NOTICE =
+  'The remaining items are pending. We are working on them and will update you shortly.';
+
+export function buildPendingItemsTableHtml(
+  pendingItems: CustomerQuoteInquiryInput[],
+  optionsByInquiryId: Record<string, CustomerQuoteOptionInput[]> = {}
+): string {
+  if (pendingItems.length === 0) return '';
+
+  const headerStyle =
+    'padding:10px 12px;border:1px solid #d1d5db;background:#334155;color:#ffffff;text-align:left;font-weight:700;font-size:13px;';
+  const cellBase =
+    'padding:9px 12px;border:1px solid #d1d5db;color:#1f2937;font-size:13px;vertical-align:top;';
+
+  const tableRows = pendingItems.map((inq, idx) => {
+    const background = idx % 2 === 0 ? '#ffffff' : '#f8fafc';
+    const allOpts = optionsByInquiryId[inq.id] || [];
+    const makeLabel = resolveCustomerQuoteMake(inq, null, allOpts);
+    return `<tr style="background:${background};">
+      <td style="${cellBase}white-space:nowrap;font-weight:600;">${escapeHtml(inq.inquiry_number || '-')}</td>
+      <td style="${cellBase}font-weight:600;">${escapeHtml(inq.product_name || '-')}</td>
+      <td style="${cellBase}">${escapeHtml(inq.specification?.trim() || '-')}</td>
+      <td style="${cellBase}white-space:nowrap;">${escapeHtml(inq.quantity?.trim() || '-')}</td>
+      <td style="${cellBase}">${escapeHtml(makeLabel)}</td>
+      <td style="${cellBase}font-weight:600;color:#b45309;white-space:nowrap;">Pending</td>
+    </tr>`;
+  });
+
+  return `<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;width:100%;max-width:780px;font-family:Arial,Helvetica,sans-serif;font-size:13px;mso-table-lspace:0pt;mso-table-rspace:0pt;">
+    <thead><tr>
+      <th style="${headerStyle}">Inquiry No.</th>
+      <th style="${headerStyle}">Product Name</th>
+      <th style="${headerStyle}">Specification</th>
+      <th style="${headerStyle}">Quantity</th>
+      <th style="${headerStyle}">Make</th>
+      <th style="${headerStyle}">Status</th>
+    </tr></thead>
+    <tbody>${tableRows.join('')}</tbody>
+  </table>`;
+}
+
+export function buildConsolidatedQuotationTablesHtml(
+  items: CustomerQuoteInquiryInput[],
+  optionsByInquiryId: Record<string, CustomerQuoteOptionInput[]> = {}
+): string {
+  const { quotedItems, pendingItems } = partitionConsolidatedInquiries(items, optionsByInquiryId);
+  if (quotedItems.length === 0) return '';
+
+  let html = buildCustomerQuotationTableHtml(quotedItems, optionsByInquiryId);
+  if (pendingItems.length > 0) {
+    html += `<p style="margin:18px 0 8px 0;">${escapeHtml(PENDING_ITEMS_CUSTOMER_NOTICE)}</p>`;
+    html += buildPendingItemsTableHtml(pendingItems, optionsByInquiryId);
+  }
+  return html;
 }
 
 export function buildIndiaRfqSubject(rows: IndiaRfqRow[]): string {

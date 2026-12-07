@@ -97,7 +97,7 @@ function recalculateOptionFcl(
       indonesia_margin_percent: marginPct || 4.0,
       freight_type: 'usd_per_kg',
       freight_value: 0.08,
-      insurance_percent: 0.1,
+      insurance_percent: 0,
       duty_percent: 4.0,
       container_type: '20ft',
       packing_type: 'mixed',

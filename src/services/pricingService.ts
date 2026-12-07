@@ -102,11 +102,90 @@ export const DEFAULT_CONFIG: PricingConfig = {
   },
 };
 
-export async function loadPricingConfig(client?: any): Promise<PricingConfig> {
-  const merged: PricingConfig = JSON.parse(JSON.stringify(DEFAULT_CONFIG));
+export const INR_CACHE_STALE_MS = 4 * 60 * 60 * 1000;
+let inrLiveCache: { rate: number; ts: number } | null = null;
+
+export function clearLiveInrCache(): void {
+  inrLiveCache = null;
+}
+
+export interface ResolveInrConfigOptions {
+  forceRefresh?: boolean;
+  fetchLiveRate?: () => Promise<number>;
+  now?: number;
+}
+
+/**
+ * Resolves the authoritative INR/USD exchange rate configuration using Price Calculator's
+ * live-refresh and staleness rules:
+ * - In 'manual' mode, returns the configured manual rate untouched.
+ * - In 'auto' mode, refreshes the live USD->INR rate whenever the cached rate is missing
+ *   or older than 4 hours (INR_CACHE_STALE_MS), sharing an in-memory cache across modules.
+ */
+export async function resolveEffectiveInrConfig(
+  config: PricingConfig,
+  options: ResolveInrConfigOptions = {}
+): Promise<PricingConfig> {
+  if (config.general.inr_usd_mode !== 'auto') {
+    return config;
+  }
+
+  const now = options.now ?? Date.now();
+  const cachedAt = config.general.inr_usd_cached_at || 0;
+  const cachedRate = config.general.inr_usd_cached_rate || 0;
+  const isStale = Boolean(options.forceRefresh) || cachedRate <= 0 || (now - cachedAt > INR_CACHE_STALE_MS);
+
+  if (!isStale) {
+    return config;
+  }
+
+  if (!options.forceRefresh && inrLiveCache && (now - inrLiveCache.ts <= INR_CACHE_STALE_MS) && inrLiveCache.rate > 0) {
+    const next = JSON.parse(JSON.stringify(config)) as PricingConfig;
+    next.general.inr_usd_cached_rate = inrLiveCache.rate;
+    next.general.inr_usd_cached_at = inrLiveCache.ts;
+    return next;
+  }
+
+  try {
+    const fetcher = options.fetchLiveRate || fetchLiveINRRate;
+    const live = await fetcher();
+    if (typeof live === 'number' && Number.isFinite(live) && live > 0) {
+      inrLiveCache = { rate: live, ts: now };
+      const next = JSON.parse(JSON.stringify(config)) as PricingConfig;
+      next.general.inr_usd_cached_rate = live;
+      next.general.inr_usd_cached_at = now;
+      return next;
+    }
+  } catch {
+    // Fall back to the last cached exchange rate when offline/unreachable.
+  }
+
+  return config;
+}
+
+export async function refreshLiveINRRateForConfig(
+  config: PricingConfig,
+  fetchLiveRate: () => Promise<number> = fetchLiveINRRate
+): Promise<PricingConfig> {
+  const live = await fetchLiveRate();
+  const now = Date.now();
+  inrLiveCache = { rate: live, ts: now };
+  const next = JSON.parse(JSON.stringify(config)) as PricingConfig;
+  next.general.inr_usd_cached_rate = live;
+  next.general.inr_usd_cached_at = now;
+  return next;
+}
+
+export async function loadPricingConfigWithId(
+  client?: any,
+  options: ResolveInrConfigOptions = {}
+): Promise<{ id: string | null; config: PricingConfig }> {
+  let merged: PricingConfig = JSON.parse(JSON.stringify(DEFAULT_CONFIG));
+  let configId: string | null = null;
   try {
     const sb = client || (await import('../lib/supabase')).supabase;
     const { data } = await sb.from('pricing_settings').select('*').maybeSingle();
+    if (data?.id) configId = data.id;
     if (data?.config) {
       const raw = data.config as any;
       if (raw.general) Object.assign(merged.general, raw.general);
@@ -137,7 +216,16 @@ export async function loadPricingConfig(client?: any): Promise<PricingConfig> {
   } catch (err) {
     console.error('Failed to load pricing_settings, falling back to default:', err);
   }
-  return merged;
+  merged = await resolveEffectiveInrConfig(merged, options);
+  return { id: configId, config: merged };
+}
+
+export async function loadPricingConfig(
+  client?: any,
+  options: ResolveInrConfigOptions = {}
+): Promise<PricingConfig> {
+  const { config } = await loadPricingConfigWithId(client, options);
+  return config;
 }
 
 
@@ -371,6 +459,83 @@ export function calculateFCL(input: FCLInput, config: PricingConfig, fxRate: num
     },
     is_zero: false,
   };
+}
+
+/**
+ * Shared canonical FCL defaults aligned with Price Calculator's FCL defaults
+ * (including Insurance OFF = 0% unless explicitly enabled per inquiry).
+ */
+export const CANONICAL_FCL_DEFAULTS = {
+  container_type: '20ft' as const,
+  packing_type: 'mixed' as FCLPackingType,
+  india_margin_percent: 4.0,
+  freight_type: 'usd_per_kg' as FreightType,
+  freight_value: 0.08,
+  duty_percent: 4.0,
+  insurance_percent: 0,
+  indonesia_margin_percent: 4.0,
+};
+
+export interface CanonicalFCLOverrides {
+  containerType?: '20ft' | '40ft';
+  packingType?: FCLPackingType;
+  effectiveInrRate?: number;
+  indiaMarginPct?: number;
+  freightUsdPerKg?: number;
+  dutyPct?: number;
+  insurancePct?: number;
+  clearanceUsd?: number;
+  indonesiaMarginPct?: number;
+  sellingQuantityKg?: number;
+  fxRate?: number;
+}
+
+/**
+ * Shared FCL calculation wrapper for Kunal Pricing & Price Calculator so identical
+ * inputs always produce identical purchase USD/kg, landed cost/kg, and suggested quote/kg.
+ */
+export function calculateCanonicalFCLFromSource(
+  sourcePrice: number,
+  sourceCurrency: 'INR' | 'USD',
+  config: PricingConfig,
+  overrides?: CanonicalFCLOverrides
+): CalcResult {
+  const containerType = overrides?.containerType ?? CANONICAL_FCL_DEFAULTS.container_type;
+  const packingType = overrides?.packingType ?? CANONICAL_FCL_DEFAULTS.packing_type;
+  const indiaMarginPct = overrides?.indiaMarginPct ?? CANONICAL_FCL_DEFAULTS.india_margin_percent;
+  const freightUsdPerKg = overrides?.freightUsdPerKg ?? CANONICAL_FCL_DEFAULTS.freight_value;
+  const dutyPct = overrides?.dutyPct ?? CANONICAL_FCL_DEFAULTS.duty_percent;
+  const insurancePct = overrides?.insurancePct ?? CANONICAL_FCL_DEFAULTS.insurance_percent;
+  const indonesiaMarginPct = overrides?.indonesiaMarginPct ?? CANONICAL_FCL_DEFAULTS.indonesia_margin_percent;
+  const clearanceUsd = overrides?.clearanceUsd ?? (config.fcl[containerType]?.clearance || 1100);
+  const capacity = config.fcl[containerType]?.capacity?.[packingType] ?? 12000;
+  const sellingQty = overrides?.sellingQuantityKg && overrides.sellingQuantityKg > 0 ? overrides.sellingQuantityKg : capacity;
+
+  const rowConfig: PricingConfig = JSON.parse(JSON.stringify(config));
+  rowConfig.fcl[containerType].clearance = clearanceUsd;
+  if (overrides?.effectiveInrRate && overrides.effectiveInrRate > 0) {
+    rowConfig.general.inr_usd_mode = 'manual';
+    rowConfig.general.inr_usd_manual_rate = overrides.effectiveInrRate;
+  }
+
+  return calculateFCL(
+    {
+      purchase_currency: sourceCurrency,
+      purchase_price: sourceCurrency === 'USD' ? sourcePrice : 0,
+      inr_price: sourceCurrency === 'INR' ? sourcePrice : 0,
+      india_margin_percent: indiaMarginPct,
+      indonesia_margin_percent: indonesiaMarginPct,
+      freight_type: CANONICAL_FCL_DEFAULTS.freight_type,
+      freight_value: freightUsdPerKg,
+      insurance_percent: insurancePct,
+      duty_percent: dutyPct,
+      container_type: containerType,
+      packing_type: packingType,
+      selling_quantity: sellingQty,
+    },
+    rowConfig,
+    overrides?.fxRate ?? 16000
+  );
 }
 
 export function calculateLCL(input: LCLInput, config: PricingConfig, fxRate: number): CalcResult {

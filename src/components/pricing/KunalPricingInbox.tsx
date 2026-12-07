@@ -571,7 +571,7 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
             indonesiaMarginPct: 4.0,
             freightUsdPerKg: 0.08,
             dutyPct: 4.0,
-            insurancePct: 0.1,
+            insurancePct: 0,
             clearanceUsd: loadedCfg.fcl['20ft']?.clearance || 1100,
             quotePriceOverride: null,
           };
@@ -1524,7 +1524,7 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
                                 indonesiaMarginPct: 4.0,
                                 freightUsdPerKg: 0.08,
                                 dutyPct: 4.0,
-                                insurancePct: 0.1,
+                                insurancePct: 0,
                                 clearanceUsd: pricingConfig.fcl['20ft']?.clearance || 1100,
                                 quotePriceOverride: null,
                               },
@@ -1569,7 +1569,7 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
                           indonesiaMarginPct: 4.0,
                           freightUsdPerKg: 0.08,
                           dutyPct: 4.0,
-                          insurancePct: 0.1,
+                          insurancePct: 0,
                           clearanceUsd: pricingConfig.fcl['20ft']?.clearance || 1100,
                           quotePriceOverride: null,
                         };
