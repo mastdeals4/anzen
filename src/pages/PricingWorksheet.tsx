@@ -10,6 +10,7 @@ import { showToast } from '../components/ToastNotification';
 import {
   loadPricingConfig,
   getEffectiveINRRate,
+  getInrRateMetadata,
   type PricingConfig,
   CANONICAL_FCL_DEFAULTS,
   calculateCanonicalFCLFromSource,
@@ -1683,6 +1684,7 @@ export function PricingWorksheet() {
       void loadData();
     };
     window.addEventListener('crm-inquiries-invalidated', onInvalidated);
+    window.addEventListener('pricing-fx-updated', onInvalidated);
     const channel = supabase
       .channel('pricing-worksheet-sync')
       .on('postgres_changes', { event: '*', schema: 'public', table: 'crm_inquiries' }, () => {
@@ -1698,6 +1700,7 @@ export function PricingWorksheet() {
 
     return () => {
       window.removeEventListener('crm-inquiries-invalidated', onInvalidated);
+      window.removeEventListener('pricing-fx-updated', onInvalidated);
       void supabase.removeChannel(channel);
     };
   }, [loadData, isKunalAuthorized]);
@@ -4711,6 +4714,40 @@ export function PricingWorksheet() {
                                         />
                                       </FloatingField>
                                     </SapRow>
+
+                                    {(() => {
+                                      const inrMeta = getInrRateMetadata(config);
+                                      const tsLabel = inrMeta.cachedAt > 0
+                                        ? new Date(inrMeta.cachedAt).toLocaleString()
+                                        : 'Never fetched';
+                                      return (
+                                        <div className={`text-[10px] px-2 py-1 rounded border flex items-center justify-between gap-2 ${
+                                          inrMeta.isStale
+                                            ? 'bg-amber-50 border-amber-300 text-amber-900'
+                                            : 'bg-slate-50 border-slate-200 text-slate-600'
+                                        }`}>
+                                          <span>
+                                            {inrMeta.mode === 'manual'
+                                              ? `FX: Manual (${inrMeta.effectiveRate})`
+                                              : inrMeta.isStale
+                                                ? `⚠ Stale cached FX (${tsLabel}) — live refresh failed`
+                                                : `FX: ${inrMeta.source === 'live' ? 'Live auto' : 'Cached'} · ${tsLabel}`}
+                                          </span>
+                                          <button
+                                            type="button"
+                                            onClick={async () => {
+                                              const refreshed = await loadPricingConfig(supabase, { forceRefresh: true });
+                                              setConfig(refreshed);
+                                              const nextRate = getEffectiveINRRate(refreshed);
+                                              updateRow(row.id, { effectiveInrRate: nextRate });
+                                            }}
+                                            className="text-blue-600 hover:underline font-medium shrink-0"
+                                          >
+                                            Refresh FX
+                                          </button>
+                                        </div>
+                                      );
+                                    })()}
 
                                     <div className="grid grid-cols-2 gap-2 text-xs">
                                       <div>

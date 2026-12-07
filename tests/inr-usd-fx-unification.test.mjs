@@ -231,3 +231,45 @@ test('Price Calculator and Kunal Pricing return identical Purchase USD/kg, Lande
   assert.equal(Math.round(priceCalcWithIns.final_price_per_kg_usd * 100) / 100, 41.95);
   assert.equal(Math.round(kunalPricingWithIns.final_price_per_kg_usd * 100) / 100, 41.95);
 });
+
+test('getInrRateMetadata flags stale_cache when cache is expired and live fetch fails, and respects manual mode', async () => {
+  const svc = await loadPricingService();
+  svc.clearLiveInrCache();
+
+  const expiredConfig = JSON.parse(JSON.stringify(svc.DEFAULT_CONFIG));
+  expiredConfig.general.inr_usd_mode = 'auto';
+  expiredConfig.general.inr_usd_cached_rate = 96.021592;
+  expiredConfig.general.inr_usd_buffer = 1.5;
+  expiredConfig.general.inr_usd_cached_at = 1789657015359;
+
+  // Failed live-rate fetch -> does NOT overwrite with 84, flags isStale=true & source='stale_cache'
+  const failedResolved = await svc.resolveEffectiveInrConfig(expiredConfig, {
+    now: Date.now(),
+    fetchLiveRate: async () => {
+      throw new Error('Network unreachable');
+    },
+  });
+  const staleMeta = svc.getInrRateMetadata(failedResolved);
+  assert.equal(staleMeta.isStale, true);
+  assert.equal(staleMeta.source, 'stale_cache');
+  assert.equal(staleMeta.effectiveRate, 94.521592);
+
+  // Successful live-rate fetch -> source='live', isStale=false, effectiveRate=91.655299
+  const liveResolved = await svc.resolveEffectiveInrConfig(expiredConfig, {
+    now: Date.now(),
+    fetchLiveRate: async () => 93.155299,
+  });
+  const liveMeta = svc.getInrRateMetadata(liveResolved);
+  assert.equal(liveMeta.isStale, false);
+  assert.equal(liveMeta.source, 'live');
+  assert.equal(Number(liveMeta.effectiveRate.toFixed(6)), 91.655299);
+
+  // Manual override -> source='manual', isStale=false
+  const manualConfig = JSON.parse(JSON.stringify(expiredConfig));
+  manualConfig.general.inr_usd_mode = 'manual';
+  manualConfig.general.inr_usd_manual_rate = 92.5;
+  const manualMeta = svc.getInrRateMetadata(manualConfig);
+  assert.equal(manualMeta.isStale, false);
+  assert.equal(manualMeta.source, 'manual');
+  assert.equal(manualMeta.effectiveRate, 92.5);
+});

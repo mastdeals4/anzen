@@ -107,6 +107,54 @@ let inrLiveCache: { rate: number; ts: number } | null = null;
 
 export function clearLiveInrCache(): void {
   inrLiveCache = null;
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('pricing-fx-updated', { detail: null }));
+  }
+}
+
+export interface InrRateMetadata {
+  mode: 'auto' | 'manual';
+  source: 'manual' | 'live' | 'cache' | 'stale_cache';
+  effectiveRate: number;
+  cachedRate: number;
+  buffer: number;
+  cachedAt: number;
+  isStale: boolean;
+}
+
+export function getInrRateMetadata(config: PricingConfig, now: number = Date.now()): InrRateMetadata {
+  const mode = config.general.inr_usd_mode === 'manual' ? 'manual' : 'auto';
+  const buffer = config.general.inr_usd_buffer || 0;
+  const cachedRate = config.general.inr_usd_cached_rate || 0;
+  const cachedAt = config.general.inr_usd_cached_at || 0;
+  const effectiveRate = getEffectiveINRRate(config);
+
+  if (mode === 'manual') {
+    return {
+      mode,
+      source: 'manual',
+      effectiveRate,
+      cachedRate,
+      buffer,
+      cachedAt,
+      isStale: false,
+    };
+  }
+
+  const isStale = cachedRate <= 0 || cachedAt <= 0 || (now - cachedAt > INR_CACHE_STALE_MS);
+  const isFromLiveCache = Boolean(
+    !isStale && inrLiveCache && inrLiveCache.ts === cachedAt && inrLiveCache.rate === cachedRate
+  );
+
+  return {
+    mode,
+    source: isStale ? 'stale_cache' : isFromLiveCache ? 'live' : 'cache',
+    effectiveRate,
+    cachedRate,
+    buffer,
+    cachedAt,
+    isStale,
+  };
 }
 
 export interface ResolveInrConfigOptions {
@@ -147,7 +195,7 @@ export async function resolveEffectiveInrConfig(
   }
 
   try {
-    const fetcher = options.fetchLiveRate || fetchLiveINRRate;
+    const fetcher = options.fetchLiveRate || fetchLiveINRRateStrict;
     const live = await fetcher();
     if (typeof live === 'number' && Number.isFinite(live) && live > 0) {
       inrLiveCache = { rate: live, ts: now };
@@ -157,7 +205,8 @@ export async function resolveEffectiveInrConfig(
       return next;
     }
   } catch {
-    // Fall back to the last cached exchange rate when offline/unreachable.
+    // Fall back to the last cached exchange rate when offline/unreachable;
+    // getInrRateMetadata() will flag isStale=true so UI warns instead of hiding staleness.
   }
 
   return config;
@@ -165,7 +214,7 @@ export async function resolveEffectiveInrConfig(
 
 export async function refreshLiveINRRateForConfig(
   config: PricingConfig,
-  fetchLiveRate: () => Promise<number> = fetchLiveINRRate
+  fetchLiveRate: () => Promise<number> = fetchLiveINRRateStrict
 ): Promise<PricingConfig> {
   const live = await fetchLiveRate();
   const now = Date.now();
@@ -173,6 +222,9 @@ export async function refreshLiveINRRateForConfig(
   const next = JSON.parse(JSON.stringify(config)) as PricingConfig;
   next.general.inr_usd_cached_rate = live;
   next.general.inr_usd_cached_at = now;
+  if (typeof window !== 'undefined') {
+    window.dispatchEvent(new CustomEvent('pricing-fx-updated', { detail: next }));
+  }
   return next;
 }
 
@@ -336,7 +388,7 @@ export function getEffectiveINRRate(config: PricingConfig): number {
   return Math.max(MIN_RATE, calculated);
 }
 
-export async function fetchLiveINRRate(): Promise<number> {
+export async function fetchLiveINRRateStrict(): Promise<number> {
   const APIS = [
     async () => {
       const res = await fetch('https://open.er-api.com/v6/latest/USD');
@@ -368,7 +420,15 @@ export async function fetchLiveINRRate(): Promise<number> {
       continue;
     }
   }
-  return 84;
+  throw new Error('All live INR rate APIs failed');
+}
+
+export async function fetchLiveINRRate(): Promise<number> {
+  try {
+    return await fetchLiveINRRateStrict();
+  } catch {
+    return 84;
+  }
 }
 
 function getFreightCost(freightType: FreightType, freightValue: number, productValue: number, qty: number): number {
