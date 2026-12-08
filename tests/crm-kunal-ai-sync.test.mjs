@@ -35,7 +35,7 @@ test('Scenarios A-D: Bidirectional CRM <-> Kunal Pricing sync for P.Price and O.
   assert.ok(syncSrc.includes(".eq('id', selectedOpt.id)"));
 
   // Scenarios C & D: Kunal Pricing saves update crm_inquiries AND invalidate CRM cache (and preserve quote_status='sent')
-  assert.ok(worksheetSrc.includes('invalidateCrmInquiriesCache()'));
+  assert.ok(worksheetSrc.includes('invalidateCrmInquiriesCache('));
   assert.equal(worksheetSrc.includes("quote_status: 'not_sent'"), false);
   assert.ok(hookSrc.includes('export function invalidateCrmInquiriesCache'));
   assert.ok(hookSrc.includes('crm-inquiries-invalidated'));

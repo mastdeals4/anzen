@@ -1,4 +1,4 @@
-import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Layout } from '../components/Layout';
 import { supabase } from '../lib/supabase';
 import { useAuth } from '../contexts/AuthContext';
@@ -378,6 +378,11 @@ export function PricingWorksheet() {
   const [rows, setRows] = useState<UnifiedPricingRow[]>([]);
   const [allInquiriesList, setAllInquiriesList] = useState<CrmInquiryItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+  const hasLoadedInitialRef = useRef(false);
+  const loadSeqRef = useRef(0);
+  const localMutationExpiryRef = useRef<Map<string, number>>(new Map());
+  const externalRefreshTimerRef = useRef<number | null>(null);
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [expandedFclRowId, setExpandedFclRowId] = useState<string | null>(null);
   const [savingId, setSavingId] = useState<string | null>(null);
@@ -764,6 +769,7 @@ export function PricingWorksheet() {
     const targetRow = rows.find(r => r.id === rowId);
     if (!targetRow) return;
 
+    markInquiryLocallyMutated(targetRow.inquiryId, targetRow.aiReviewId);
     if (targetRow.aiReviewId) {
       await supabase
         .from('kunal_ai_email_reviews')
@@ -883,6 +889,8 @@ export function PricingWorksheet() {
         .eq('id', updatedInqId);
     }
 
+    markInquiryLocallyMutated(updatedInqId, targetRow.aiReviewId);
+    markInquiryLocallyMutated(updatedInqId, targetRow.aiReviewId);
     if (targetRow.aiReviewId) {
       await supabase
         .from('kunal_ai_email_reviews')
@@ -903,7 +911,7 @@ export function PricingWorksheet() {
         .eq('matched_inquiry_id', updatedInqId)
         .in('action_status', ['pending_review', 'needs_manual_link']);
     }
-    invalidateCrmInquiriesCache();
+    invalidateCrmInquiriesCache('pricing-worksheet');
   };
 
   // Calculate Next Check time in WIB (08:00, 13:00, 18:00 WIB)
@@ -918,9 +926,47 @@ export function PricingWorksheet() {
     return '8:00 AM WIB (Tomorrow)';
   }, []);
 
-  // Main data loader
-  const loadData = useCallback(async () => {
-    setLoading(true);
+  const LOCAL_MUTATION_SUPPRESS_MS = 8000;
+
+  const markInquiryLocallyMutated = useCallback((inquiryId?: string | null, aiReviewId?: string | null) => {
+    const expiry = Date.now() + LOCAL_MUTATION_SUPPRESS_MS;
+    const map = localMutationExpiryRef.current;
+    if (inquiryId) map.set(`inq:${inquiryId}`, expiry);
+    if (aiReviewId) map.set(`rev:${aiReviewId}`, expiry);
+  }, []);
+
+  const isLocallyMutatedEvent = useCallback((table: string, payload: any): boolean => {
+    const now = Date.now();
+    const map = localMutationExpiryRef.current;
+    for (const [k, exp] of map.entries()) {
+      if (now >= exp) map.delete(k);
+    }
+    const rec = payload?.new || payload?.old || {};
+    if (table === 'crm_inquiries') {
+      const exp = rec.id ? map.get(`inq:${rec.id}`) : undefined;
+      return Boolean(exp && now < exp);
+    }
+    if (table === 'crm_inquiry_pricing_options') {
+      const exp = rec.inquiry_id ? map.get(`inq:${rec.inquiry_id}`) : undefined;
+      return Boolean(exp && now < exp);
+    }
+    if (table === 'kunal_ai_email_reviews') {
+      const inqExp = rec.matched_inquiry_id ? map.get(`inq:${rec.matched_inquiry_id}`) : undefined;
+      const revExp = rec.id ? map.get(`rev:${rec.id}`) : undefined;
+      return Boolean((inqExp && now < inqExp) || (revExp && now < revExp));
+    }
+    return false;
+  }, []);
+
+  // Main data loader (separates initial blocking load from non-blocking background refresh)
+  const loadData = useCallback(async (options?: { background?: boolean }) => {
+    const reqSeq = ++loadSeqRef.current;
+    const isBackground = Boolean(options?.background) || hasLoadedInitialRef.current;
+    if (!isBackground) {
+      setLoading(true);
+    } else {
+      setIsRefreshing(true);
+    }
     try {
       setNextCheckWibTime(computeNextWib());
 
@@ -1689,43 +1735,72 @@ export function PricingWorksheet() {
         }
       }
 
+      if (reqSeq !== loadSeqRef.current) return;
       setRows(applyDuplicateQuotedDetection(unifiedRows, activitiesByInq));
     } catch (err: any) {
-      showToast({ type: 'error', title: 'Load Error', message: err.message || 'Failed to load pricing rows' });
+      if (reqSeq === loadSeqRef.current) {
+        showToast({ type: 'error', title: 'Load Error', message: err.message || 'Failed to load pricing rows' });
+      }
     } finally {
-      setLoading(false);
+      if (reqSeq === loadSeqRef.current) {
+        hasLoadedInitialRef.current = true;
+        setLoading(false);
+        setIsRefreshing(false);
+      }
     }
   }, [computeNextWib]);
+
+  const scheduleBackgroundRefresh = useCallback(() => {
+    if (externalRefreshTimerRef.current !== null) {
+      window.clearTimeout(externalRefreshTimerRef.current);
+    }
+    externalRefreshTimerRef.current = window.setTimeout(() => {
+      externalRefreshTimerRef.current = null;
+      void loadData({ background: true });
+    }, 300);
+  }, [loadData]);
 
   useEffect(() => {
     if (!isKunalAuthorized) return;
     loadData();
     loadMakeSuggestions().then(setMakeOptions);
 
-    const onInvalidated = () => {
-      void loadData();
+    const onInvalidated = (e: Event) => {
+      const detail = (e as CustomEvent<{ source?: string }>).detail;
+      if (detail?.source === 'pricing-worksheet') return;
+      scheduleBackgroundRefresh();
+    };
+    const onFxUpdated = () => {
+      scheduleBackgroundRefresh();
     };
     window.addEventListener('crm-inquiries-invalidated', onInvalidated);
-    window.addEventListener('pricing-fx-updated', onInvalidated);
+    window.addEventListener('pricing-fx-updated', onFxUpdated);
     const channel = supabase
       .channel('pricing-worksheet-sync')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'crm_inquiries' }, () => {
-        void loadData();
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'crm_inquiries' }, (payload) => {
+        if (isLocallyMutatedEvent('crm_inquiries', payload)) return;
+        scheduleBackgroundRefresh();
       })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'crm_inquiry_pricing_options' }, () => {
-        void loadData();
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'crm_inquiry_pricing_options' }, (payload) => {
+        if (isLocallyMutatedEvent('crm_inquiry_pricing_options', payload)) return;
+        scheduleBackgroundRefresh();
       })
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'kunal_ai_email_reviews' }, () => {
-        void loadData();
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'kunal_ai_email_reviews' }, (payload) => {
+        if (isLocallyMutatedEvent('kunal_ai_email_reviews', payload)) return;
+        scheduleBackgroundRefresh();
       })
       .subscribe();
 
     return () => {
+      if (externalRefreshTimerRef.current !== null) {
+        window.clearTimeout(externalRefreshTimerRef.current);
+        externalRefreshTimerRef.current = null;
+      }
       window.removeEventListener('crm-inquiries-invalidated', onInvalidated);
-      window.removeEventListener('pricing-fx-updated', onInvalidated);
+      window.removeEventListener('pricing-fx-updated', onFxUpdated);
       void supabase.removeChannel(channel);
     };
-  }, [loadData, isKunalAuthorized]);
+  }, [loadData, isKunalAuthorized, isLocallyMutatedEvent, scheduleBackgroundRefresh]);
 
   // Handle CHECK NOW button (normal scan)
   const handleCheckNow = async () => {
@@ -2901,6 +2976,9 @@ export function PricingWorksheet() {
       const now = new Date().toISOString();
       let optionId = row.pricingOptionId;
 
+      // Suppress self-generated Realtime events for this inquiry during save/commit window
+      markInquiryLocallyMutated(targetInquiryId, row.aiReviewId);
+
       // 1. Save all pricing options for this inquiry atomically via RPC
       const optionsToSave: InquiryPricingOptionItem[] = (row.allPricingOptions && row.allPricingOptions.length > 0)
         ? row.allPricingOptions
@@ -3070,64 +3148,74 @@ export function PricingWorksheet() {
 
       if (inqErr) throw inqErr;
 
-      // 3. Insert into pricing_ledger
-      await Promise.resolve(
-        supabase.from('pricing_ledger').insert({
-          inquiry_id: targetInquiryId,
-          aceerp_no: row.aceerpNo !== '-' ? row.aceerpNo : null,
-          customer_name: row.customerName,
-          product_name: row.productName,
-          preferred_make: row.requestedMake,
-          offered_make: row.offeredMake,
-          source_price: row.sourcePrice,
-          source_currency: row.sourceCurrency,
-          purchase_price: row.landedCostUsd,
-          selling_price: row.quotePrice,
-          final_quoted_price: row.quotePrice,
-          final_quote_currency: row.quoteCurrency,
-          kunal_remark: row.remarks || null,
-          final_selected_option_id: optionId || null,
-          quoted_by: profile?.id || null,
-          created_by: profile?.id || null,
-          quote_date: now,
-          updated_at: now,
-        }),
-      ).catch(() => {});
-
-      // 4. Insert into CRM timeline
-      await Promise.resolve(
-        supabase.from('crm_inquiry_timeline').insert({
-          inquiry_id: targetInquiryId,
-          event_type: 'kunal_price_submitted',
-          actor_id: profile?.id || null,
-          actor_name: profile?.full_name || 'Kunal',
-          description: `Kunal price saved: Landed USD ${row.landedCostUsd || '-'}, Quote ${row.quoteCurrency} ${row.quotePrice || '-'}`,
-          metadata: {
-            landedCostUsd: row.landedCostUsd,
-            quotePrice: row.quotePrice,
-            marginPct: row.indonesiaMarginPct,
-          },
-        }),
-      ).catch(() => {});
-
-      // 5. Update AI review if linked (or mark pending reviews for this inquiry applied)
-      if (row.aiReviewId) {
-        await supabase
-          .from('kunal_ai_email_reviews')
-          .update({
-            action_status: 'price_saved',
-            matched_inquiry_id: targetInquiryId,
+      // 3, 4, 5. Secondary persistence (pricing_ledger, crm_inquiry_timeline, kunal_ai_email_reviews) concurrently
+      const secondaryWrites: Promise<any>[] = [
+        Promise.resolve(
+          supabase.from('pricing_ledger').insert({
+            inquiry_id: targetInquiryId,
+            aceerp_no: row.aceerpNo !== '-' ? row.aceerpNo : null,
+            customer_name: row.customerName,
+            product_name: row.productName,
+            preferred_make: row.requestedMake,
+            offered_make: row.offeredMake,
+            source_price: row.sourcePrice,
+            source_currency: row.sourceCurrency,
+            purchase_price: row.landedCostUsd,
+            selling_price: row.quotePrice,
+            final_quoted_price: row.quotePrice,
+            final_quote_currency: row.quoteCurrency,
+            kunal_remark: row.remarks || null,
+            final_selected_option_id: optionId || null,
+            quoted_by: profile?.id || null,
+            created_by: profile?.id || null,
+            quote_date: now,
             updated_at: now,
-          })
-          .eq('id', row.aiReviewId);
+          }),
+        ).catch(() => {}),
+        Promise.resolve(
+          supabase.from('crm_inquiry_timeline').insert({
+            inquiry_id: targetInquiryId,
+            event_type: 'kunal_price_submitted',
+            actor_id: profile?.id || null,
+            actor_name: profile?.full_name || 'Kunal',
+            description: `Kunal price saved: Landed USD ${row.landedCostUsd || '-'}, Quote ${row.quoteCurrency} ${row.quotePrice || '-'}`,
+            metadata: {
+              landedCostUsd: row.landedCostUsd,
+              quotePrice: row.quotePrice,
+              marginPct: row.indonesiaMarginPct,
+            },
+          }),
+        ).catch(() => {}),
+      ];
+
+      if (row.aiReviewId) {
+        secondaryWrites.push(
+          Promise.resolve(
+            supabase
+              .from('kunal_ai_email_reviews')
+              .update({
+                action_status: 'price_saved',
+                matched_inquiry_id: targetInquiryId,
+                updated_at: now,
+              })
+              .eq('id', row.aiReviewId),
+          ).catch(() => {}),
+        );
       } else if (isQuoteEntered) {
-        await supabase
-          .from('kunal_ai_email_reviews')
-          .update({ action_status: 'price_saved', updated_at: now })
-          .eq('matched_inquiry_id', targetInquiryId)
-          .in('action_status', ['pending_review', 'needs_manual_link']);
+        secondaryWrites.push(
+          Promise.resolve(
+            supabase
+              .from('kunal_ai_email_reviews')
+              .update({ action_status: 'price_saved', updated_at: now })
+              .eq('matched_inquiry_id', targetInquiryId)
+              .in('action_status', ['pending_review', 'needs_manual_link']),
+          ).catch(() => {}),
+        );
       }
-      invalidateCrmInquiriesCache();
+
+      await Promise.all(secondaryWrites);
+      markInquiryLocallyMutated(targetInquiryId, row.aiReviewId);
+      invalidateCrmInquiriesCache('pricing-worksheet');
 
       // Direct transition to Completed when Actual Quoted Price exists.
       // If unquoted:
@@ -3331,6 +3419,11 @@ export function PricingWorksheet() {
                 <RefreshCw className={`w-3.5 h-3.5 text-indigo-700 ${isResyncingDocs ? 'animate-spin' : ''}`} />
                 <span>{isResyncingDocs ? 'Re-Syncing Docs...' : 'RE-SYNC DOCUMENTS'}</span>
               </button>
+              {isRefreshing && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-50 text-blue-700 border border-blue-200 text-[11px] font-medium">
+                  <RefreshCw className="w-3 h-3 animate-spin" /> Syncing...
+                </span>
+              )}
             </div>
           </div>
         </div>

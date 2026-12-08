@@ -373,10 +373,10 @@ let activeParams: InquiryQueryParams = { ...DEFAULT_INQUIRY_QUERY_PARAMS };
 let activeRows: Inquiry[] = [];
 let activeTotalCount: number = 0;
 
-export function invalidateCrmInquiriesCache() {
+export function invalidateCrmInquiriesCache(source?: string) {
   queryCache.clear();
   if (typeof window !== 'undefined') {
-    window.dispatchEvent(new CustomEvent('crm-inquiries-invalidated'));
+    window.dispatchEvent(new CustomEvent('crm-inquiries-invalidated', { detail: { source } }));
   }
 }
 let activeKpiCounts: InquiryKpiCounts = computeKpiCounts([]);
