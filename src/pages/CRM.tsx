@@ -8,6 +8,7 @@ import { useNavigation } from '../contexts/NavigationContext';
 import { supabase } from '../lib/supabase';
 import { showToast } from '../components/ToastNotification';
 import { findBestDuplicateInquiryMatch } from '../utils/inquiryDuplicateEngine';
+import { isInternalGroupEmail } from '../utils/duplicateQuoteDetection';
 import { isValidUuid, resolveSourceEmailInquiry } from '../utils/uuid';
 import {
   Inbox,
@@ -378,6 +379,32 @@ export function CRM() {
         return;
       }
       resolvedSourceEmailUuid = sourceEmailUuid;
+
+      // Ensure a crm_email_inbox provenance row exists so source_email_id is never NULL
+      if (!resolvedSourceEmailUuid && !isValidUuid(msg.id)) {
+        try {
+          const { data: insertedInbox } = await supabase
+            .from('crm_email_inbox')
+            .insert({
+              message_id: msg.id,
+              thread_id: msg.threadId || msg.id,
+              from_email: msg.fromEmail || '',
+              from_name: msg.fromName || null,
+              subject: msg.subject || '(No Subject)',
+              body: msg.body || null,
+              received_date: new Date().toISOString(),
+              is_inquiry: true,
+              is_processed: false,
+            })
+            .select('id')
+            .maybeSingle();
+          if (insertedInbox?.id && isValidUuid(insertedInbox.id)) {
+            resolvedSourceEmailUuid = insertedInbox.id;
+          }
+        } catch {
+          // Non-fatal: email_inquiry_links will still record gmail_message_id/thread_id
+        }
+      }
     }
 
     setEditingInquiry(null);
@@ -386,16 +413,19 @@ export function CRM() {
     const rawProducts = Array.isArray(parsed?.products) ? parsed.products : [];
     const products = rawProducts.filter((p: any) => String(p?.productName || p?.product_name || '').trim().length > 0);
     const firstProd = products[0] || {};
+    const senderIsInternal = isInternalGroupEmail(msg.fromEmail || '');
     const safeCompany =
       parsed?.companyName &&
       !['email sender', 'unknown', 'unknown company'].includes(String(parsed.companyName).trim().toLowerCase())
         ? parsed.companyName
-        : (msg.fromName && msg.fromName !== 'Email Sender' && !msg.fromName.includes('@') ? msg.fromName : '');
+        : (!senderIsInternal && msg.fromName && msg.fromName !== 'Email Sender' && !msg.fromName.includes('@') ? msg.fromName : '');
 
     setPrefillInquiry({
       company_name: safeCompany,
-      contact_person: parsed?.contactPerson || (msg.fromName && msg.fromName !== 'Email Sender' && !msg.fromName.includes('@') ? msg.fromName : ''),
-      contact_email: parsed?.contactEmail || msg.fromEmail || '',
+      contact_person: parsed?.contactPerson || (!senderIsInternal && msg.fromName && msg.fromName !== 'Email Sender' && !msg.fromName.includes('@') ? msg.fromName : ''),
+      contact_email: parsed?.contactEmail !== undefined
+        ? (parsed.contactEmail || '')
+        : (senderIsInternal ? '' : (msg.fromEmail || '')),
       contact_phone: parsed?.contactPhone || '',
       product_name: parsed?.productName || firstProd.productName || '',
       specification: parsed?.specification || firstProd.specification || '',
@@ -590,6 +620,7 @@ export function CRM() {
           external_gmail_thread_id || prefillInquiry?.external_gmail_thread_id || null;
 
         let createdInquiryId: string | null = createdInquiryIdRef.current;
+        let allCreatedInquiryIds: string[] = createdInquiryId ? [createdInquiryId] : [];
 
         if (!createdInquiryId && sourceEmailId) {
           const { data: existingByEmail } = await supabase
@@ -645,6 +676,7 @@ export function CRM() {
             if (insertedInquiries && insertedInquiries.length > 0) {
               createdInquiryId = insertedInquiries[0].id;
               createdInquiryIdRef.current = createdInquiryId;
+              allCreatedInquiryIds = insertedInquiries.map((r: any) => r.id).filter(Boolean);
               const baseInquiryNumber = insertedInquiries[0].inquiry_number;
               for (let i = 0; i < insertedInquiries.length; i++) {
                 await supabase
@@ -688,6 +720,7 @@ export function CRM() {
 
             createdInquiryId = insertedRows?.[0]?.id || null;
             createdInquiryIdRef.current = createdInquiryId;
+            if (createdInquiryId) allCreatedInquiryIds = [createdInquiryId];
 
             // Automatic multi-signal duplicate detection for newly created inquiry
             if (createdInquiryId && insertData.company_name && insertData.product_name) {
@@ -755,15 +788,19 @@ export function CRM() {
           }
         }
 
-        if (externalGmailMessageId && createdInquiryId) {
+        if (externalGmailMessageId && allCreatedInquiryIds.length > 0) {
           try {
-            await supabase.from('email_inquiry_links').insert({
-              inquiry_id: createdInquiryId,
-              gmail_message_id: externalGmailMessageId,
-              gmail_thread_id: externalGmailThreadId || null,
-              link_type: 'customer_inquiry',
-              created_by: user.id,
-            });
+            await Promise.all(
+              allCreatedInquiryIds.map((inqId) =>
+                supabase.from('email_inquiry_links').insert({
+                  inquiry_id: inqId,
+                  gmail_message_id: externalGmailMessageId,
+                  gmail_thread_id: externalGmailThreadId || null,
+                  link_type: 'customer_inquiry',
+                  created_by: user.id,
+                })
+              )
+            );
           } catch (e) {
             console.warn('Failed linking external Gmail message to new inquiry:', e);
           }

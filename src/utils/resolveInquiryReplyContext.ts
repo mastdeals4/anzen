@@ -42,6 +42,8 @@ export interface ResolvedInquiryReplyContext {
   references?: string;
   sourceEmailId?: string;
   gmailMessageId?: string;
+  sourceSenderEmail?: string | null;
+  sourceSenderName?: string | null;
   matchedViaSearch?: boolean;
   candidates?: SmartReplyCandidate[];
 }
@@ -301,7 +303,7 @@ export async function resolveInquiryReplyContext(params: {
   if (sourceEmailId) {
     const { data } = await supabase
       .from('crm_email_inbox')
-      .select('id, message_id, thread_id, in_reply_to, from_email, to_email, subject')
+      .select('id, message_id, thread_id, in_reply_to, from_email, from_name, to_email, subject')
       .eq('id', sourceEmailId)
       .maybeSingle();
     inboxRow = data;
@@ -310,7 +312,7 @@ export async function resolveInquiryReplyContext(params: {
   if (!inboxRow) {
     const { data } = await supabase
       .from('crm_email_inbox')
-      .select('id, message_id, thread_id, in_reply_to, from_email, to_email, subject')
+      .select('id, message_id, thread_id, in_reply_to, from_email, from_name, to_email, subject')
       .eq('converted_to_inquiry', inquiryId)
       .order('received_date', { ascending: false })
       .limit(1)
@@ -587,6 +589,10 @@ export async function resolveInquiryReplyContext(params: {
   const headers = buildReplyHeaders(rfcMessageId, existingRefs);
   const subject = buildReplySubject(liveMsg?.subject || inboxRow?.subject, fallbackSubject);
 
+  const sourceSenderEmail =
+    extractEmailAddresses(inboxRow?.from_email || liveMsg?.from || '')[0]?.toLowerCase() || null;
+  const sourceSenderName = (inboxRow?.from_name || '').trim() || null;
+
   return {
     found: true,
     reason: 'found',
@@ -598,6 +604,8 @@ export async function resolveInquiryReplyContext(params: {
     references: headers.references,
     sourceEmailId: inboxRow?.id,
     gmailMessageId: liveMsg?.messageId || gmailMessageId || undefined,
+    sourceSenderEmail,
+    sourceSenderName,
   };
 }
 

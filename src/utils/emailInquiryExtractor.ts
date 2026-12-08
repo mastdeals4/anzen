@@ -1,3 +1,5 @@
+import { isInternalGroupEmail } from './duplicateQuoteDetection';
+
 /**
  * SAPJ ERP — Intelligent Email-to-Inquiry Extraction & Normalization
  *
@@ -78,6 +80,10 @@ export interface ExtractedEmailInquiry {
   detectedLanguage: string;
   missingFields: string[];
   uncertainFields: string[];
+  hasForwardedTrail?: boolean;
+  intermediaryName?: string | null;
+  intermediaryEmail?: string | null;
+  originalSenderEmail?: string | null;
 }
 
 const GENERIC_SENDER_NAMES = new Set([
@@ -652,6 +658,59 @@ export function buildCleanRemarks(
   return notes.length > 0 ? notes.join('; ') : null;
 }
 
+function extractForwardedTrailMeta(
+  bodyText: string,
+  outerFromEmail: string
+): {
+  hasForwardedTrail: boolean;
+  originalSenderEmail: string | null;
+  originalSenderName: string | null;
+  forwardedBody: string;
+} {
+  if (!bodyText) {
+    return { hasForwardedTrail: false, originalSenderEmail: null, originalSenderName: null, forwardedBody: '' };
+  }
+  const fwdRe = /(?:^|\n)\s*(?:-{3,}\s*Forwarded message\s*-{3,}|Begin forwarded message\s*:|-{3,}\s*Original Message\s*-{3,})/i;
+  const fwdMatch = fwdRe.exec(bodyText);
+  const startIdx = fwdMatch ? fwdMatch.index : -1;
+  const slice = startIdx >= 0 ? bodyText.slice(startIdx) : bodyText;
+
+  // Match embedded From: Name <email> or From: email
+  const fromLineRe = /(?:^|\n)\s*From\s*:\s*([^\n]+)/i;
+  const fromMatch = slice.match(fromLineRe);
+  if (!fromMatch) {
+    return {
+      hasForwardedTrail: startIdx >= 0,
+      originalSenderEmail: null,
+      originalSenderName: null,
+      forwardedBody: startIdx >= 0 ? slice : '',
+    };
+  }
+
+  const rawFrom = fromMatch[1].trim();
+  const angleMatch = rawFrom.match(/^([^<]*?)<\s*([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})\s*>/i);
+  const plainMatch = rawFrom.match(/([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})/i);
+  const parsedEmail = (angleMatch?.[2] || plainMatch?.[1] || '').trim().toLowerCase() || null;
+  const parsedName = (angleMatch?.[1] || '').replace(/^["'\s]+|["'\s]+$/g, '').trim() || null;
+  const normalizedOuter = (outerFromEmail || '').trim().toLowerCase();
+
+  if (!parsedEmail || parsedEmail === normalizedOuter) {
+    return {
+      hasForwardedTrail: startIdx >= 0,
+      originalSenderEmail: null,
+      originalSenderName: null,
+      forwardedBody: startIdx >= 0 ? slice : '',
+    };
+  }
+
+  return {
+    hasForwardedTrail: true,
+    originalSenderEmail: parsedEmail,
+    originalSenderName: parsedName,
+    forwardedBody: slice,
+  };
+}
+
 /**
  * Deterministic email-to-inquiry extractor (works offline, in tests, and as
  * enrichment/fallback for parse-pharma-email).
@@ -661,8 +720,11 @@ export function extractInquiryFromEmail(input: EmailExtractionInput): ExtractedE
     ? htmlToStructuredEmailText(input.emailBodyHtml)
     : input.emailBody || '';
 
+  const forwardedMeta = extractForwardedTrailMeta(structuredBody || input.emailBody || '', input.fromEmail || '');
   const { primary } = splitPrimaryAndQuotedText(structuredBody || input.emailBody || '');
-  const searchText = primary || structuredBody || input.emailBody || '';
+  const searchText = forwardedMeta.hasForwardedTrail && forwardedMeta.forwardedBody
+    ? `${primary}\n${forwardedMeta.forwardedBody}`.trim()
+    : (primary || structuredBody || input.emailBody || '');
 
   const tableProductsPrimary = parsePipeTables(searchText);
   const tableProductsFull = tableProductsPrimary.length === 0 && structuredBody && structuredBody !== searchText
@@ -723,13 +785,31 @@ export function extractInquiryFromEmail(input: EmailExtractionInput): ExtractedE
   if (msdsRequested) purposeIcons.push('msds');
   if (sampleRequested) purposeIcons.push('sample');
 
+  const outerFromEmail = (input.fromEmail || '').trim().toLowerCase();
+  const outerIsInternal = isInternalGroupEmail(outerFromEmail);
+  const originalExternalEmail =
+    forwardedMeta.originalSenderEmail && !isInternalGroupEmail(forwardedMeta.originalSenderEmail)
+      ? forwardedMeta.originalSenderEmail
+      : null;
+
   const inferredCompany = inferCompanyFromText(searchText);
   const companyName =
     normalizeCompanyCandidate(input.knownCompanyName) ||
     normalizeCompanyCandidate(inferredCompany) ||
-    normalizeCompanyCandidate(input.fromName, input.fromEmail);
+    (outerIsInternal ? '' : normalizeCompanyCandidate(input.fromName, input.fromEmail));
 
-  const { contactPerson, contactPhone } = inferContactFromSignature(searchText, input.fromName);
+  const { contactPerson: inferredPerson, contactPhone } = inferContactFromSignature(
+    searchText,
+    originalExternalEmail ? (forwardedMeta.originalSenderName || undefined) : (outerIsInternal ? undefined : input.fromName)
+  );
+  const contactPerson = originalExternalEmail
+    ? (forwardedMeta.originalSenderName || inferredPerson)
+    : (outerIsInternal ? null : inferredPerson);
+  const contactEmail = originalExternalEmail
+    ? originalExternalEmail
+    : (outerIsInternal ? '' : (input.fromEmail || ''));
+  const intermediaryEmail = outerIsInternal ? (input.fromEmail || null) : null;
+  const intermediaryName = outerIsInternal ? (input.fromName || null) : null;
 
   const missingFields: string[] = [];
   const uncertainFields: string[] = [];
@@ -772,8 +852,12 @@ export function extractInquiryFromEmail(input: EmailExtractionInput): ExtractedE
     supplierCountry: firstProd?.supplierCountry || null,
     companyName,
     contactPerson,
-    contactEmail: input.fromEmail || '',
+    contactEmail,
     contactPhone,
+    hasForwardedTrail: forwardedMeta.hasForwardedTrail,
+    intermediaryName,
+    intermediaryEmail,
+    originalSenderEmail: forwardedMeta.originalSenderEmail,
     coaRequested,
     msdsRequested,
     sampleRequested,

@@ -1,5 +1,9 @@
 import { supabase } from '../../lib/supabase';
-import { isInternalGroupEmail } from '../../utils/duplicateQuoteDetection';
+import {
+  evaluateInquiryQuotationAuthorization,
+  parseRecipientEmailList,
+  type QuotationRecipientInquiryInput,
+} from '../../utils/quotationRecipientValidation';
 import {
   executePostDeliveryCrmLogging,
   type CrmLoggingStep,
@@ -25,6 +29,10 @@ export interface DurableInquiryTarget {
   source_status?: string | null;
   reminder_count?: number | null;
   last_sourcing_sent_at?: string | null;
+  source_email_from?: string | null;
+  source_email_from_name?: string | null;
+  intermediary_email?: string | null;
+  intermediary_name?: string | null;
 }
 
 export interface DurableLoggingContext {
@@ -63,66 +71,20 @@ export interface DurableLoggingJob {
 const activeTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const inFlightJobs = new Set<string>();
 
-function normalizeEmailAddress(raw: string): string {
-  const trimmed = String(raw || '').trim().toLowerCase();
-  const bracketMatch = trimmed.match(/<([^>]+)>/);
-  return (bracketMatch ? bracketMatch[1] : trimmed).trim();
-}
-
-function extractCustomerEmailSet(
-  inquiries: Array<{
-    contact_email?: string | null;
-    crm_contact_email?: string | null;
-    additional_contact_emails?: string[] | null;
-    customer_email?: string | null;
-  }>
-): Set<string> {
-  const out = new Set<string>();
-  const addRaw = (val: string | null | undefined) => {
-    if (!val) return;
-    for (const part of String(val).split(/[,;]+/)) {
-      const addr = normalizeEmailAddress(part);
-      if (addr.includes('@') && !isInternalGroupEmail(addr)) {
-        out.add(addr);
-      }
-    }
-  };
-  for (const inq of inquiries) {
-    addRaw(inq.contact_email);
-    addRaw(inq.crm_contact_email);
-    addRaw(inq.customer_email);
-    if (Array.isArray(inq.additional_contact_emails)) {
-      for (const extra of inq.additional_contact_emails) addRaw(extra);
-    }
-  }
-  return out;
-}
-
 /**
- * Determines whether an outbound email is genuinely customer-directed:
- * - Excludes all internal/group addresses (avira.co.id, anzen.co.in, shubham.co.in, sapharmajaya.co.id).
- * - Requires at least one To recipient to match an authoritative customer email
- *   associated with the inquiry (never infers customer identity from domain alone).
+ * Determines whether an outbound email is genuinely customer-directed for at least
+ * one inquiry in `inquiries`:
+ * - Matches a verified non-internal end-customer email associated with the inquiry, OR
+ * - Matches the exact linked original inquiry sender / authorised intermediary
+ *   (e.g. aanvi@anzen.co.in when Aanvi forwarded/submitted that inquiry).
+ * Never whitelists internal domains globally.
  */
 export function isCustomerDirectedQuotation(
   toRecipients: string[],
-  inquiries: Array<{
-    contact_email?: string | null;
-    crm_contact_email?: string | null;
-    additional_contact_emails?: string[] | null;
-    customer_email?: string | null;
-  }> = []
+  inquiries: QuotationRecipientInquiryInput[] = []
 ): boolean {
-  const normalizedTo = toRecipients
-    .flatMap((entry) => String(entry || '').split(/[,;]+/))
-    .map(normalizeEmailAddress)
-    .filter((addr) => addr.includes('@') && !isInternalGroupEmail(addr));
-  if (normalizedTo.length === 0) return false;
-
-  const authoritativeEmails = extractCustomerEmailSet(inquiries);
-  if (authoritativeEmails.size === 0) return false;
-
-  return normalizedTo.some((addr) => authoritativeEmails.has(addr));
+  if (parseRecipientEmailList(toRecipients).length === 0 || inquiries.length === 0) return false;
+  return inquiries.some((inq) => evaluateInquiryQuotationAuthorization(toRecipients, inq).authorized);
 }
 
 function readOutbox(): DurableLoggingJob[] {
@@ -200,9 +162,15 @@ export function buildDurableLoggingSteps(
   const { mode, primaryInquiry: inquiry, allInquiries } = ctx;
   const quoteSentAt = delivery.sentAt;
   const activityIds: string[] = delivery.activityId ? [delivery.activityId] : [];
+  const quotedSet = new Set(ctx.quotedInquiryIds || []);
   const pendingSet = new Set(ctx.pendingInquiryIds || []);
-  const isCustomerDirected = isCustomerDirectedQuotation(ctx.toList, allInquiries);
   const completed = new Set(job.completedSteps || []);
+
+  // Evaluate recipient authorisation separately per inquiry
+  const isInquiryAuthorized = (inq: DurableInquiryTarget): boolean =>
+    evaluateInquiryQuotationAuthorization(ctx.toList, inq).authorized;
+  const isInquiryQuoted = (inq: DurableInquiryTarget): boolean =>
+    !pendingSet.has(inq.id) && (quotedSet.size === 0 || quotedSet.has(inq.id));
 
   const allSteps: CrmLoggingStep[] = [
     {
@@ -211,11 +179,13 @@ export function buildDurableLoggingSteps(
         if (!delivery.messageId && !delivery.threadId) return;
         const targets = mode === 'india' || mode === 'price' || mode === 'followup' ? allInquiries : [inquiry];
         for (const inq of targets) {
+          const inqAuthorized = isInquiryAuthorized(inq);
+          const inqQuoted = isInquiryQuoted(inq);
           const linkType =
             mode === 'india'
               ? 'india_rfq'
               : mode === 'price'
-                ? (pendingSet.has(inq.id) || !isCustomerDirected ? 'customer_inquiry' : 'customer_quote')
+                ? (inqAuthorized && inqQuoted ? 'customer_quote' : 'customer_inquiry')
                 : mode === 'followup'
                   ? 'customer_quote'
                   : 'generic';
@@ -360,8 +330,9 @@ export function buildDurableLoggingSteps(
       name: 'crm_inquiry_timeline',
       run: async () => {
         const timelineRows = allInquiries.map((inq) => {
-          const isPendingInPrice = mode === 'price' && pendingSet.has(inq.id);
-          const isInternalPrice = mode === 'price' && !isCustomerDirected;
+          const inqAuthorized = isInquiryAuthorized(inq);
+          const isPendingInPrice = mode === 'price' && !isInquiryQuoted(inq);
+          const isInternalPrice = mode === 'price' && !inqAuthorized;
           const prevQuoteStatus = ctx.beforeWorkflowRows.find((row) => row.id === inq.id)?.quote_status || 'not_sent';
           return {
             inquiry_id: inq.id,
@@ -401,8 +372,9 @@ export function buildDurableLoggingSteps(
       name: 'crm_activity_logs',
       run: async () => {
         const activityLogRows = allInquiries.map((inq) => {
-          const isPendingInPrice = mode === 'price' && pendingSet.has(inq.id);
-          const isInternalPrice = mode === 'price' && !isCustomerDirected;
+          const inqAuthorized = isInquiryAuthorized(inq);
+          const isPendingInPrice = mode === 'price' && !isInquiryQuoted(inq);
+          const isInternalPrice = mode === 'price' && !inqAuthorized;
           return {
             inquiry_id: inq.id,
             activity_type: 'email_sent',
@@ -440,11 +412,12 @@ export function buildDurableLoggingSteps(
       run: async () => {
         const seenParentIds = new Set<string>();
         for (const inq of allInquiries) {
-          const isPendingInPrice = mode === 'price' && pendingSet.has(inq.id);
+          const inqAuthorized = isInquiryAuthorized(inq);
+          const isPendingInPrice = mode === 'price' && !isInquiryQuoted(inq);
 
           if (inq.inquiryItemId) {
             if (mode === 'price') {
-              if (isPendingInPrice || !isCustomerDirected) {
+              if (isPendingInPrice || !inqAuthorized) {
                 const { error: itemErr } = await sb
                   .from('crm_inquiry_items')
                   .update({ last_contact_date: quoteSentAt })
@@ -491,7 +464,7 @@ export function buildDurableLoggingSteps(
 
           const updateData: Record<string, unknown> = {};
           if (mode === 'price') {
-            if (isCustomerDirected && !isPendingInPrice) {
+            if (inqAuthorized && !isPendingInPrice) {
               updateData.price_quoted = true;
               updateData.price_quoted_date = new Date().toISOString().split('T')[0];
               updateData.status = 'price_quoted';

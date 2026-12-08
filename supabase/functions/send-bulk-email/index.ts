@@ -430,7 +430,7 @@ Deno.serve(async (req: Request) => {
       const domain = email.split("@")[1] || "";
       return !domain || INTERNAL_GROUP_DOMAINS.includes(domain);
     };
-    const extractNormalizedEmails = (input: unknown): string[] => {
+    const extractAllNormalizedEmails = (input: unknown, excludeInternal = false): string[] => {
       if (!input) return [];
       const items = Array.isArray(input) ? input : [input];
       const out: string[] = [];
@@ -438,11 +438,11 @@ Deno.serve(async (req: Request) => {
         if (typeof item === "string") {
           for (const part of item.split(/[,;]+/)) {
             const addr = normalizeEmailAddr(part);
-            if (addr.includes("@") && !isInternalAddress(addr)) out.push(addr);
+            if (addr.includes("@") && (!excludeInternal || !isInternalAddress(addr))) out.push(addr);
           }
         } else if (item && typeof item === "object" && "email" in (item as Record<string, unknown>)) {
           const addr = normalizeEmailAddr(String((item as Record<string, unknown>).email || ""));
-          if (addr.includes("@") && !isInternalAddress(addr)) out.push(addr);
+          if (addr.includes("@") && (!excludeInternal || !isInternalAddress(addr))) out.push(addr);
         }
       }
       return out;
@@ -455,21 +455,23 @@ Deno.serve(async (req: Request) => {
     ): Promise<boolean> => {
       if (deliveryMode === "india" || deliveryMode === "china") return false;
       if (inquiryIdList.length === 0) return false;
-      const toEmailsNormalized = extractNormalizedEmails(toList);
+      const toEmailsNormalized = extractAllNormalizedEmails(toList, false);
       if (toEmailsNormalized.length === 0) return false;
 
       const authoritative = new Set<string>();
       const { data: inqRows } = await sbClient
         .from("crm_inquiries")
-        .select("id, contact_email, crm_contact_id, customer_id")
+        .select("id, contact_email, crm_contact_id, customer_id, source_email_id")
         .in("id", inquiryIdList);
 
       const contactIds = new Set<string>();
       const customerIds = new Set<string>();
+      const sourceEmailIds = new Set<string>();
       for (const row of inqRows || []) {
-        for (const e of extractNormalizedEmails(row.contact_email)) authoritative.add(e);
+        for (const e of extractAllNormalizedEmails(row.contact_email, true)) authoritative.add(e);
         if (typeof row.crm_contact_id === "string" && row.crm_contact_id) contactIds.add(row.crm_contact_id);
         if (typeof row.customer_id === "string" && row.customer_id) customerIds.add(row.customer_id);
+        if (typeof row.source_email_id === "string" && row.source_email_id) sourceEmailIds.add(row.source_email_id);
       }
 
       if (contactIds.size > 0) {
@@ -478,12 +480,12 @@ Deno.serve(async (req: Request) => {
           .select("id, email, additional_contacts")
           .in("id", Array.from(contactIds));
         for (const c of contactRows || []) {
-          for (const e of extractNormalizedEmails(c.email)) authoritative.add(e);
+          for (const e of extractAllNormalizedEmails(c.email, true)) authoritative.add(e);
           let extra = c.additional_contacts;
           if (typeof extra === "string") {
             try { extra = JSON.parse(extra); } catch { /* ignore */ }
           }
-          for (const e of extractNormalizedEmails(extra)) authoritative.add(e);
+          for (const e of extractAllNormalizedEmails(extra, true)) authoritative.add(e);
         }
       }
 
@@ -493,7 +495,34 @@ Deno.serve(async (req: Request) => {
           .select("id, email")
           .in("id", Array.from(customerIds));
         for (const cu of custRows || []) {
-          for (const e of extractNormalizedEmails(cu.email)) authoritative.add(e);
+          for (const e of extractAllNormalizedEmails(cu.email, true)) authoritative.add(e);
+        }
+      }
+
+      // Authorised intermediary / original inquiry sender linked to these inquiries
+      if (sourceEmailIds.size > 0) {
+        const { data: inboxRows } = await sbClient
+          .from("crm_email_inbox")
+          .select("id, from_email")
+          .in("id", Array.from(sourceEmailIds));
+        for (const ib of inboxRows || []) {
+          for (const e of extractAllNormalizedEmails(ib.from_email, false)) authoritative.add(e);
+        }
+      }
+
+      const { data: inquiryLinks } = await sbClient
+        .from("email_inquiry_links")
+        .select("gmail_message_id")
+        .in("inquiry_id", inquiryIdList)
+        .eq("link_type", "customer_inquiry");
+      const linkedMsgIds = Array.from(new Set((inquiryLinks || []).map((l: any) => l.gmail_message_id).filter(Boolean)));
+      if (linkedMsgIds.length > 0) {
+        const { data: linkedInboxRows } = await sbClient
+          .from("crm_email_inbox")
+          .select("from_email")
+          .in("message_id", linkedMsgIds);
+        for (const ib of linkedInboxRows || []) {
+          for (const e of extractAllNormalizedEmails(ib.from_email, false)) authoritative.add(e);
         }
       }
 

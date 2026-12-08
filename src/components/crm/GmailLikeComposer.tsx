@@ -62,8 +62,11 @@ import {
 } from '../../utils/emailSendAttempt';
 import {
   enqueuePostDeliveryLogging,
-  isCustomerDirectedQuotation,
 } from '../../services/crm/postDeliveryLoggingService';
+import {
+  evaluateInquiryQuotationAuthorization,
+  parseRecipientEmailList,
+} from '../../utils/quotationRecipientValidation';
 import { showToast } from '../ToastNotification';
 
 interface Inquiry {
@@ -312,6 +315,9 @@ export function GmailLikeComposer({ isOpen, onClose, onSentSuccess, inquiry, inq
     messages: Array<{ messageId: string; threadId: string; subject: string; to: string; date: string }>;
   }>({ loading: false, inspected: false, error: null, messages: [] });
   const [reconcilingAttempt, setReconcilingAttempt] = useState(false);
+  const [linkedSourceSendersByInquiryId, setLinkedSourceSendersByInquiryId] = useState<
+    Record<string, { email: string; name?: string | null }>
+  >({});
   const pendingLoggingContextRef = useRef<{
     userId: string;
     senderMailbox: string;
@@ -611,14 +617,88 @@ export function GmailLikeComposer({ isOpen, onClose, onSentSuccess, inquiry, inq
             .then(({ data }) => data || [], () => [])
         : Promise.resolve([] as any[]);
 
-      const [resolvedReply, customerDefaultCc, allThreadLinks] = await Promise.all([
+      const sourceSendersPromise: Promise<Record<string, { email: string; name?: string | null }>> =
+        mode === 'price' || mode === 'followup' || mode === 'coa'
+          ? (async () => {
+              const out: Record<string, { email: string; name?: string | null }> = {};
+              try {
+                const sourceEmailIds = Array.from(
+                  new Set(allInquiries.map(i => i.source_email_id).filter((id): id is string => Boolean(id)))
+                );
+                if (sourceEmailIds.length > 0) {
+                  const { data: inboxRows } = await supabase
+                    .from('crm_email_inbox')
+                    .select('id, from_email, from_name')
+                    .in('id', sourceEmailIds);
+                  const byInboxId = new Map<string, { email: string; name?: string | null }>();
+                  for (const row of inboxRows || []) {
+                    if (row.from_email) {
+                      byInboxId.set(row.id, { email: row.from_email, name: row.from_name || null });
+                    }
+                  }
+                  for (const inqItem of allInquiries) {
+                    if (inqItem.source_email_id && byInboxId.has(inqItem.source_email_id)) {
+                      out[inqItem.id] = byInboxId.get(inqItem.source_email_id)!;
+                    }
+                  }
+                }
+                const missingIds = allInquiries.filter(i => !out[i.id]).map(i => i.id);
+                if (missingIds.length > 0) {
+                  const { data: inqLinks } = await supabase
+                    .from('email_inquiry_links')
+                    .select('inquiry_id, gmail_message_id')
+                    .in('inquiry_id', missingIds)
+                    .eq('link_type', 'customer_inquiry');
+                  const msgIds = Array.from(
+                    new Set((inqLinks || []).map((l: any) => l.gmail_message_id).filter(Boolean))
+                  );
+                  if (msgIds.length > 0) {
+                    const { data: linkedInbox } = await supabase
+                      .from('crm_email_inbox')
+                      .select('message_id, from_email, from_name')
+                      .in('message_id', msgIds);
+                    const byMsgId = new Map<string, { email: string; name?: string | null }>();
+                    for (const row of linkedInbox || []) {
+                      if (row.message_id && row.from_email) {
+                        byMsgId.set(row.message_id, { email: row.from_email, name: row.from_name || null });
+                      }
+                    }
+                    for (const link of inqLinks || []) {
+                      if (!out[link.inquiry_id] && link.gmail_message_id && byMsgId.has(link.gmail_message_id)) {
+                        out[link.inquiry_id] = byMsgId.get(link.gmail_message_id)!;
+                      }
+                    }
+                  }
+                }
+              } catch {
+                // Non-fatal
+              }
+              return out;
+            })()
+          : Promise.resolve({});
+
+      const [resolvedReply, customerDefaultCc, allThreadLinks, resolvedSourceSenders] = await Promise.all([
         replyPromise,
         defaultCcPromise,
         multiLinksPromise,
+        sourceSendersPromise,
         optionsPromise,
         userPromise,
         docsPromise,
       ]);
+
+      if (!cancelled) {
+        if (resolvedReply?.sourceSenderEmail && !resolvedSourceSenders[inquiry.id]) {
+          resolvedSourceSenders[inquiry.id] = {
+            email: resolvedReply.sourceSenderEmail,
+            name: resolvedReply.sourceSenderName || null,
+          };
+        }
+        setLinkedSourceSendersByInquiryId(resolvedSourceSenders);
+        if (!resolvedReply?.found && !defaultTo && !inquiry.contact_email && resolvedSourceSenders[inquiry.id]?.email) {
+          setToEmail(resolvedSourceSenders[inquiry.id].email);
+        }
+      }
 
       if (cancelled) return;
       if (needsThreadLookup) setThreadResolving(false);
@@ -1094,14 +1174,19 @@ export function GmailLikeComposer({ isOpen, onClose, onSentSuccess, inquiry, inq
       const quotedInquiryIds = sendQuotedItems.map(i => i.id);
       const pendingInquiryIds = sendPendingItems.map(i => i.id);
 
-      const hasExternalCustomerRecipient = finalRecipientList.some(
-        addr => addr.includes('@') && !isInternalGroupEmail(addr)
-      );
+      const hasAuthorizedRecipient = sendQuotedItems.some((inqItem) => {
+        const linkedSender = linkedSourceSendersByInquiryId[inqItem.id];
+        return evaluateInquiryQuotationAuthorization(toList, {
+          ...inqItem,
+          source_email_from: linkedSender?.email || null,
+          source_email_from_name: linkedSender?.name || null,
+        }).authorized;
+      });
       let isRevisedQuoteSend = false;
       if (mode === 'price') {
-        if (!hasExternalCustomerRecipient) {
+        if (!hasAuthorizedRecipient) {
           const proceedInternal = window.confirm(
-            'Warning: All recipients appear to be internal/group addresses (no external customer email). Sending this email will NOT mark the customer quotation as sent. Continue anyway?'
+            'Warning: No recipient matches a verified customer contact or linked inquiry handler. Sending this email will NOT mark the customer quotation as sent. Continue anyway?'
           );
           if (!proceedInternal) {
             setSending(false);
@@ -1116,7 +1201,7 @@ export function GmailLikeComposer({ isOpen, onClose, onSentSuccess, inquiry, inq
         const alreadyQuotedOrLinked = (canonCheck || []).find(
           (r: any) => r.quote_status === 'sent' || Boolean(r.canonical_inquiry_id)
         );
-        if (alreadyQuotedOrLinked && hasExternalCustomerRecipient) {
+        if (alreadyQuotedOrLinked && hasAuthorizedRecipient) {
           const confirmRevision = window.confirm(
             `Inquiry ${alreadyQuotedOrLinked.inquiry_number} ${alreadyQuotedOrLinked.canonical_inquiry_id ? 'is linked to a canonical inquiry' : 'already has a sent customer quotation'}. Send as a Revised Quotation?`
           );
@@ -1290,11 +1375,25 @@ export function GmailLikeComposer({ isOpen, onClose, onSentSuccess, inquiry, inq
         pendingInquiryIds,
       };
 
+      const enrichedAllInquiries = allInquiries.map((inqItem) => {
+        const linkedSender = linkedSourceSendersByInquiryId[inqItem.id];
+        return {
+          ...inqItem,
+          source_email_from: linkedSender?.email || null,
+          source_email_from_name: linkedSender?.name || null,
+        };
+      });
+      const enrichedPrimaryInquiry = enrichedAllInquiries.find((i) => i.id === inquiry.id) || {
+        ...inquiry,
+        source_email_from: linkedSourceSendersByInquiryId[inquiry.id]?.email || null,
+        source_email_from_name: linkedSourceSendersByInquiryId[inquiry.id]?.name || null,
+      };
+
       const closeStart = performance.now();
       enqueuePostDeliveryLogging(confirmedDelivery, {
         mode,
-        primaryInquiry: inquiry,
-        allInquiries,
+        primaryInquiry: enrichedPrimaryInquiry,
+        allInquiries: enrichedAllInquiries,
         userId: user.id,
         senderMailbox,
         toList,
@@ -1351,7 +1450,18 @@ export function GmailLikeComposer({ isOpen, onClose, onSentSuccess, inquiry, inq
   ) => {
     const quoteSentAt = delivery.sentAt;
     const activityIds: string[] = delivery.activityId ? [delivery.activityId] : [];
+    const quotedSet = new Set(ctx.quotedInquiryIds || []);
     const pendingSet = new Set(ctx.pendingInquiryIds || []);
+    const isInquiryAuthorized = (inqItem: Inquiry): boolean => {
+      const linkedSender = linkedSourceSendersByInquiryId[inqItem.id];
+      return evaluateInquiryQuotationAuthorization(ctx.toList, {
+        ...inqItem,
+        source_email_from: linkedSender?.email || null,
+        source_email_from_name: linkedSender?.name || null,
+      }).authorized;
+    };
+    const isInquiryQuoted = (inqItem: Inquiry): boolean =>
+      !pendingSet.has(inqItem.id) && (quotedSet.size === 0 || quotedSet.has(inqItem.id));
 
     const steps = [
       {
@@ -1360,7 +1470,15 @@ export function GmailLikeComposer({ isOpen, onClose, onSentSuccess, inquiry, inq
           if (!delivery.messageId && !delivery.threadId) return;
           const targets = mode === 'india' || mode === 'price' || mode === 'followup' ? allInquiries : [inquiry];
           for (const inq of targets) {
-            const linkType = mode === 'india' ? 'india_rfq' : (mode === 'price' ? (pendingSet.has(inq.id) ? 'customer_inquiry' : 'customer_quote') : mode === 'followup' ? 'customer_quote' : 'generic');
+            const inqAuthorized = isInquiryAuthorized(inq);
+            const inqQuoted = isInquiryQuoted(inq);
+            const linkType = mode === 'india'
+              ? 'india_rfq'
+              : (mode === 'price'
+                  ? (inqAuthorized && inqQuoted ? 'customer_quote' : 'customer_inquiry')
+                  : mode === 'followup'
+                    ? 'customer_quote'
+                    : 'generic');
             const { data: existingLinks } = await supabase
               .from('email_inquiry_links')
               .select('id')
@@ -1625,9 +1743,14 @@ export function GmailLikeComposer({ isOpen, onClose, onSentSuccess, inquiry, inq
             seenParentIds.add(inq.id);
 
             const updateData: Record<string, unknown> = {};
-            const hasExternalRecipient = isCustomerDirectedQuotation(ctx.toList, allInquiries);
+            const hasExternalRecipient = evaluateInquiryQuotationAuthorization(ctx.toList, {
+              ...inq,
+              source_email_from: linkedSourceSendersByInquiryId[inq.id]?.email || null,
+              source_email_from_name: linkedSourceSendersByInquiryId[inq.id]?.name || null,
+            }).authorized;
+            const isQuotedItem = isInquiryQuoted(inq);
             if (mode === 'price') {
-              if (hasExternalRecipient && !isPendingInPrice) {
+              if (hasExternalRecipient && isQuotedItem && !isPendingInPrice) {
                 updateData.price_quoted = true;
                 updateData.price_quoted_date = new Date().toISOString().split('T')[0];
                 updateData.status = 'price_quoted';
@@ -1951,6 +2074,33 @@ export function GmailLikeComposer({ isOpen, onClose, onSentSuccess, inquiry, inq
                     Cannot send an empty quotation — at least one product must have an approved customer price.
                   </div>
                 )}
+                {(() => {
+                  const toAddrs = parseRecipientEmailList(toEmail);
+                  const primaryLinked = linkedSourceSendersByInquiryId[inquiry.id];
+                  const primaryAuth = evaluateInquiryQuotationAuthorization(toAddrs, {
+                    ...inquiry,
+                    source_email_from: primaryLinked?.email || null,
+                    source_email_from_name: primaryLinked?.name || null,
+                  });
+                  if (primaryAuth.authorized && primaryAuth.reason === 'linked_intermediary') {
+                    const handlerLabel = primaryLinked?.name
+                      ? `${primaryLinked.name} (${primaryAuth.matchedRecipients.join(', ')})`
+                      : primaryAuth.matchedRecipients.join(', ');
+                    return (
+                      <div className="px-2.5 py-1.5 rounded bg-blue-50 border border-blue-200 text-blue-900 text-[11px] font-medium">
+                        Replying to {handlerLabel} — handling contact for {inquiry.company_name}. Quoted products will be marked Quote Sent.
+                      </div>
+                    );
+                  }
+                  if (toAddrs.length > 0 && !primaryAuth.authorized) {
+                    return (
+                      <div className="px-2.5 py-1.5 rounded bg-amber-50 border border-amber-200 text-amber-900 text-[11px] font-medium">
+                        Recipient ({toAddrs.join(', ')}) is not a verified customer contact or linked inquiry handler — products will NOT be marked Quote Sent.
+                      </div>
+                    );
+                  }
+                  return null;
+                })()}
                 {(isMulti || pricePartition.pendingItems.length > 0) && (
                   <div className="flex flex-wrap gap-1.5 max-h-20 overflow-y-auto pt-0.5">
                     {allInquiries.map((inq) => {

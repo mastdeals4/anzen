@@ -67,7 +67,8 @@ export function isInternalGroupEmail(email: string): boolean {
 }
 
 export function classifyCustomerQuoteDelivery(
-  activities: OutboundEmailActivity[] | undefined
+  activities: OutboundEmailActivity[] | undefined,
+  authorizedIntermediaryEmails?: Set<string>
 ): 'confirmed' | 'internal_only' | 'none' {
   if (!activities || activities.length === 0) return 'none';
   const outbound = activities.filter(a => (a.email_type || 'sent').toLowerCase() === 'sent');
@@ -85,7 +86,13 @@ export function classifyCustomerQuoteDelivery(
       ...toEmailList(email.cc_email),
       ...toEmailList(email.bcc_email),
     ];
-    if (recipients.some(addr => addr.includes('@') && !isInternalGroupEmail(addr))) {
+    if (
+      recipients.some(
+        addr =>
+          addr.includes('@') &&
+          (!isInternalGroupEmail(addr) || Boolean(authorizedIntermediaryEmails?.has(addr)))
+      )
+    ) {
       return 'confirmed';
     }
   }

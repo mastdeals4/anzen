@@ -18,6 +18,10 @@ import { type CompanySnapshot, FALLBACK_COMPANY } from '../../types/company';
 import { sendPricingWorkflowEmail, type PricingEmailAttachment } from '../../services/pricingEmail';
 import { resolveInquiryReplyContext, type ReplyContextLookupReason } from '../../utils/resolveInquiryReplyContext';
 import { DEFAULT_COMPANY_SELF_EMAILS, mergeCustomerDefaultCc } from '../../utils/gmailReplyAll';
+import {
+  evaluateInquiryQuotationAuthorization,
+  parseRecipientEmailList,
+} from '../../utils/quotationRecipientValidation';
 import { loadCustomerDefaultCc, loadSenderDisplayNames } from '../../services/sourcingRecipients';
 import { getSignedUrlCached } from '../../utils/signedUrlCache';
 import { findBankedDocumentsForProductMake } from '../../services/crm/documentBankService';
@@ -148,6 +152,7 @@ export function KunalCustomerQuoteModal({ isOpen, onClose, inquiry, option, opti
   const [bccEmail, setBccEmail] = useState('');
   const [showCc, setShowCc] = useState(false);
   const [showBcc, setShowBcc] = useState(false);
+  const [linkedSourceSender, setLinkedSourceSender] = useState<{ email: string; name?: string | null } | null>(null);
   const [subject, setSubject] = useState('');
   const [body, setBody] = useState('');
   const [sending, setSending] = useState(false);
@@ -262,6 +267,12 @@ export function KunalCustomerQuoteModal({ isOpen, onClose, inquiry, option, opti
       ]);
 
       if (resolvedReply?.found) {
+        if (resolvedReply.sourceSenderEmail) {
+          setLinkedSourceSender({
+            email: resolvedReply.sourceSenderEmail,
+            name: resolvedReply.sourceSenderName || null,
+          });
+        }
         const finalTo = resolvedReply.to.length > 0 ? resolvedReply.to : parseRecipients(inquiry.contact_email || '');
         const mergedCc = mergeCustomerDefaultCc(finalTo, resolvedReply.cc, customerDefaultCc, [...DEFAULT_COMPANY_SELF_EMAILS]);
         if (resolvedReply.to.length > 0) setToEmail(resolvedReply.to.join(', '));
@@ -278,6 +289,20 @@ export function KunalCustomerQuoteModal({ isOpen, onClose, inquiry, option, opti
         setReplyLookupReason('found');
       } else {
         setReplyLookupReason(resolvedReply?.reason || 'not_found');
+        const effectiveSourceId = inquiry.source_email_id || inqResult.data?.source_email_id;
+        if (effectiveSourceId) {
+          const { data: ibRow } = await supabase
+            .from('crm_email_inbox')
+            .select('from_email, from_name')
+            .eq('id', effectiveSourceId)
+            .maybeSingle();
+          if (ibRow?.from_email) {
+            setLinkedSourceSender({ email: ibRow.from_email, name: ibRow.from_name || null });
+            if (!inquiry.contact_email) {
+              setToEmail(ibRow.from_email);
+            }
+          }
+        }
         if (customerDefaultCc.length > 0) {
           const manualTo = parseRecipients(inquiry.contact_email || '');
           const mergedManualCc = mergeCustomerDefaultCc(manualTo, [], customerDefaultCc, [...DEFAULT_COMPANY_SELF_EMAILS]);
@@ -361,14 +386,20 @@ export function KunalCustomerQuoteModal({ isOpen, onClose, inquiry, option, opti
         throw new Error(result.error || 'Failed to send quotation.');
       }
 
-      // Record threading + timeline (best-effort).
+      // Record threading + timeline + consistent quotation status only when recipient is authorised.
+      const recipientAuth = evaluateInquiryQuotationAuthorization(toList, {
+        ...inquiry,
+        source_email_from: linkedSourceSender?.email || null,
+        source_email_from_name: linkedSourceSender?.name || null,
+      });
+      const sentAt = new Date().toISOString();
       const { data: { user } } = await supabase.auth.getUser();
       if (user && (result.messageId || result.threadId)) {
         supabase.from('email_inquiry_links').insert({
           gmail_message_id: result.messageId,
           gmail_thread_id: result.threadId,
           inquiry_id: inquiry.id,
-          link_type: 'generic',
+          link_type: recipientAuth.authorized ? 'customer_quote' : 'customer_inquiry',
         }).then(() => {}, () => {});
         const candidateOptions = (options && options.length > 0)
           ? options.filter((o: any) => o.include_in_customer_quote !== false)
@@ -376,9 +407,13 @@ export function KunalCustomerQuoteModal({ isOpen, onClose, inquiry, option, opti
 
         supabase.from('crm_inquiry_timeline').insert({
           inquiry_id: inquiry.id,
-          event_type: 'quote_sent',
-          event_title: 'Customer quotation sent',
-          event_description: `Quotation sent to ${toList.join(', ')}${attachments.length ? ` with ${attachments.length} attachment(s)` : ''}`,
+          event_type: recipientAuth.authorized ? 'quote_sent' : 'email_sent',
+          event_title: recipientAuth.authorized
+            ? 'Customer quotation sent'
+            : 'Internal email sent (quotation not marked sent)',
+          event_description: recipientAuth.authorized
+            ? `Quotation sent to ${toList.join(', ')}${attachments.length ? ` with ${attachments.length} attachment(s)` : ''}`
+            : `Internal/non-customer email sent to ${toList.join(', ')}. Quotation remains not sent.`,
           performed_by: user.id,
           metadata: {
             pricing_option_ids: candidateOptions.map((o: any) => o.id).filter(Boolean),
@@ -386,10 +421,23 @@ export function KunalCustomerQuoteModal({ isOpen, onClose, inquiry, option, opti
           },
         }).then(() => {}, () => {});
 
-        supabase.from('crm_inquiries').update({
-          quote_status: 'sent',
-          updated_at: new Date().toISOString(),
-        }).eq('id', inquiry.id).then(() => {}, () => {});
+        if (recipientAuth.authorized) {
+          supabase.from('crm_inquiries').update({
+            quote_status: 'sent',
+            price_sent_at: sentAt,
+            quote_sent_at: sentAt,
+            price_quoted: true,
+            price_quoted_date: sentAt.split('T')[0],
+            status: 'price_quoted',
+            last_contact_date: sentAt,
+            updated_at: sentAt,
+          }).eq('id', inquiry.id).then(() => {}, () => {});
+        } else {
+          supabase.from('crm_inquiries').update({
+            last_contact_date: sentAt,
+            updated_at: sentAt,
+          }).eq('id', inquiry.id).then(() => {}, () => {});
+        }
       }
 
       showToast({ type: 'success', title: 'Quotation sent', message: `Sent to ${toList.join(', ')}.` });
@@ -422,6 +470,32 @@ export function KunalCustomerQuoteModal({ isOpen, onClose, inquiry, option, opti
                 : 'Original Gmail conversation could not be found. Sending as a new email (not threaded) — please verify To and CC recipients.'}
             </div>
           )}
+          {(() => {
+            const toAddrs = parseRecipientEmailList(toEmail);
+            const auth = evaluateInquiryQuotationAuthorization(toAddrs, {
+              ...inquiry,
+              source_email_from: linkedSourceSender?.email || null,
+              source_email_from_name: linkedSourceSender?.name || null,
+            });
+            if (auth.authorized && auth.reason === 'linked_intermediary') {
+              const handlerLabel = linkedSourceSender?.name
+                ? `${linkedSourceSender.name} (${auth.matchedRecipients.join(', ')})`
+                : auth.matchedRecipients.join(', ');
+              return (
+                <div className="px-3 py-2 rounded-lg bg-blue-50 border border-blue-200 text-xs text-blue-900 font-medium">
+                  Replying to {handlerLabel} — handling contact for {inquiry.company_name || 'this customer'}.
+                </div>
+              );
+            }
+            if (toAddrs.length > 0 && !auth.authorized) {
+              return (
+                <div className="px-3 py-2 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900 font-medium">
+                  Recipient ({toAddrs.join(', ')}) is not a verified customer contact or linked inquiry handler — sending will NOT mark this inquiry as Quote Sent.
+                </div>
+              );
+            }
+            return null;
+          })()}
           <SapRow>
             <FloatingField label="To" filled={!!toEmail} span={12}
               right={
