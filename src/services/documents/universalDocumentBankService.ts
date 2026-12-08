@@ -51,6 +51,130 @@ export const ALL_DOCUMENT_TYPES: UniversalDocumentType[] = [
   'OTHER',
 ];
 
+export type TechnicalBankSection =
+  | 'PRODUCT_COAS'
+  | 'MANUFACTURER_CERTS'
+  | 'PRODUCT_TECH_DOCS'
+  | 'BATCH_DOCS'
+  | 'PENDING_REVIEW';
+
+export const PRODUCT_COA_TYPES: UniversalDocumentType[] = ['COA'];
+export const MANUFACTURER_CERT_TYPES: UniversalDocumentType[] = [
+  'GMP',
+  'HALAL',
+  'DMF',
+  'MANUFACTURING LICENCE',
+];
+export const PRODUCT_TECH_DOC_TYPES: UniversalDocumentType[] = [
+  'MSDS',
+  'SPECIFICATION',
+  'TDS',
+  'PRODUCT CATALOGUE',
+  'OTHER TECHNICAL',
+];
+export const TECHNICAL_DOCUMENT_TYPES: UniversalDocumentType[] = [
+  ...PRODUCT_COA_TYPES,
+  ...MANUFACTURER_CERT_TYPES,
+  ...PRODUCT_TECH_DOC_TYPES,
+];
+export const TRANSACTION_DOCUMENT_TYPES: UniversalDocumentType[] = [
+  'PURCHASE ORDER',
+  'SALES INVOICE',
+  'EXPENSE RECEIPT',
+];
+
+export function isSupplierNotManufacturer(name?: string | null): boolean {
+  const s = (name || '').trim();
+  if (!s) return false;
+  return /(shubham|sonal gangawane|aanvi|devansh|logistics|accounts|supplier|^")/i.test(s);
+}
+
+export function isTechnicalDocument(doc: Pick<
+  UniversalDocumentRecord,
+  'document_type' | 'title' | 'original_file_name' | 'mime_type' | 'file_size' | 'storage_path'
+>): boolean {
+  const docType = String(doc.document_type || '').toUpperCase();
+  if (TRANSACTION_DOCUMENT_TYPES.includes(docType as UniversalDocumentType)) {
+    return false;
+  }
+  const fn = (doc.original_file_name || doc.title || '').toLowerCase();
+  const mime = (doc.mime_type || '').toLowerCase();
+  const size = Number(doc.file_size ?? 0);
+
+  // Exclude zero-byte test artifacts
+  if (size === 0 && (/test[-_]?coa/i.test(fn) || /^test\//i.test(doc.storage_path || ''))) {
+    return false;
+  }
+
+  // Exclude inline email signature/logo images
+  if (/^inline-|image\d*\.(png|jpe?g)|^1\.png$|\.png\.png$/i.test(fn) || (mime.startsWith('image/') && size > 0 && size < 20000)) {
+    return false;
+  }
+
+  // Exclude transaction/shipping/commercial paperwork even if tagged OTHER
+  if (/^po[\s_-]|\bbl\b|coo draft|certificate of origin|swb instruction|annex of hc|buyer docs|quotation\.pdf|data perusahaan|packing list|bill of lading|invoice/i.test(fn)) {
+    return false;
+  }
+
+  if (TECHNICAL_DOCUMENT_TYPES.includes(docType as UniversalDocumentType)) {
+    return true;
+  }
+
+  // OTHER is excluded by default unless it is a recognized technical declaration (e.g., Non-GMO)
+  if (docType === 'OTHER') {
+    return /non[\s_-]?gmo/i.test(fn);
+  }
+
+  return false;
+}
+
+export function deduplicateUniversalDocumentRows(rows: UniversalDocumentRecord[]): UniversalDocumentRecord[] {
+  const byStorage = new Map<string, UniversalDocumentRecord>();
+  const output: UniversalDocumentRecord[] = [];
+  for (const row of rows) {
+    const cleanProd =
+      row.product_name && row.product_name !== 'Chemical Item' ? row.product_name : null;
+    const cleanMfr =
+      row.manufacturer_name && !isSupplierNotManufacturer(row.manufacturer_name)
+        ? row.manufacturer_name
+        : row.make_name && !isSupplierNotManufacturer(row.make_name)
+          ? row.make_name
+          : null;
+    const normalized: UniversalDocumentRecord = {
+      ...row,
+      product_name: cleanProd,
+      make_name: cleanMfr,
+    };
+
+    const path = (row.storage_path || '').trim();
+    if (!path) {
+      output.push(normalized);
+      continue;
+    }
+    const key = `${row.storage_bucket || 'crm-documents'}::${path}`;
+    const existing = byStorage.get(key);
+    if (!existing) {
+      byStorage.set(key, normalized);
+      output.push(normalized);
+    } else {
+      // Merge product names & link counts if pre-migration duplicate masters exist in DB
+      if (cleanProd && existing.product_name && !existing.product_name.includes(cleanProd)) {
+        existing.product_name = `${existing.product_name}, ${cleanProd}`;
+      } else if (cleanProd && !existing.product_name) {
+        existing.product_name = cleanProd;
+      }
+      if (cleanMfr && !existing.make_name) {
+        existing.make_name = cleanMfr;
+      }
+      existing.link_count = Math.max(existing.link_count || 0, 1) + Math.max(normalized.link_count || 0, 1);
+      if (existing.lifecycle_status !== 'BANKED' && normalized.lifecycle_status === 'BANKED') {
+        existing.lifecycle_status = 'BANKED';
+      }
+    }
+  }
+  return output;
+}
+
 export interface UniversalDocumentRecord {
   id: string;
   title: string;
@@ -95,6 +219,10 @@ export interface UniversalDocumentRecord {
   version_count: number;
   link_count: number;
   is_expired: boolean;
+  manufacturer_name?: string | null;
+  supplier_name?: string | null;
+  source_gmail_message_id?: string | null;
+  source_email_subject?: string | null;
 }
 
 export interface UniversalDocumentVersion {
@@ -137,6 +265,8 @@ export interface UniversalDocumentLink {
 
 export interface UniversalDocumentFilters {
   searchQuery?: string;
+  section?: TechnicalBankSection;
+  technicalOnly?: boolean;
   lifecycleStatus?: UniversalLifecycleStatus | 'ALL';
   documentType?: UniversalDocumentType | 'ALL';
   productId?: string | null;
@@ -222,7 +352,37 @@ export async function getUniversalDocuments(
     throw error;
   }
 
-  let results = (data || []) as UniversalDocumentRecord[];
+  let results = deduplicateUniversalDocumentRows((data || []) as UniversalDocumentRecord[]);
+
+  if (filters.technicalOnly !== false) {
+    results = results.filter((doc) => isTechnicalDocument(doc));
+  }
+
+  if (filters.section === 'PRODUCT_COAS') {
+    results = results.filter(
+      (d) => d.lifecycle_status === 'BANKED' && PRODUCT_COA_TYPES.includes(d.document_type)
+    );
+  } else if (filters.section === 'MANUFACTURER_CERTS') {
+    results = results.filter(
+      (d) => d.lifecycle_status === 'BANKED' && MANUFACTURER_CERT_TYPES.includes(d.document_type)
+    );
+  } else if (filters.section === 'PRODUCT_TECH_DOCS') {
+    results = results.filter(
+      (d) => d.lifecycle_status === 'BANKED' && PRODUCT_TECH_DOC_TYPES.includes(d.document_type)
+    );
+  } else if (filters.section === 'BATCH_DOCS') {
+    results = results.filter(
+      (d) =>
+        d.lifecycle_status === 'BANKED' &&
+        (Boolean(d.primary_batch_id) ||
+          Boolean(d.batch_number?.trim()) ||
+          Boolean(d.linked_batch_number?.trim()))
+    );
+  } else if (filters.section === 'PENDING_REVIEW') {
+    results = results.filter(
+      (d) => d.lifecycle_status === 'TEMP' || d.lifecycle_status === 'REVIEWED'
+    );
+  }
 
   // Client-side text search across multiple joined text fields
   if (filters.searchQuery && filters.searchQuery.trim()) {
@@ -231,7 +391,9 @@ export async function getUniversalDocuments(
       const titleMatch = doc.title?.toLowerCase().includes(q);
       const fileMatch = doc.original_file_name?.toLowerCase().includes(q);
       const prodMatch = doc.product_name?.toLowerCase().includes(q);
-      const makeMatch = doc.make_name?.toLowerCase().includes(q);
+      const makeMatch =
+        doc.make_name?.toLowerCase().includes(q) ||
+        doc.manufacturer_name?.toLowerCase().includes(q);
       const batchMatch =
         doc.batch_number?.toLowerCase().includes(q) ||
         doc.linked_batch_number?.toLowerCase().includes(q);
@@ -253,15 +415,19 @@ export async function getUniversalDocuments(
 export async function getUniversalDocumentStats(): Promise<UniversalDocumentStats> {
   const { data, error } = await supabase
     .from('vw_universal_document_bank')
-    .select('lifecycle_status, is_expired');
+    .select('id, title, original_file_name, mime_type, file_size, document_type, lifecycle_status, is_expired, storage_bucket, storage_path');
 
   if (error) {
     console.error('[UniversalDocumentBank] Error fetching stats:', error);
     return { total: 0, banked: 0, reviewed: 0, temp: 0, archived: 0, expired: 0 };
   }
 
+  const techRows = deduplicateUniversalDocumentRows((data || []) as UniversalDocumentRecord[]).filter((d) =>
+    isTechnicalDocument(d)
+  );
+
   const stats: UniversalDocumentStats = {
-    total: data.length,
+    total: techRows.length,
     banked: 0,
     reviewed: 0,
     temp: 0,
@@ -269,7 +435,7 @@ export async function getUniversalDocumentStats(): Promise<UniversalDocumentStat
     expired: 0,
   };
 
-  for (const row of data) {
+  for (const row of techRows) {
     if (row.lifecycle_status === 'BANKED') stats.banked++;
     else if (row.lifecycle_status === 'REVIEWED') stats.reviewed++;
     else if (row.lifecycle_status === 'TEMP') stats.temp++;
@@ -376,44 +542,84 @@ export async function uploadUniversalDocument(params: {
   // 2. Check if identical content exists in universal_document_versions
   const existingFile = await findExistingFileBySha256(sha256);
 
-  let storageBucket = 'documents';
+  const storageBucket = 'documents';
   let storagePath = '';
   let fileUrl: string | null = null;
   let fileSize = params.file.size;
   let mimeType = params.file.type || 'application/octet-stream';
-  let reusedStorage = false;
+  const reusedStorage = false;
 
   if (existingFile) {
-    // REUSE existing physical storage object! Zero new storage bytes!
-    storageBucket = existingFile.storage_bucket;
-    storagePath = existingFile.storage_path;
-    fileUrl = existingFile.file_url;
-    fileSize = existingFile.file_size;
-    mimeType = existingFile.mime_type || mimeType;
-    reusedStorage = true;
-  } else {
-    // Brand new content: optimize and upload
-    const cleanFileName = params.file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-    storagePath = `${params.sourceModule || 'general'}/${Date.now()}_${cleanFileName}`;
-
-    const { error: uploadError, optimization } = await uploadOptimizedFile(
-      supabase,
-      storageBucket,
-      storagePath,
-      params.file
-    );
-
-    if (uploadError) {
-      console.error('[UniversalDocumentBank] Upload error:', uploadError);
-      throw uploadError;
+    // ONE PHYSICAL FILE -> ONE MASTER DOCUMENT -> MULTIPLE AUTHORISED LINKS
+    // Reuse existing master document & version and add the new link if not already present.
+    const documentId = existingFile.document_id;
+    const versionId = existingFile.id;
+    if (params.linkTo) {
+      const { data: existingLink } = await supabase
+        .from('universal_document_links')
+        .select('id')
+        .eq('document_id', documentId)
+        .eq('entity_type', params.linkTo.entityType)
+        .eq('entity_id', params.linkTo.entityId)
+        .maybeSingle();
+      if (!existingLink) {
+        await supabase.from('universal_document_links').insert({
+          document_id: documentId,
+          document_version_id: versionId,
+          entity_type: params.linkTo.entityType,
+          entity_id: params.linkTo.entityId,
+          product_id: params.productId || null,
+          product_source_id: params.productSourceId || null,
+          batch_id: params.batchId || null,
+          batch_number: params.batchNumber || null,
+          is_primary: false,
+          created_by: userId,
+        });
+      }
+    } else if (params.productId) {
+      const { data: existingLink } = await supabase
+        .from('universal_document_links')
+        .select('id')
+        .eq('document_id', documentId)
+        .eq('entity_type', 'product')
+        .eq('entity_id', params.productId)
+        .maybeSingle();
+      if (!existingLink) {
+        await supabase.from('universal_document_links').insert({
+          document_id: documentId,
+          document_version_id: versionId,
+          entity_type: 'product',
+          entity_id: params.productId,
+          product_id: params.productId,
+          product_source_id: params.productSourceId || null,
+          is_primary: false,
+          created_by: userId,
+        });
+      }
     }
-
-    fileSize = optimization?.optimizedSize ?? params.file.size;
-    mimeType = optimization?.mimeType ?? mimeType;
-
-    const { data: pubData } = supabase.storage.from(storageBucket).getPublicUrl(storagePath);
-    fileUrl = pubData?.publicUrl || null;
+    return { documentId, versionId, reusedStorage: true };
   }
+  // Brand new content: optimize and upload
+  const cleanFileName = params.file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+  storagePath = `${params.sourceModule || 'general'}/${Date.now()}_${cleanFileName}`;
+
+  const { error: uploadError, optimization } = await uploadOptimizedFile(
+    supabase,
+    storageBucket,
+    storagePath,
+    params.file
+  );
+
+  if (uploadError) {
+    console.error('[UniversalDocumentBank] Upload error:', uploadError);
+    throw uploadError;
+  }
+
+  fileSize = optimization?.optimizedSize ?? params.file.size;
+  mimeType = optimization?.mimeType ?? mimeType;
+
+  const { data: pubData } = supabase.storage.from(storageBucket).getPublicUrl(storagePath);
+  fileUrl = pubData?.publicUrl || null;
 
   // 3. Insert Logical Document Record
   const docTitle = params.title?.trim() || params.file.name;

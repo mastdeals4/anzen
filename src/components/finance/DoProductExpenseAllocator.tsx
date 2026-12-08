@@ -1,8 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, Search, AlertTriangle, CheckCircle2, Scale, Loader2 } from 'lucide-react';
+import { ChevronDown, ChevronRight, ChevronUp, Plus, Search, AlertTriangle, CheckCircle2, Scale, Loader2 } from 'lucide-react';
 import { supabase } from '../../lib/supabase';
 import {
   allocateExpenseByNormalizedWeight,
+  formatDoAllocationSummary,
   normalizeQtyToKg,
   updateLineAllocationValue,
   validateExpenseAllocations,
@@ -34,6 +35,8 @@ interface DoProductExpenseAllocatorProps {
   deliveryChallanId: string;
   allocations: DoProductAllocationLine[];
   allowPartialAllocation?: boolean;
+  collapsible?: boolean;
+  defaultExpanded?: boolean;
   onChange: (next: {
     deliveryChallanId: string;
     allocations: DoProductAllocationLine[];
@@ -92,8 +95,11 @@ export function DoProductExpenseAllocator({
   deliveryChallanId,
   allocations,
   allowPartialAllocation = false,
+  collapsible = false,
+  defaultExpanded = false,
   onChange,
 }: DoProductExpenseAllocatorProps) {
+  const [isPanelExpanded, setIsPanelExpanded] = useState(!collapsible || defaultExpanded);
   const [deliveryOrders, setDeliveryOrders] = useState<SelectableDeliveryOrder[]>([]);
   const [pinnedDos, setPinnedDos] = useState<SelectableDeliveryOrder[]>([]);
   const [loading, setLoading] = useState(false);
@@ -230,8 +236,9 @@ export function DoProductExpenseAllocator({
     }
   }, [fetchDoPage]);
 
-  // Initial load + debounced server-side search
+  // Initial load + debounced server-side search (only when expanded)
   useEffect(() => {
+    if (collapsible && !isPanelExpanded) return;
     if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
     searchTimerRef.current = setTimeout(() => {
       void searchDosServerSide(searchTerm);
@@ -239,7 +246,7 @@ export function DoProductExpenseAllocator({
     return () => {
       if (searchTimerRef.current) clearTimeout(searchTimerRef.current);
     };
-  }, [searchTerm, searchDosServerSide]);
+  }, [collapsible, isPanelExpanded, searchTerm, searchDosServerSide]);
 
   // Re-proportion automatically when expenseAmount changes if current lines are not manual
   useEffect(() => {
@@ -345,6 +352,63 @@ export function DoProductExpenseAllocator({
     Number(n || 0).toLocaleString('id-ID', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
   const currentLinkedDo = pinnedDos.find((d) => d.id === deliveryChallanId);
+  const summaryText = formatDoAllocationSummary(allocations);
+
+  if (collapsible && !isPanelExpanded) {
+    return (
+      <div
+        onClick={() => setIsPanelExpanded(true)}
+        role="button"
+        tabIndex={0}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            setIsPanelExpanded(true);
+          }
+        }}
+        className="my-1.5 px-2.5 py-2 bg-blue-50/50 hover:bg-blue-50 border border-blue-200 rounded-lg flex items-center justify-between gap-2 cursor-pointer transition"
+      >
+        <div className="flex items-center gap-2 flex-wrap min-w-0">
+          <Scale className="w-3.5 h-3.5 text-blue-700 shrink-0" />
+          <span className="text-[11px] font-bold text-blue-900 uppercase tracking-wide">
+            Multi-DO / Multi-Product Allocation
+          </span>
+          <span className={`text-[11px] font-medium px-1.5 py-0.5 rounded ${
+            allocations.length > 0
+              ? 'bg-blue-100 text-blue-800'
+              : 'bg-white text-slate-600 border border-slate-200'
+          }`}>
+            {summaryText}
+          </span>
+          {allocations.length > 0 && (
+            <span className="text-[11px] font-mono text-slate-700">
+              · Rp {fmtIdr(validation.allocatedTotal)}
+            </span>
+          )}
+        </div>
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            setIsPanelExpanded(true);
+          }}
+          className="h-7 px-2.5 inline-flex items-center gap-1 text-[11px] font-medium bg-white border border-blue-300 text-blue-700 hover:bg-blue-100 rounded shadow-xs shrink-0 transition"
+        >
+          {allocations.length === 0 ? (
+            <>
+              <Plus className="w-3 h-3" />
+              Add Allocation
+            </>
+          ) : (
+            <>
+              <ChevronDown className="w-3.5 h-3.5" />
+              Expand
+            </>
+          )}
+        </button>
+      </div>
+    );
+  }
 
   return (
     <div className="my-1.5 p-2 bg-blue-50/50 border border-blue-200 rounded-lg space-y-1.5">
@@ -355,7 +419,7 @@ export function DoProductExpenseAllocator({
             Multi-DO / Multi-Product Allocation
           </span>
           <span className="text-[11px] text-blue-700">
-            ({allocations.length} line{allocations.length === 1 ? '' : 's'})
+            ({summaryText})
           </span>
           {currentLinkedDo && (
             <span className="text-[10px] font-mono px-1.5 py-0.5 bg-white border border-blue-200 text-blue-800 rounded">
@@ -364,15 +428,27 @@ export function DoProductExpenseAllocator({
           )}
         </div>
 
-        {allocations.length > 0 && (
-          <button
-            type="button"
-            onClick={handleAutoSplitByWeight}
-            className="h-7 px-2 text-[11px] bg-white border border-blue-300 text-blue-700 hover:bg-blue-100 rounded shadow-xs font-medium transition"
-          >
-            Auto-Split by Weight (kg)
-          </button>
-        )}
+        <div className="flex items-center gap-1.5">
+          {allocations.length > 0 && (
+            <button
+              type="button"
+              onClick={handleAutoSplitByWeight}
+              className="h-7 px-2 text-[11px] bg-white border border-blue-300 text-blue-700 hover:bg-blue-100 rounded shadow-xs font-medium transition"
+            >
+              Auto-Split by Weight (kg)
+            </button>
+          )}
+          {collapsible && (
+            <button
+              type="button"
+              onClick={() => setIsPanelExpanded(false)}
+              className="h-7 px-2 inline-flex items-center gap-1 text-[11px] bg-white border border-slate-300 text-slate-700 hover:bg-slate-100 rounded shadow-xs font-medium transition"
+            >
+              <ChevronUp className="w-3.5 h-3.5" />
+              Collapse
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Searchable DO / Product Selector (Server-side across ALL historical DOs) */}

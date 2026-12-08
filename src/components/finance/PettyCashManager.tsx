@@ -28,7 +28,11 @@ import { getPostedJournalsForExport, writeReconciliationWorkbook, type Reconcili
 import { ExpenseCategorySelect, groupExpenseCategories } from './ExpenseCategorySelect';
 import { useErpSyncListener, emitErpSync } from '../../utils/erpSyncBus';
 import { DoProductExpenseAllocator } from './DoProductExpenseAllocator';
-import { validateExpenseAllocations, type DoProductAllocationLine } from '../../utils/expenseAllocation';
+import {
+  shouldShowPettyCashDoAllocation,
+  validateExpenseAllocations,
+  type DoProductAllocationLine,
+} from '../../utils/expenseAllocation';
 import { uploadOptimizedFile } from '../../services/storage/uploadOptimizationService';
 
 interface PettyCashDocument {
@@ -1798,17 +1802,27 @@ export function PettyCashManager({ canManage, onNavigateToFundTransfer, initialV
                 </FloatingField>
               </SapRow>
 
-              <DoProductExpenseAllocator
-                expenseAmount={Number(formData.amount || 0)}
-                currency="IDR"
-                deliveryChallanId={formData.delivery_challan_id}
-                allocations={doAllocations}
-                allowPartialAllocation={true}
-                onChange={({ deliveryChallanId, allocations }) => {
-                  setFormData((prev) => ({ ...prev, delivery_challan_id: deliveryChallanId }));
-                  setDoAllocations(allocations);
-                }}
-              />
+              {shouldShowPettyCashDoAllocation({
+                transactionType: formData.transaction_type,
+                categoryType: selectedCategory?.type,
+                existingAllocationsCount: doAllocations.length,
+                deliveryChallanId: formData.delivery_challan_id,
+              }) && (
+                <DoProductExpenseAllocator
+                  key={editingTransaction?.id || 'new-petty-cash'}
+                  expenseAmount={Number(formData.amount || 0)}
+                  currency="IDR"
+                  deliveryChallanId={formData.delivery_challan_id}
+                  allocations={doAllocations}
+                  allowPartialAllocation={true}
+                  collapsible={true}
+                  defaultExpanded={false}
+                  onChange={({ deliveryChallanId, allocations }) => {
+                    setFormData((prev) => ({ ...prev, delivery_challan_id: deliveryChallanId }));
+                    setDoAllocations(allocations);
+                  }}
+                />
+              )}
 
               <SapRow>
                 <FloatingField label="Paid To" span={6} filled={!!formData.paid_to}>

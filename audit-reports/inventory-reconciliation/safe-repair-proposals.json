@@ -1,0 +1,31 @@
+{
+  "generated_at": "2026-11-26T09:51:11.347Z",
+  "read_only": true,
+  "proposals": [
+    {
+      "batch_id": "f767785c-1d74-4b03-b7be-1e6cd6b8282f",
+      "batch_number": "DX/L/25/0048",
+      "product_name": "Dextromethorphan Hydrobromide USP",
+      "current_batch_quantity": 0,
+      "canonical_document_expected_quantity": 0,
+      "action": "MARK_DUPLICATE_MOVEMENT_SUPERSEDED",
+      "target_table": "inventory_transactions",
+      "target_ids": [
+        "fe8e1508-f709-47c5-aa28-d99b5f8e5dca"
+      ],
+      "retained_movement_id": "8e087eb8-f4f7-44e8-8f97-b0393f09a07c",
+      "source_document_type": "delivery_challan_item",
+      "source_document_id": "baadf206-f75f-4109-89e3-2a20f836351f",
+      "source_document_quantity": 30,
+      "stock_update_required": false,
+      "proposal_only": true,
+      "preconditions": [
+        "batch current_stock remains 0",
+        "canonical document expectation remains 0",
+        "approved Delivery Challan item baadf206-f75f-4109-89e3-2a20f836351f remains quantity 30",
+        "retained movement 8e087eb8-f4f7-44e8-8f97-b0393f09a07c remains the sole effective DC movement for this item"
+      ],
+      "rationale": "The approved DC document and current batch balance are correct. Only duplicate audit rows should be marked superseded; batch quantity and source documents must not change."
+    }
+  ]
+}

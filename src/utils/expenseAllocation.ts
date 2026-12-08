@@ -232,3 +232,36 @@ export function computeInvoiceLineExpenseFromDoAllocation(params: {
   if (deliveredQty <= 0 || invoicedQty <= 0 || allocatedAmount <= 0) return 0;
   return round2((allocatedAmount / deliveredQty) * invoicedQty);
 }
+
+/**
+ * Determines whether the Multi-DO / Multi-Product Allocation section should be
+ * shown in Petty Cash. Only sales-type expenses (or existing transactions that
+ * already carry DO allocations / delivery_challan_id) are eligible.
+ */
+export function shouldShowPettyCashDoAllocation(params: {
+  transactionType: string;
+  categoryType?: string | null;
+  existingAllocationsCount?: number;
+  deliveryChallanId?: string | null;
+}): boolean {
+  if (params.transactionType !== 'expense') return false;
+  if (params.categoryType === 'sales') return true;
+  if ((params.existingAllocationsCount || 0) > 0) return true;
+  if (params.deliveryChallanId) return true;
+  return false;
+}
+
+/**
+ * Formats a compact summary string for collapsed Multi-DO allocation headers.
+ */
+export function formatDoAllocationSummary(
+  allocations: Array<{ delivery_challan_id?: string | null }>
+): string {
+  if (!Array.isArray(allocations) || allocations.length === 0) {
+    return '0 allocations';
+  }
+  const uniqueDoCount = new Set(
+    allocations.map((a) => a.delivery_challan_id).filter(Boolean)
+  ).size;
+  return `${uniqueDoCount} DO${uniqueDoCount === 1 ? '' : 's'} · ${allocations.length} product line${allocations.length === 1 ? '' : 's'}`;
+}

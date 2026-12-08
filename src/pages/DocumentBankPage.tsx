@@ -16,7 +16,7 @@ export const DocumentBankPage: React.FC = () => {
               Universal Document Bank
             </h1>
             <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
-              One central document registry for Products, Batches, CRM, Pricing, Sourcing, and Orders
+              Central technical-document library organized by Product → Manufacturer / Company → Documents
             </p>
           </div>
         </div>

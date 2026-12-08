@@ -26,11 +26,12 @@ import {
   UniversalDocumentRecord,
   UniversalDocumentFilters,
   UniversalDocumentStats,
-  UniversalLifecycleStatus,
   UniversalDocumentType,
-  ALL_DOCUMENT_TYPES,
+  TechnicalBankSection,
+  TECHNICAL_DOCUMENT_TYPES,
   getUniversalDocuments,
   getUniversalDocumentStats,
+  updateUniversalDocumentLifecycle,
   resolveDocumentViewUrl,
   safeArchiveOrDeleteDocument,
 } from '../../services/documents/universalDocumentBankService.ts';
@@ -57,12 +58,13 @@ export const UniversalDocumentBankTable: React.FC = () => {
   });
   const [loading, setLoading] = useState(false);
 
-  // Filters state
+  // Filters state (default to Approved Technical Library -> Product COAs, never ALL statuses/types)
   const [searchQuery, setSearchQuery] = useState('');
-  const [activeTab, setActiveTab] = useState<'ALL' | 'BANKED' | 'REVIEWED' | 'TEMP' | 'EXPIRED' | 'ARCHIVED'>('ALL');
+  const [activeSection, setActiveSection] = useState<TechnicalBankSection>('PRODUCT_COAS');
   const [selectedDocType, setSelectedDocType] = useState<UniversalDocumentType | 'ALL'>('ALL');
   const [selectedProductId, setSelectedProductId] = useState<string>('ALL');
   const [selectedModule, setSelectedModule] = useState<string>('ALL');
+  const [approvingId, setApprovingId] = useState<string | null>(null);
 
   // Master options
   const [products, setProducts] = useState<ProductOption[]>([]);
@@ -89,16 +91,12 @@ export const UniversalDocumentBankTable: React.FC = () => {
 
       const filters: UniversalDocumentFilters = {
         searchQuery: searchQuery.trim() || undefined,
+        section: activeSection,
+        technicalOnly: true,
         documentType: selectedDocType !== 'ALL' ? selectedDocType : undefined,
         productId: selectedProductId !== 'ALL' ? selectedProductId : undefined,
         sourceModule: selectedModule !== 'ALL' ? selectedModule : undefined,
       };
-
-      if (activeTab === 'EXPIRED') {
-        filters.isExpired = true;
-      } else if (activeTab !== 'ALL') {
-        filters.lifecycleStatus = activeTab;
-      }
 
       const [docs, s] = await Promise.all([
         getUniversalDocuments(filters),
@@ -116,7 +114,7 @@ export const UniversalDocumentBankTable: React.FC = () => {
 
   useEffect(() => {
     loadData();
-  }, [activeTab, selectedDocType, selectedProductId, selectedModule]);
+  }, [activeSection, selectedDocType, selectedProductId, selectedModule]);
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -125,10 +123,22 @@ export const UniversalDocumentBankTable: React.FC = () => {
 
   const handleResetFilters = () => {
     setSearchQuery('');
-    setActiveTab('ALL');
+    setActiveSection('PRODUCT_COAS');
     setSelectedDocType('ALL');
     setSelectedProductId('ALL');
     setSelectedModule('ALL');
+  };
+
+  const handleApproveAsBanked = async (doc: UniversalDocumentRecord) => {
+    setApprovingId(doc.id);
+    try {
+      await updateUniversalDocumentLifecycle(doc.id, 'BANKED');
+      await loadData();
+    } catch (err: any) {
+      alert(`Approve failed: ${err.message}`);
+    } finally {
+      setApprovingId(null);
+    }
   };
 
   const handleDownload = async (doc: UniversalDocumentRecord) => {
@@ -164,90 +174,55 @@ export const UniversalDocumentBankTable: React.FC = () => {
 
   return (
     <div className="space-y-4">
-      {/* 1. KPI Counter Cards */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-        <div
-          onClick={() => setActiveTab('ALL')}
-          className={`p-3 rounded-xl border transition cursor-pointer ${
-            activeTab === 'ALL'
-              ? 'bg-blue-50/80 border-blue-400 shadow-xs'
-              : 'bg-white border-slate-200 hover:border-slate-300'
-          }`}
-        >
-          <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block">
-            All Documents
-          </span>
-          <span className="text-xl font-black text-slate-900">{stats.total}</span>
+      {/* 1. Approved Technical Library Sections & Pending Review Queue */}
+      <div className="flex flex-wrap items-center justify-between gap-2 bg-white border border-slate-200 rounded-2xl p-2 shadow-xs">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {(
+            [
+              { id: 'PRODUCT_COAS', label: 'Product COAs' },
+              { id: 'MANUFACTURER_CERTS', label: 'Manufacturer Certificates' },
+              { id: 'PRODUCT_TECH_DOCS', label: 'Product Technical Documents' },
+              { id: 'BATCH_DOCS', label: 'Batch Documents' },
+              {
+                id: 'PENDING_REVIEW',
+                label: `Pending Review${stats.temp + stats.reviewed > 0 ? ` (${stats.temp + stats.reviewed})` : ''}`,
+              },
+            ] as Array<{ id: TechnicalBankSection; label: string }>
+          ).map(tab => {
+            const isActive = activeSection === tab.id;
+            const isPending = tab.id === 'PENDING_REVIEW';
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveSection(tab.id)}
+                className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition cursor-pointer ${
+                  isActive
+                    ? isPending
+                      ? 'bg-amber-600 text-white shadow-xs'
+                      : 'bg-blue-600 text-white shadow-xs'
+                    : isPending
+                      ? 'bg-amber-50 text-amber-800 border border-amber-200 hover:bg-amber-100'
+                      : 'text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                {tab.label}
+              </button>
+            );
+          })}
         </div>
-
-        <div
-          onClick={() => setActiveTab('BANKED')}
-          className={`p-3 rounded-xl border transition cursor-pointer ${
-            activeTab === 'BANKED'
-              ? 'bg-emerald-50/80 border-emerald-400 shadow-xs'
-              : 'bg-white border-slate-200 hover:border-slate-300'
-          }`}
-        >
-          <span className="text-[10px] font-bold text-emerald-600 uppercase tracking-wider block flex items-center gap-1">
-            <CheckCircle className="w-3 h-3" /> Banked Library
+        <div className="flex items-center gap-3 px-2 text-[11px] text-slate-500">
+          <span className="inline-flex items-center gap-1 text-emerald-700 font-semibold">
+            <CheckCircle className="w-3.5 h-3.5" /> {stats.banked} Banked
           </span>
-          <span className="text-xl font-black text-emerald-700">{stats.banked}</span>
-        </div>
-
-        <div
-          onClick={() => setActiveTab('REVIEWED')}
-          className={`p-3 rounded-xl border transition cursor-pointer ${
-            activeTab === 'REVIEWED'
-              ? 'bg-purple-50/80 border-purple-400 shadow-xs'
-              : 'bg-white border-slate-200 hover:border-slate-300'
-          }`}
-        >
-          <span className="text-[10px] font-bold text-purple-600 uppercase tracking-wider block flex items-center gap-1">
-            <Clock className="w-3 h-3" /> Reviewed
+          <span className="inline-flex items-center gap-1 text-amber-700 font-semibold">
+            <Clock className="w-3.5 h-3.5" /> {stats.temp + stats.reviewed} Pending
           </span>
-          <span className="text-xl font-black text-purple-700">{stats.reviewed}</span>
-        </div>
-
-        <div
-          onClick={() => setActiveTab('TEMP')}
-          className={`p-3 rounded-xl border transition cursor-pointer ${
-            activeTab === 'TEMP'
-              ? 'bg-amber-50/80 border-amber-400 shadow-xs'
-              : 'bg-white border-slate-200 hover:border-slate-300'
-          }`}
-        >
-          <span className="text-[10px] font-bold text-amber-600 uppercase tracking-wider block flex items-center gap-1">
-            <AlertTriangle className="w-3 h-3" /> Temporary Inbox
-          </span>
-          <span className="text-xl font-black text-amber-700">{stats.temp}</span>
-        </div>
-
-        <div
-          onClick={() => setActiveTab('EXPIRED')}
-          className={`p-3 rounded-xl border transition cursor-pointer ${
-            activeTab === 'EXPIRED'
-              ? 'bg-red-50/80 border-red-400 shadow-xs'
-              : 'bg-white border-slate-200 hover:border-slate-300'
-          }`}
-        >
-          <span className="text-[10px] font-bold text-red-600 uppercase tracking-wider block flex items-center gap-1">
-            <ShieldAlert className="w-3 h-3" /> Expired / Past Date
-          </span>
-          <span className="text-xl font-black text-red-700">{stats.expired}</span>
-        </div>
-
-        <div
-          onClick={() => setActiveTab('ARCHIVED')}
-          className={`p-3 rounded-xl border transition cursor-pointer ${
-            activeTab === 'ARCHIVED'
-              ? 'bg-slate-100 border-slate-400 shadow-xs'
-              : 'bg-white border-slate-200 hover:border-slate-300'
-          }`}
-        >
-          <span className="text-[10px] font-bold text-slate-500 uppercase tracking-wider block flex items-center gap-1">
-            <Archive className="w-3 h-3" /> Archived
-          </span>
-          <span className="text-xl font-black text-slate-700">{stats.archived}</span>
+          {stats.expired > 0 && (
+            <span className="inline-flex items-center gap-1 text-red-600 font-semibold">
+              <ShieldAlert className="w-3.5 h-3.5" /> {stats.expired} Expired
+            </span>
+          )}
         </div>
       </div>
 
@@ -307,14 +282,14 @@ export const UniversalDocumentBankTable: React.FC = () => {
             ))}
           </select>
 
-          {/* Document Type Filter */}
+          {/* Document Type Filter (Technical types only) */}
           <select
             value={selectedDocType}
             onChange={e => setSelectedDocType(e.target.value as any)}
             className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-lg text-slate-800 text-xs focus:outline-none focus:ring-1 focus:ring-blue-500"
           >
-            <option value="ALL">All Document Types</option>
-            {ALL_DOCUMENT_TYPES.map(t => (
+            <option value="ALL">All Technical Types</option>
+            {TECHNICAL_DOCUMENT_TYPES.map(t => (
               <option key={t} value={t}>
                 {t}
               </option>
@@ -331,12 +306,9 @@ export const UniversalDocumentBankTable: React.FC = () => {
             <option value="products">Products Master</option>
             <option value="batches">Batches & COA</option>
             <option value="crm">CRM & Sourcing</option>
-            <option value="purchase">Purchases</option>
-            <option value="sales">Sales</option>
-            <option value="finance">Finance</option>
           </select>
 
-          {(searchQuery || selectedDocType !== 'ALL' || selectedProductId !== 'ALL' || selectedModule !== 'ALL' || activeTab !== 'ALL') && (
+          {(searchQuery || selectedDocType !== 'ALL' || selectedProductId !== 'ALL' || selectedModule !== 'ALL' || activeSection !== 'PRODUCT_COAS') && (
             <button
               type="button"
               onClick={handleResetFilters}
@@ -354,21 +326,23 @@ export const UniversalDocumentBankTable: React.FC = () => {
           <table className="w-full text-left text-xs text-slate-600">
             <thead className="bg-slate-50/80 border-b border-slate-200 text-[11px] font-bold text-slate-700 uppercase tracking-wider">
               <tr>
-                <th className="py-3 px-4">Document Title & File</th>
-                <th className="py-3 px-4">Product / Make / Spec</th>
-                <th className="py-3 px-3">Batch Number</th>
-                <th className="py-3 px-3">Type</th>
-                <th className="py-3 px-3">Lifecycle</th>
-                <th className="py-3 px-3">Valid Until</th>
-                <th className="py-3 px-3 text-center">Version</th>
-                <th className="py-3 px-3 text-center">Links</th>
-                <th className="py-3 px-4 text-right">Actions</th>
+                <th className="py-2.5 px-3">Document</th>
+                <th className="py-2.5 px-3">Product</th>
+                <th className="py-2.5 px-3">Manufacturer / Company</th>
+                <th className="py-2.5 px-3">Grade / Specification</th>
+                <th className="py-2.5 px-3">Document Type</th>
+                <th className="py-2.5 px-3">Batch</th>
+                <th className="py-2.5 px-3">Document Date</th>
+                <th className="py-2.5 px-3">Valid Until</th>
+                <th className="py-2.5 px-3 text-center">Version</th>
+                <th className="py-2.5 px-3 text-center">Links</th>
+                <th className="py-2.5 px-3 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
               {loading && documents.length === 0 && (
                 <tr>
-                  <td colSpan={9} className="py-12 text-center text-slate-400">
+                  <td colSpan={11} className="py-12 text-center text-slate-400">
                     <div className="flex flex-col items-center justify-center gap-2">
                       <Loader2 className="w-6 h-6 animate-spin text-blue-600" />
                       <span>Loading documents from Universal Bank...</span>
@@ -379,7 +353,7 @@ export const UniversalDocumentBankTable: React.FC = () => {
 
               {!loading && documents.length === 0 && (
                 <tr>
-                  <td colSpan={9} className="py-12 text-center text-slate-500">
+                  <td colSpan={11} className="py-12 text-center text-slate-500">
                     <FileText className="w-8 h-8 text-slate-300 mx-auto mb-2" />
                     <p className="font-semibold text-slate-700">No documents found matching filters</p>
                     <p className="text-[11px] text-slate-400">
@@ -391,14 +365,12 @@ export const UniversalDocumentBankTable: React.FC = () => {
 
               {documents.map(doc => {
                 const isBanked = doc.lifecycle_status === 'BANKED';
-                const isReviewed = doc.lifecycle_status === 'REVIEWED';
-                const isTemp = doc.lifecycle_status === 'TEMP';
                 const isArchived = doc.lifecycle_status === 'ARCHIVED';
 
                 return (
                   <tr key={doc.id} className="hover:bg-slate-50/70 transition">
-                    {/* Title & File */}
-                    <td className="py-3 px-4 max-w-xs">
+                    {/* Document */}
+                    <td className="py-2 px-3 max-w-[240px]">
                       <div className="font-bold text-slate-900 truncate" title={doc.title}>
                         {doc.title}
                       </div>
@@ -407,34 +379,57 @@ export const UniversalDocumentBankTable: React.FC = () => {
                       </div>
                     </td>
 
-                    {/* Product / Make / Spec */}
-                    <td className="py-3 px-4">
+                    {/* Product */}
+                    <td className="py-2 px-3">
                       {doc.product_name ? (
                         <div className="flex items-center gap-1 font-semibold text-slate-800">
                           <Package className="w-3.5 h-3.5 text-blue-600 shrink-0" />
-                          <span className="truncate max-w-[180px]">{doc.product_name}</span>
+                          <span className="truncate max-w-[170px]" title={doc.product_name}>{doc.product_name}</span>
                         </div>
                       ) : (
-                        <span className="text-slate-400 italic">Unassigned</span>
+                        <span className="text-slate-400 italic">Pending link</span>
                       )}
-
-                      <div className="text-[11px] text-slate-500 flex items-center gap-2 mt-0.5 flex-wrap">
-                        {doc.make_name && (
-                          <span className="flex items-center gap-1">
-                            <Building className="w-3 h-3 text-indigo-500 shrink-0" />
-                            {doc.make_name}
-                          </span>
-                        )}
-                        {doc.specification && (
-                          <span className="px-1.5 py-0.2 bg-slate-100 rounded text-slate-700 font-medium">
-                            {doc.specification}
-                          </span>
-                        )}
-                      </div>
                     </td>
 
-                    {/* Batch Number */}
-                    <td className="py-3 px-3">
+                    {/* Manufacturer / Company */}
+                    <td className="py-2 px-3">
+                      {doc.make_name ? (
+                        <div>
+                          <div className="flex items-center gap-1 font-medium text-slate-800">
+                            <Building className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                            <span className="truncate max-w-[160px]">{doc.make_name}</span>
+                          </div>
+                          {doc.supplier_name && doc.supplier_name !== doc.make_name && (
+                            <div className="text-[10px] text-slate-400 truncate max-w-[160px]">
+                              Supplier: {doc.supplier_name}
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <span className="text-slate-400">—</span>
+                      )}
+                    </td>
+
+                    {/* Grade / Specification */}
+                    <td className="py-2 px-3">
+                      {doc.specification ? (
+                        <span className="px-1.5 py-0.5 bg-slate-100 rounded text-slate-700 font-medium text-[11px]">
+                          {doc.specification}
+                        </span>
+                      ) : (
+                        <span className="text-slate-300">—</span>
+                      )}
+                    </td>
+
+                    {/* Document Type */}
+                    <td className="py-2 px-3">
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-blue-100 text-blue-800 uppercase">
+                        {doc.document_type}
+                      </span>
+                    </td>
+
+                    {/* Batch */}
+                    <td className="py-2 px-3">
                       {(doc.batch_number || doc.linked_batch_number) ? (
                         <span className="font-mono text-[11px] font-bold text-amber-800 bg-amber-50 px-2 py-0.5 rounded border border-amber-200">
                           {doc.batch_number || doc.linked_batch_number}
@@ -444,39 +439,13 @@ export const UniversalDocumentBankTable: React.FC = () => {
                       )}
                     </td>
 
-                    {/* Type */}
-                    <td className="py-3 px-3">
-                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-blue-100 text-blue-800 uppercase">
-                        {doc.document_type}
-                      </span>
-                    </td>
-
-                    {/* Lifecycle */}
-                    <td className="py-3 px-3">
-                      {isBanked && (
-                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 flex items-center gap-1 w-max">
-                          <CheckCircle className="w-3 h-3 text-emerald-600" /> Banked
-                        </span>
-                      )}
-                      {isReviewed && (
-                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-purple-100 text-purple-800 flex items-center gap-1 w-max">
-                          <Clock className="w-3 h-3 text-purple-600" /> Reviewed
-                        </span>
-                      )}
-                      {isTemp && (
-                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 flex items-center gap-1 w-max">
-                          <AlertTriangle className="w-3 h-3 text-amber-600" /> Temporary
-                        </span>
-                      )}
-                      {isArchived && (
-                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-slate-200 text-slate-700 flex items-center gap-1 w-max">
-                          <Archive className="w-3 h-3 text-slate-500" /> Archived
-                        </span>
-                      )}
+                    {/* Document Date */}
+                    <td className="py-2 px-3 whitespace-nowrap text-[11px] text-slate-600">
+                      {doc.document_date || <span className="text-slate-300">—</span>}
                     </td>
 
                     {/* Valid Until / Expiry */}
-                    <td className="py-3 px-3 whitespace-nowrap">
+                    <td className="py-2 px-3 whitespace-nowrap">
                       {doc.valid_until ? (
                         <div
                           className={`flex items-center gap-1 text-[11px] ${
@@ -523,8 +492,19 @@ export const UniversalDocumentBankTable: React.FC = () => {
                     </td>
 
                     {/* Actions */}
-                    <td className="py-3 px-4 text-right">
+                    <td className="py-2 px-3 text-right">
                       <div className="flex items-center justify-end gap-1">
+                        {!isBanked && !isArchived && (
+                          <button
+                            type="button"
+                            disabled={approvingId === doc.id}
+                            onClick={() => void handleApproveAsBanked(doc)}
+                            className="px-2 py-1 text-[10px] font-bold bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg transition disabled:opacity-50"
+                            title="Approve as Banked"
+                          >
+                            {approvingId === doc.id ? 'Approving...' : 'Approve as Banked'}
+                          </button>
+                        )}
                         {/* Instant centered modal preview */}
                         <button
                           type="button"
