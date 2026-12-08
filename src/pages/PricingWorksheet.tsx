@@ -1172,15 +1172,24 @@ export function PricingWorksheet() {
         const offeredMake = selectedOpt?.offered_make || selectedOpt?.supplier || inq.supplier_name || '';
         const supplierName = selectedOpt?.supplier || '';
 
-        // REQUIREMENT #2: Load existing saved customer quote correctly.
-        // First resolve actual saved customer quote from selected pricing option selling_price.
-        // BUT if no usable selected option selling_price, use crm_inquiries.offered_price when populated.
-        const actualQuotedPrice: number | null =
+        // Resolve committed parent CRM quote separately from draft option selling_price.
+        // Never treat an uncommitted option selling_price as Completed when parent crm_inquiries
+        // has offered_price = NULL or price_ready = false & kunal_price_status != 'entered'.
+        const parentOfferedPrice: number | null =
+          (inq.offered_price !== undefined && inq.offered_price !== null && Number(inq.offered_price) > 0)
+            ? Number(inq.offered_price)
+            : null;
+        const isParentQuoteCommitted = Boolean(
+          parentOfferedPrice !== null &&
+          ((inq as any).price_ready === true || inq.kunal_price_status === 'entered')
+        );
+        const draftOptionQuote: number | null =
           (selectedOpt?.selling_price !== undefined && selectedOpt?.selling_price !== null && Number(selectedOpt.selling_price) > 0)
             ? Number(selectedOpt.selling_price)
-            : (inq.offered_price !== undefined && inq.offered_price !== null && Number(inq.offered_price) > 0)
-              ? Number(inq.offered_price)
-              : null;
+            : null;
+        const actualQuotedPrice: number | null = isParentQuoteCommitted
+          ? parentOfferedPrice
+          : (draftOptionQuote ?? parentOfferedPrice);
 
         const quoteCurrency: 'USD' | 'IDR' =
           (selectedOpt?.selling_currency === 'IDR' || inq.offered_price_currency === 'IDR') ? 'IDR' : 'USD';
@@ -1234,7 +1243,8 @@ export function PricingWorksheet() {
         // If supplier price exists but customer quote missing -> Ready to Quote
         // If supplier price missing -> Waiting Supplier
         // If quote_status = 'sent' or entered but quote price is missing -> Needs Review (data inconsistency)
-        const hasQuotedPrice = actualQuotedPrice !== null && actualQuotedPrice > 0;
+        const hasCommittedQuote = isParentQuoteCommitted;
+        const hasDraftQuoteOnly = !hasCommittedQuote && actualQuotedPrice !== null && actualQuotedPrice > 0;
         const isQuoteSent = inq.quote_status === 'sent';
         const isQuoteEntered = inq.kunal_price_status === 'entered';
         const hasSupplierPrice = sourcePrice !== null && sourcePrice > 0;
@@ -1245,10 +1255,13 @@ export function PricingWorksheet() {
         if ((inq as any).canonical_inquiry_id) {
           status = 'Archived';
           actionReason = (inq as any).duplicate_match_reason || 'Linked duplicate (managed on canonical inquiry)';
-        } else if (hasQuotedPrice) {
+        } else if (hasCommittedQuote) {
           status = 'Completed';
         } else {
-          if (isQuoteSent) {
+          if (hasDraftQuoteOnly) {
+            status = 'Needs Review';
+            actionReason = 'Draft quote not committed to CRM Price Ready — click Save';
+          } else if (isQuoteSent) {
             status = 'Needs Review';
             actionReason = 'Quote marked sent but price missing';
           } else if (isQuoteEntered) {
@@ -2480,7 +2493,10 @@ export function PricingWorksheet() {
 
       options[optionIndex] = updatedOpt;
 
-      const isCurrent = updatedOpt.id ? updatedOpt.id === r.pricingOptionId : (updatedOpt.is_selected || options.length === 1);
+      const hasSavedRowOptionId = Boolean(r.pricingOptionId && !r.pricingOptionId.startsWith('ai-offer-'));
+      const isCurrent = hasSavedRowOptionId
+        ? updatedOpt.id === r.pricingOptionId
+        : (Boolean(updatedOpt.id && updatedOpt.id === r.pricingOptionId) || Boolean(updatedOpt.is_selected) || options.length === 1 || optionIndex === 0);
       const rowPatch: Partial<UnifiedPricingRow> = { allPricingOptions: options };
 
       if (isCurrent) {
@@ -3006,11 +3022,22 @@ export function PricingWorksheet() {
             include_in_customer_quote: true,
           }];
 
+      const hasSavedRowOptionId = Boolean(row.pricingOptionId && !row.pricingOptionId.startsWith('ai-offer-'));
+      const selectedOptionIdx = optionsToSave.findIndex((opt, i) => {
+        if (hasSavedRowOptionId) return opt.id === row.pricingOptionId;
+        if (row.pricingOptionId && opt.id === row.pricingOptionId) return true;
+        if (opt.is_selected) return true;
+        if (row.offeredMake && opt.offered_make === row.offeredMake) return true;
+        return i === 0;
+      });
+      const activeOptionIdx = selectedOptionIdx >= 0 ? selectedOptionIdx : 0;
+
       const payload = optionsToSave.map((opt, i) => {
-        const isCurrent = opt.id
-          ? opt.id === row.pricingOptionId
-          : (opt.offered_make === row.offeredMake || (!row.pricingOptionId && i === 0));
+        const isCurrent = i === activeOptionIdx;
         const realOptId = opt.id && !opt.id.startsWith('ai-offer-') ? opt.id : null;
+        const effectiveSellingPrice = isCurrent
+          ? (row.quotePrice ?? opt.selling_price ?? null)
+          : opt.selling_price;
 
         return {
           id: realOptId,
@@ -3028,7 +3055,7 @@ export function PricingWorksheet() {
           origin: opt.origin || null,
           remark: opt.remark || null,
           margin_pct: opt.margin_pct || row.indonesiaMarginPct,
-          selling_price: isCurrent ? row.quotePrice : opt.selling_price,
+          selling_price: effectiveSellingPrice,
           selling_currency: isCurrent ? row.quoteCurrency : (opt.selling_currency || 'USD'),
           landed_cost_usd: isCurrent ? row.landedCostUsd : opt.landed_cost_usd,
           suggested_quote_usd: isCurrent ? row.suggestedQuoteUsd : opt.suggested_quote_usd,
@@ -3037,57 +3064,21 @@ export function PricingWorksheet() {
         };
       });
 
-      let savedRpcOptions: any[] | null = null;
+      const savedSelectedOptionId = hasSavedRowOptionId ? row.pricingOptionId : null;
       const { data: rpcData, error: rpcErr } = await supabase.rpc(
         'save_crm_inquiry_pricing_options',
         {
           p_inquiry_id: targetInquiryId,
           p_options: payload,
-          p_selected_option_id: row.pricingOptionId || null,
+          p_selected_option_id: savedSelectedOptionId,
         }
       );
 
-      if (!rpcErr && Array.isArray(rpcData)) {
-        savedRpcOptions = rpcData;
-      } else {
-        // Fallback: direct table update/insert
-        for (const opt of optionsToSave) {
-          const isCurrentSelected = opt.id
-            ? opt.id === row.pricingOptionId
-            : (opt.offered_make === row.offeredMake || (!row.pricingOptionId));
-          const optPayload = {
-            inquiry_id: targetInquiryId,
-            source_type: opt.source_type || row.sourceType || 'india',
-            offered_make: opt.offered_make || row.requestedMake,
-            source_price: isCurrentSelected ? row.sourcePrice : opt.source_price,
-            source_currency: isCurrentSelected ? row.sourceCurrency : (opt.source_currency || 'INR'),
-            specification: opt.specification || row.specification || null,
-            availability: opt.availability || row.availability || 'available',
-            supplier: opt.supplier || row.supplierName,
-            moq: opt.moq || row.moq,
-            packing: opt.packing !== undefined ? (opt.packing?.trim() || null) : (isCurrentSelected ? (row.packing?.trim() || null) : null),
-            lead_time: opt.lead_time !== undefined ? (opt.lead_time?.trim() || DEFAULT_CUSTOMER_LEAD_TIME) : (isCurrentSelected ? (row.leadTime || DEFAULT_CUSTOMER_LEAD_TIME) : DEFAULT_CUSTOMER_LEAD_TIME),
-            margin_pct: opt.margin_pct || row.indonesiaMarginPct,
-            selling_price: isCurrentSelected ? row.quotePrice : opt.selling_price,
-            selling_currency: isCurrentSelected ? row.quoteCurrency : (opt.selling_currency || 'USD'),
-            landed_cost_usd: isCurrentSelected ? row.landedCostUsd : opt.landed_cost_usd,
-            suggested_quote_usd: isCurrentSelected ? row.suggestedQuoteUsd : opt.suggested_quote_usd,
-            is_selected: isCurrentSelected,
-            include_in_customer_quote: opt.include_in_customer_quote !== false,
-            updated_at: now,
-          };
-
-          const realOptId = opt.id && !opt.id.startsWith('ai-offer-') ? opt.id : null;
-          if (realOptId) {
-            await supabase.from('crm_inquiry_pricing_options').update(optPayload).eq('id', realOptId);
-          } else {
-            await supabase.from('crm_inquiry_pricing_options').insert({
-              ...optPayload,
-              created_by: profile?.id || null,
-            });
-          }
-        }
+      if (rpcErr || !Array.isArray(rpcData)) {
+        throw rpcErr || new Error('Failed to save pricing options via RPC');
       }
+
+      const savedRpcOptions: any[] = rpcData;
 
       if (Array.isArray(savedRpcOptions)) {
         const mappedSaved: InquiryPricingOptionItem[] = savedRpcOptions.map((d: any) => ({
@@ -3125,19 +3116,19 @@ export function PricingWorksheet() {
         });
       }
 
-      // 2. Update CRM Inquiry with validated landed cost and quote price
-      const isQuoteEntered = Boolean(row.quotePrice && row.quotePrice > 0);
+      // 2. Update non-price CRM Inquiry metadata only.
+      // Price fields (offered_price, purchase_price, kunal_price_status, price_ready, supplier_name)
+      // are authoritatively written by save_crm_inquiry_pricing_options RPC above.
+      const selectedSavedOpt = savedRpcOptions.find((d: any) => d.is_selected) || savedRpcOptions[0] || null;
+      const committedQuotePrice =
+        selectedSavedOpt?.selling_price != null && Number(selectedSavedOpt.selling_price) > 0
+          ? Number(selectedSavedOpt.selling_price)
+          : (row.quotePrice && row.quotePrice > 0 ? row.quotePrice : null);
+      const isQuoteEntered = Boolean(committedQuotePrice && committedQuotePrice > 0);
       const hasCoaDoc = row.documents.some(d => d.documentType?.toUpperCase() === 'COA');
       const { error: inqErr } = await supabase
         .from('crm_inquiries')
         .update({
-          purchase_price: row.landedCostUsd,
-          offered_price: row.quotePrice,
-          purchase_price_currency: 'USD',
-          offered_price_currency: row.quoteCurrency,
-          kunal_price_status: isQuoteEntered ? 'entered' : 'pending',
-          price_ready: isQuoteEntered,
-          supplier_name: row.offeredMake || row.requestedMake,
           requested_make: row.requestedMake || null,
           remarks: row.remarks || null,
           source_status: row.sourcePrice ? 'received' : 'waiting_reply',
@@ -3161,8 +3152,8 @@ export function PricingWorksheet() {
             source_price: row.sourcePrice,
             source_currency: row.sourceCurrency,
             purchase_price: row.landedCostUsd,
-            selling_price: row.quotePrice,
-            final_quoted_price: row.quotePrice,
+            selling_price: committedQuotePrice,
+            final_quoted_price: committedQuotePrice,
             final_quote_currency: row.quoteCurrency,
             kunal_remark: row.remarks || null,
             final_selected_option_id: optionId || null,
@@ -3178,10 +3169,10 @@ export function PricingWorksheet() {
             event_type: 'kunal_price_submitted',
             actor_id: profile?.id || null,
             actor_name: profile?.full_name || 'Kunal',
-            description: `Kunal price saved: Landed USD ${row.landedCostUsd || '-'}, Quote ${row.quoteCurrency} ${row.quotePrice || '-'}`,
+            description: `Kunal price saved: Landed USD ${row.landedCostUsd || '-'}, Quote ${row.quoteCurrency} ${committedQuotePrice || '-'}`,
             metadata: {
               landedCostUsd: row.landedCostUsd,
-              quotePrice: row.quotePrice,
+              quotePrice: committedQuotePrice,
               marginPct: row.indonesiaMarginPct,
             },
           }),
@@ -3230,6 +3221,7 @@ export function PricingWorksheet() {
         nextStatus = 'Waiting Supplier';
       }
       updateRow(row.id, {
+        quotePrice: committedQuotePrice,
         status: nextStatus,
         needsManualLink: false,
         actionReason: isQuoteEntered ? null : 'Pending quoted price',
