@@ -22,6 +22,7 @@ import {
   Sparkles,
   LayoutDashboard,
   CheckSquare,
+  Archive,
 } from 'lucide-react';
 
 import type { CustomerDetail } from '../components/crm/customers/CrmCustomerDrawer';
@@ -36,6 +37,7 @@ const CrmCustomerDrawer = lazy(() => import('../components/crm/customers/CrmCust
 const CrmGlobalSearchModal = lazy(() => import('../components/crm/search/CrmGlobalSearchModal').then(m => ({ default: m.CrmGlobalSearchModal })));
 const CrmSettingsModal = lazy(() => import('../components/crm/settings/CrmSettingsModal').then(m => ({ default: m.CrmSettingsModal })));
 const ProductDocumentsPanel = lazy(() => import('../components/crm/ProductDocumentsPanel').then(m => ({ default: m.ProductDocumentsPanel })));
+const ArchiveView = lazy(() => import('../components/crm/ArchiveView').then(m => ({ default: m.ArchiveView })));
 const CompactInquiryForm = lazy(() => import('../components/crm/CompactInquiryForm').then(m => ({ default: m.CompactInquiryForm })));
 const CustomerSelectionDialog = lazy(() => import('../components/crm/CustomerSelectionDialog').then(m => ({ default: m.CustomerSelectionDialog })));
 const CustomerConfirmationDialog = lazy(() => import('../components/crm/CustomerConfirmationDialog').then(m => ({ default: m.CustomerConfirmationDialog })));
@@ -64,7 +66,7 @@ import {
 
 export type { Inquiry };
 
-export type CrmPrimaryTab = 'dashboard' | 'inbox' | 'followups' | 'inquiries' | 'campaigns' | 'customers' | 'documents';
+export type CrmPrimaryTab = 'dashboard' | 'inbox' | 'followups' | 'inquiries' | 'archive' | 'campaigns' | 'customers' | 'documents';
 
 class CrmErrorBoundary extends Component<
   { children: ReactNode; onReset?: () => void },
@@ -124,6 +126,7 @@ export function CRM() {
       if (sub === 'customers') return 'customers';
       if (sub === 'documents' || sub === 'document-bank') return 'documents';
       if (sub === 'inquiries' || sub === 'control-center') return 'inquiries';
+      if (sub === 'archive') return 'archive';
       if (sub === 'campaigns' || sub === 'bulk-email' || sub === 'bulk_email') return 'campaigns';
       if (sub === 'inbox') return 'inbox';
     }
@@ -134,6 +137,7 @@ export function CRM() {
       if (tabParam === 'customers') return 'customers';
       if (tabParam === 'documents' || tabParam === 'document-bank') return 'documents';
       if (tabParam === 'inquiries' || tabParam === 'control-center') return 'inquiries';
+      if (tabParam === 'archive') return 'archive';
       if (tabParam === 'campaigns' || tabParam === 'bulk-email' || tabParam === 'bulk_email') return 'campaigns';
       if (tabParam === 'inbox') return 'inbox';
     }
@@ -142,6 +146,21 @@ export function CRM() {
 
   // Primary CRM destination initialized from URL
   const [activeTab, setActiveTab] = useState<CrmPrimaryTab>(resolveActiveTabFromUrl);
+  const [archivedCount, setArchivedCount] = useState<number | null>(null);
+  const loadArchivedCount = useCallback(async () => {
+    try {
+      const { count } = await supabase
+        .from('crm_inquiries')
+        .select('id', { count: 'exact', head: true })
+        .or('is_archived.eq.true,pipeline_status.eq.lost');
+      if (typeof count === 'number') setArchivedCount(count);
+    } catch {
+      // Non-blocking badge count
+    }
+  }, []);
+  useEffect(() => {
+    void loadArchivedCount();
+  }, [loadArchivedCount, profile?.id]);
   const pendingTabRef = useRef<CrmPrimaryTab | null>(null);
 
   const handleTabChange = useCallback((newTab: CrmPrimaryTab) => {
@@ -870,6 +889,7 @@ export function CRM() {
                 ['dashboard', LayoutDashboard, 'DASHBOARD'],
                 ['inbox', Inbox, 'INBOX'],
                 ['inquiries', Table, 'INQUIRIES'],
+                ['archive', Archive, 'ARCHIVE'],
                 ['followups', CheckSquare, 'FOLLOW-UPS'],
                 ['campaigns', Send, 'CAMPAIGNS'],
                 ['customers', Users, 'CUSTOMERS'],
@@ -889,6 +909,13 @@ export function CRM() {
                 >
                   <Icon className={`w-3.5 h-3.5 ${isActive ? 'text-blue-600' : 'text-slate-500'}`} />
                   {label}
+                  {tabKey === 'archive' && archivedCount !== null && (
+                    <span className={`px-1.5 py-0 rounded-full text-[10px] font-semibold ${
+                      isActive ? 'bg-slate-200 text-slate-800' : 'bg-slate-200/80 text-slate-600'
+                    }`}>
+                      {archivedCount}
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -1021,6 +1048,17 @@ export function CRM() {
             }}
             onOpenCustomer={handleOpenCustomer}
             initialInquiryId={targetInquiryId}
+          />
+        )}
+
+        {/* 4b. ARCHIVE DESTINATION */}
+        {activeTab === 'archive' && (
+          <ArchiveView
+            canManage={canManage}
+            onRefresh={() => {
+              void loadInquiries();
+              void loadArchivedCount();
+            }}
           />
         )}
 

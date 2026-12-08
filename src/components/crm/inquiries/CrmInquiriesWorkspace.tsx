@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useSearchParams } from 'react-router-dom';
 import { useNavigation } from '../../../contexts/NavigationContext';
 import { supabase } from '../../../lib/supabase';
@@ -139,6 +140,8 @@ export function CrmInquiriesWorkspace({
     }
   });
   const filtersPopoverRef = useRef<HTMLDivElement>(null);
+  const filtersMenuPortalRef = useRef<HTMLDivElement>(null);
+  const [filtersMenuPos, setFiltersMenuPos] = useState<{ top: number; left: number } | null>(null);
   const dateMenuRef = useRef<HTMLDivElement>(null);
 
   const toggleGroupByCustomer = () => {
@@ -156,10 +159,16 @@ export function CrmInquiriesWorkspace({
   useEffect(() => {
     if (!filtersOpen && !dateMenuOpen) return;
     const handleOutside = (e: MouseEvent) => {
-      if (filtersOpen && filtersPopoverRef.current && !filtersPopoverRef.current.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (
+        filtersOpen &&
+        filtersPopoverRef.current &&
+        !filtersPopoverRef.current.contains(target) &&
+        (!filtersMenuPortalRef.current || !filtersMenuPortalRef.current.contains(target))
+      ) {
         setFiltersOpen(false);
       }
-      if (dateMenuOpen && dateMenuRef.current && !dateMenuRef.current.contains(e.target as Node)) {
+      if (dateMenuOpen && dateMenuRef.current && !dateMenuRef.current.contains(target)) {
         setDateMenuOpen(false);
       }
     };
@@ -554,7 +563,19 @@ export function CrmInquiriesWorkspace({
           <div className="relative shrink-0" ref={filtersPopoverRef}>
             <button
               type="button"
-              onClick={() => setFiltersOpen((o) => !o)}
+              onClick={() => {
+                setFiltersOpen((o) => {
+                  const next = !o;
+                  if (next && filtersPopoverRef.current) {
+                    const rect = filtersPopoverRef.current.getBoundingClientRect();
+                    setFiltersMenuPos({
+                      top: rect.bottom + 4,
+                      left: Math.max(8, Math.min(rect.left, window.innerWidth - 264)),
+                    });
+                  }
+                  return next;
+                });
+              }}
               className={`inline-flex items-center gap-1 h-6 px-1.5 rounded border text-[10.5px] font-medium transition whitespace-nowrap ${
                 activeFilterCount > 0 || filtersOpen
                   ? 'bg-blue-50 border-blue-300 text-blue-700'
@@ -570,8 +591,12 @@ export function CrmInquiriesWorkspace({
               )}
               <ChevronDown className="w-2.5 h-2.5 opacity-60" />
             </button>
-            {filtersOpen && (
-              <div className="absolute left-0 top-full mt-1 w-64 bg-white border border-slate-200 rounded-lg shadow-lg z-50 p-2.5 space-y-2 text-[11px]">
+            {filtersOpen && filtersMenuPos && typeof document !== 'undefined' && createPortal(
+              <div
+                ref={filtersMenuPortalRef}
+                style={{ position: 'fixed', top: filtersMenuPos.top, left: filtersMenuPos.left }}
+                className="w-64 bg-white border border-slate-200 rounded-lg shadow-xl z-[9999] p-2.5 space-y-2 text-[11px]"
+              >
                 <div className="flex items-center justify-between border-b border-slate-100 pb-1">
                   <span className="font-semibold text-slate-800">Filters</span>
                   {activeFilterCount > 0 && (
@@ -621,7 +646,8 @@ export function CrmInquiriesWorkspace({
                     ))}
                   </select>
                 </div>
-              </div>
+              </div>,
+              document.body
             )}
           </div>
 

@@ -9,7 +9,29 @@ const gmailAttachmentViewCode = fs.readFileSync('supabase/functions/gmail-attach
 
 const SUPABASE_URL = 'https://dkrtsqienlhpouohmfki.supabase.co';
 const ANON_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRrcnRzcWllbmxocG91b2htZmtpIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NjE5MTQxNzQsImV4cCI6MjA3NzQ5MDE3NH0.Kjo9RU0WAfQSSEm2vTWmuN5BIYk_hvanKDQkm5qdCGY';
+if (!process.env.TEST_USER_PASSWORD && fs.existsSync('.env')) {
+  for (const line of fs.readFileSync('.env', 'utf8').split('\n')) {
+    const m = line.match(/^TEST_USER_PASSWORD=(.+)$/);
+    if (m) process.env.TEST_USER_PASSWORD = m[1].trim().replace(/^["']|["']$/g, '');
+  }
+}
+const unauthSupabase = createClient(SUPABASE_URL, ANON_KEY);
 const supabase = createClient(SUPABASE_URL, ANON_KEY);
+let authReadyPromise = null;
+async function ensureAuthenticated() {
+  if (!authReadyPromise) {
+    authReadyPromise = (async () => {
+      const password = process.env.TEST_USER_PASSWORD;
+      if (!password) throw new Error('TEST_USER_PASSWORD is required for live Edge Function tests');
+      const { error } = await supabase.auth.signInWithPassword({
+        email: 'kunal@avira.co.id',
+        password,
+      });
+      if (error) throw error;
+    })();
+  }
+  return authReadyPromise;
+}
 
 test('1. Thread Invocation: Evidence Drawer calls gmail-inbox-message with includeThread = true', () => {
   assert.ok(evidenceDrawerCode.includes("supabase.functions.invoke('gmail-inbox-message'"), 'invokes gmail-inbox-message');
@@ -55,7 +77,8 @@ test('6. Side-by-Side Split View: AI Extraction panel stays beside the complete 
   assert.ok(evidenceDrawerCode.includes('activeTab === \'both\' ? \'lg:col-span-5\' : \'\''), 'allocates right column for AI extraction');
 });
 
-test('7. Live Verification: Ammonium Chloride RFQ example returns complete thread and body', async () => {
+test('7. Live Verification: Ammonium Chloride RFQ example returns complete thread and body', { skip: !process.env.TEST_USER_PASSWORD }, async () => {
+  await ensureAuthenticated();
   const { data, error } = await supabase.functions.invoke('gmail-inbox-message', {
     body: { threadId: '19e8e84f191e4d93', messageId: '19e8e84f191e4d93', includeThread: true },
   });
@@ -72,7 +95,8 @@ test('7. Live Verification: Ammonium Chloride RFQ example returns complete threa
   assert.ok(msg.body.includes('Rasino') || msg.body.includes('Aanvi Pasari'), 'contains forwarded supplier reply details');
 });
 
-test('8. Live Verification: Multi-message negotiation thread (Metoclopramide) returns all 15 messages', async () => {
+test('8. Live Verification: Multi-message negotiation thread (Metoclopramide) returns all 15 messages', { skip: !process.env.TEST_USER_PASSWORD }, async () => {
+  await ensureAuthenticated();
   const { data, error } = await supabase.functions.invoke('gmail-inbox-message', {
     body: { messageId: '1a0d123fb97017dd', includeThread: true },
   });
@@ -89,4 +113,16 @@ test('8. Live Verification: Multi-message negotiation thread (Metoclopramide) re
   const target = data.thread_messages.find(m => m.messageId === '1a0d123fb97017dd');
   assert.ok(target, 'extracted supplier message 1a0d123fb97017dd is present in thread');
   assert.ok(target.from.includes('Shrestha') || target.from.includes('Liza') || target.from.includes('sapharmajaya') || target.body.length > 50, 'target message has content');
+});
+
+test('9. Security: Unauthenticated requests to JWT-protected Edge Functions are rejected (401)', async () => {
+  const { error: parseErr } = await unauthSupabase.functions.invoke('parse-source-reply-email', {
+    body: { emailBody: 'PEG 3350 INR 375/kg' },
+  });
+  assert.ok(parseErr, 'parse-source-reply-email rejects unauthenticated requests');
+
+  const { error: saveErr } = await unauthSupabase.functions.invoke('gmail-attachment-save', {
+    body: { messageId: 'test', attachmentId: 'test', inquiryId: 'test', productName: 'PEG 3350', documentType: 'COA' },
+  });
+  assert.ok(saveErr, 'gmail-attachment-save rejects unauthenticated requests');
 });
