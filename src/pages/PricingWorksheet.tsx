@@ -33,6 +33,10 @@ import {
   formatPricingDateJakarta,
 } from '../utils/pricingVerificationHelpers';
 import {
+  CUSTOMER_LEAD_TIME_OPTIONS,
+  DEFAULT_CUSTOMER_LEAD_TIME,
+} from '../utils/emailFormatting';
+import {
   classifyOfferVsRequestedMake,
   extractRequestedMakeFromInquiry,
 } from '../utils/supplierMakeHelpers';
@@ -165,6 +169,7 @@ export interface UnifiedPricingRow {
   sourceCurrency: 'INR' | 'USD';
   unit: string;
   moq: string;
+  packing: string;
   availability: 'available' | 'partial' | 'na';
   leadTime: string;
   remarks: string;
@@ -1230,8 +1235,9 @@ export function PricingWorksheet() {
           sourceCurrency,
           unit: 'KG',
           moq: selectedOpt?.moq || '500 kg',
+          packing: selectedOpt?.packing || '',
           availability: (selectedOpt?.availability as any) || 'available',
-          leadTime: selectedOpt?.lead_time || '2-3 weeks',
+          leadTime: selectedOpt?.lead_time || DEFAULT_CUSTOMER_LEAD_TIME,
           remarks: inq.remarks || selectedOpt?.remark || '',
           containerType,
           packingType,
@@ -1506,7 +1512,7 @@ export function PricingWorksheet() {
                     supplier: block.supplier_name || rev.from_email || '',
                     moq: block.moq || '',
                     packing: block.packing || '',
-                    lead_time: block.delivery || block.lead_time || '',
+                    lead_time: block.lead_time || DEFAULT_CUSTOMER_LEAD_TIME,
                     specification: block.specification || '',
                     remark: block.remark || '',
                     source_price: extractedPrice,
@@ -1621,8 +1627,9 @@ export function PricingWorksheet() {
             sourceCurrency: extractedCurrency,
             unit: block.unit || 'KG',
             moq: block.quantity ? `${block.quantity} ${block.unit || 'kg'}` : '500 kg',
+            packing: block.packing || '',
             availability: block.availability || block.delivery || 'available',
-            leadTime: block.lead_time || '2 weeks',
+            leadTime: block.lead_time || DEFAULT_CUSTOMER_LEAD_TIME,
             remarks: rev.summary || '',
             containerType: '20ft',
             packingType: 'mixed',
@@ -2281,7 +2288,8 @@ export function PricingWorksheet() {
     const nextMake = opt.offered_make || row.requestedMake || '';
     const nextSupplier = opt.supplier || '';
     const nextMoq = opt.moq || row.moq;
-    const nextLeadTime = opt.lead_time || row.leadTime;
+    const nextPacking = opt.packing || '';
+    const nextLeadTime = opt.lead_time || DEFAULT_CUSTOMER_LEAD_TIME;
     const nextSpec = opt.specification || row.specification;
     const nextAvailability = (opt.availability as any) || row.availability;
     const nextQuotePrice = (opt.selling_price !== undefined && opt.selling_price !== null && Number(opt.selling_price) > 0)
@@ -2340,6 +2348,7 @@ export function PricingWorksheet() {
       sourceCurrency: nextCurrency,
       supplierName: nextSupplier,
       moq: nextMoq,
+      packing: nextPacking,
       leadTime: nextLeadTime,
       specification: nextSpec,
       availability: nextAvailability,
@@ -2637,6 +2646,8 @@ export function PricingWorksheet() {
         is_accepted: false,
         supplier: '',
         specification: r.specification,
+        packing: '',
+        lead_time: DEFAULT_CUSTOMER_LEAD_TIME,
         availability: 'available',
       };
       return {
@@ -2904,8 +2915,8 @@ export function PricingWorksheet() {
             availability: row.availability,
             supplier: row.supplierName,
             moq: row.moq,
-            packing: row.packingType,
-            lead_time: row.leadTime,
+            packing: row.packing,
+            lead_time: row.leadTime || DEFAULT_CUSTOMER_LEAD_TIME,
             origin: '',
             remark: '',
             margin_pct: row.indonesiaMarginPct,
@@ -2934,8 +2945,8 @@ export function PricingWorksheet() {
           availability: opt.availability || row.availability || 'available',
           supplier: opt.supplier || row.supplierName,
           moq: opt.moq || row.moq,
-          packing: opt.packing || null,
-          lead_time: opt.lead_time || row.leadTime,
+          packing: opt.packing !== undefined ? (opt.packing?.trim() || null) : (isCurrent ? (row.packing?.trim() || null) : null),
+          lead_time: opt.lead_time !== undefined ? (opt.lead_time?.trim() || DEFAULT_CUSTOMER_LEAD_TIME) : (isCurrent ? (row.leadTime || DEFAULT_CUSTOMER_LEAD_TIME) : DEFAULT_CUSTOMER_LEAD_TIME),
           origin: opt.origin || null,
           remark: opt.remark || null,
           margin_pct: opt.margin_pct || row.indonesiaMarginPct,
@@ -2976,7 +2987,8 @@ export function PricingWorksheet() {
             availability: opt.availability || row.availability || 'available',
             supplier: opt.supplier || row.supplierName,
             moq: opt.moq || row.moq,
-            lead_time: opt.lead_time || row.leadTime,
+            packing: opt.packing !== undefined ? (opt.packing?.trim() || null) : (isCurrentSelected ? (row.packing?.trim() || null) : null),
+            lead_time: opt.lead_time !== undefined ? (opt.lead_time?.trim() || DEFAULT_CUSTOMER_LEAD_TIME) : (isCurrentSelected ? (row.leadTime || DEFAULT_CUSTOMER_LEAD_TIME) : DEFAULT_CUSTOMER_LEAD_TIME),
             margin_pct: opt.margin_pct || row.indonesiaMarginPct,
             selling_price: isCurrentSelected ? row.quotePrice : opt.selling_price,
             selling_currency: isCurrentSelected ? row.quoteCurrency : (opt.selling_currency || 'USD'),
@@ -4349,6 +4361,41 @@ export function PricingWorksheet() {
                                                   />
                                                 </div>
                                               </div>
+                                              <div className="grid grid-cols-1 md:grid-cols-2 gap-2 items-center mt-2">
+                                                {/* Supplier Packing */}
+                                                <div>
+                                                  <span className="text-[10px] text-gray-500 block mb-0.5">Packing (Supplier)</span>
+                                                  <input
+                                                    type="text"
+                                                    aria-label="Packing (Supplier)"
+                                                    value={opt.packing ?? ''}
+                                                    onChange={(e) => handleUpdateOption(row.id, optIdx, { packing: e.target.value })}
+                                                    placeholder="e.g. 25 kg HMDHPE drum"
+                                                    className="w-full px-2 py-1 text-xs border border-gray-300 rounded focus:ring-1 focus:ring-blue-500"
+                                                  />
+                                                </div>
+
+                                                {/* Customer-Facing Lead Time */}
+                                                <div>
+                                                  <span className="text-[10px] text-blue-700 font-semibold block mb-0.5">Lead Time (Customer)</span>
+                                                  <select
+                                                    aria-label="Lead Time (Customer)"
+                                                    value={opt.lead_time || DEFAULT_CUSTOMER_LEAD_TIME}
+                                                    onChange={(e) => handleUpdateOption(row.id, optIdx, { lead_time: e.target.value })}
+                                                    className="w-full px-2 py-1 text-xs border border-blue-300 bg-white rounded focus:ring-1 focus:ring-blue-500"
+                                                  >
+                                                    {opt.lead_time &&
+                                                      !(CUSTOMER_LEAD_TIME_OPTIONS as readonly string[]).includes(opt.lead_time) && (
+                                                        <option value={opt.lead_time}>{opt.lead_time}</option>
+                                                      )}
+                                                    {CUSTOMER_LEAD_TIME_OPTIONS.map((optVal) => (
+                                                      <option key={optVal} value={optVal}>
+                                                        {optVal}
+                                                      </option>
+                                                    ))}
+                                                  </select>
+                                                </div>
+                                              </div>
                                             </div>
                                           );
                                         })}
@@ -4433,6 +4480,33 @@ export function PricingWorksheet() {
                                           <option value="available">Available</option>
                                           <option value="partial">Partial</option>
                                           <option value="na">Not Available</option>
+                                        </select>
+                                      </FloatingField>
+                                      <FloatingField label="Packing" span={3} filled={!!row.packing}>
+                                        <input
+                                          aria-label="Packing"
+                                          value={row.packing}
+                                          onChange={e => updateRow(row.id, { packing: e.target.value })}
+                                          placeholder="e.g. 25 kg HMDHPE drum"
+                                          className={FLOAT_INPUT}
+                                        />
+                                      </FloatingField>
+                                      <FloatingField label="Lead Time (Customer)" span={3} filled={!!row.leadTime}>
+                                        <select
+                                          aria-label="Lead Time (Customer)"
+                                          value={row.leadTime || DEFAULT_CUSTOMER_LEAD_TIME}
+                                          onChange={e => updateRow(row.id, { leadTime: e.target.value })}
+                                          className={FLOAT_INPUT}
+                                        >
+                                          {row.leadTime &&
+                                            !(CUSTOMER_LEAD_TIME_OPTIONS as readonly string[]).includes(row.leadTime) && (
+                                              <option value={row.leadTime}>{row.leadTime}</option>
+                                            )}
+                                          {CUSTOMER_LEAD_TIME_OPTIONS.map((optVal) => (
+                                            <option key={optVal} value={optVal}>
+                                              {optVal}
+                                            </option>
+                                          ))}
                                         </select>
                                       </FloatingField>
                                     </SapRow>

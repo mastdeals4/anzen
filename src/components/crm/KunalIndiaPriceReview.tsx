@@ -18,6 +18,10 @@
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  CUSTOMER_LEAD_TIME_OPTIONS,
+  DEFAULT_CUSTOMER_LEAD_TIME,
+} from '../../utils/emailFormatting';
 import { Search, RefreshCw, Loader, FileText, Paperclip, AlertTriangle, CheckCircle2, Save, X, Eye, Download, FolderPlus, Sparkles, HelpCircle } from 'lucide-react';
 import { showToast } from '../ToastNotification';
 import { MoneyInput } from '../MoneyInput';
@@ -1671,9 +1675,24 @@ export function KunalIndiaPriceReview({ onChange, activeBucket, onClearBucket, o
                               <option value="not_required">Not Required</option>
                             </select>
                           </FloatingField>
-                          <FloatingField label="Lead Time" filled={!!row.lead_time} span={3}>
-                            <input name="lead_time" aria-label="Lead Time" value={row.lead_time || ''} onChange={e => updateExtractionRow(idx, { lead_time: e.target.value })}
-                              className={FLOAT_INPUT} />
+                          <FloatingField label="Lead Time" filled={true} span={3}>
+                            <select
+                              name="lead_time"
+                              aria-label="Lead Time"
+                              value={row.lead_time || DEFAULT_CUSTOMER_LEAD_TIME}
+                              onChange={e => updateExtractionRow(idx, { lead_time: e.target.value })}
+                              className={FLOAT_INPUT}
+                            >
+                              {row.lead_time &&
+                                !(CUSTOMER_LEAD_TIME_OPTIONS as readonly string[]).includes(row.lead_time) && (
+                                  <option value={row.lead_time}>{row.lead_time}</option>
+                                )}
+                              {CUSTOMER_LEAD_TIME_OPTIONS.map((optVal) => (
+                                <option key={optVal} value={optVal}>
+                                  {optVal}
+                                </option>
+                              ))}
+                            </select>
                           </FloatingField>
                           {/* Part 4 — product/body extracted fields (editable; low-confidence rows correctable) */}
                           <FloatingField label="Grade" filled={!!row.grade} span={3}>

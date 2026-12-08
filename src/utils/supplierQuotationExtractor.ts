@@ -5,6 +5,7 @@ import {
   type PricingConfig,
 } from '../services/pricingService';
 import type { ParsedSourceRow } from '../services/sourceReplyParser';
+import { DEFAULT_CUSTOMER_LEAD_TIME } from './emailFormatting';
 
 export interface ExtractedSupplierOffer {
   id: string;
@@ -16,6 +17,7 @@ export interface ExtractedSupplierOffer {
   sourceCurrency: 'INR' | 'USD';
   priceUnit: string;
   packing: string;
+  leadTime: string;
   moq: string;
   availability: 'available' | 'partial' | 'na';
   rawExcerpt: string;
@@ -311,6 +313,8 @@ export function buildSupplierQuotationDrafts(params: {
         sourceCurrency: row.source_currency === 'USD' ? 'USD' : 'INR',
         priceUnit: (row.unit || 'KG').toUpperCase(),
         packing: cleanPacking,
+        // Customer-facing lead time always defaults to 2–3 months; never copy supplier timeline
+        leadTime: DEFAULT_CUSTOMER_LEAD_TIME,
         moq: cleanMoq,
         availability: row.availability || 'available',
         rawExcerpt: (row.raw_excerpt || '').trim(),
@@ -372,6 +376,7 @@ export function buildSupplierQuotationDrafts(params: {
           sourceCurrency: to.currency,
           priceUnit: to.unit,
           packing: '',
+          leadTime: DEFAULT_CUSTOMER_LEAD_TIME,
           moq: '',
           availability: 'available',
           rawExcerpt: to.rawLine,

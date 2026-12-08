@@ -14,6 +14,7 @@ export interface IndiaRfqRow {
   supplier_name?: string | null;
   quantity: string;
   delivery_date?: string | null;
+  delivery_date_expected?: string | null;
   created_at?: string | null;
   coa_required?: boolean | null;
   sample_required?: boolean | null;
@@ -23,6 +24,19 @@ export interface IndiaRfqRow {
   email_subject?: string | null;
   mail_subject?: string | null;
 }
+
+export const DEFAULT_CUSTOMER_LEAD_TIME = '2–3 months';
+export const CUSTOMER_LEAD_TIME_OPTIONS = [
+  'Ready Stock',
+  '1–2 weeks',
+  '2–4 weeks',
+  '1 month',
+  '1–2 months',
+  '2–3 months',
+  '3–4 months',
+  '4–6 months',
+  'To be confirmed',
+] as const;
 
 function calcAgeing(createdAt?: string | null): string {
   if (!createdAt) return '-';
@@ -206,6 +220,8 @@ export interface CustomerQuoteOptionInput {
   is_selected?: boolean | null;
   is_accepted?: boolean | null;
   specification?: string | null;
+  packing?: string | null;
+  lead_time?: string | null;
 }
 
 function extractUnitLabel(quantity?: string | null): string {
@@ -298,6 +314,55 @@ export function getApprovedQuoteOptionsForInquiry(
   return [];
 }
 
+export interface CustomerDocAttachmentInput {
+  id: string;
+  inquiry_id?: string | null;
+  document_type?: string | null;
+  storage_bucket?: string | null;
+  storage_path?: string | null;
+}
+
+/**
+ * Deduplicates CRM documents by physical storage identity (`storage_bucket + storage_path`)
+ * so shared certificates (e.g. HALAL, MSDS linked to 3 products) are represented once.
+ */
+export function deduplicateCustomerQuoteDocs<T extends CustomerDocAttachmentInput>(docs: T[]): T[] {
+  const seenStorageKeys = new Set<string>();
+  const unique: T[] = [];
+  for (const doc of docs) {
+    const path = (doc.storage_path || '').trim();
+    if (!path) continue;
+    const bucket = (doc.storage_bucket || 'crm-documents').trim() || 'crm-documents';
+    const key = `${bucket}::${path}`;
+    if (seenStorageKeys.has(key)) continue;
+    seenStorageKeys.add(key);
+    unique.push(doc);
+  }
+  return unique;
+}
+
+/**
+ * Computes the default selected document IDs for a customer quotation email:
+ * - Only includes documents for quoted inquiries (never pending/unquoted products)
+ * - Deduplicates by physical storage identity (`storage_bucket + storage_path`)
+ * - Excludes GMP certificates from auto-selection (available in bank for manual selection)
+ */
+export function selectDefaultCustomerQuoteDocIds<T extends CustomerDocAttachmentInput>(
+  docs: T[],
+  quotedInquiryIds?: Set<string> | null
+): Set<string> {
+  const hasQuotedFilter = Boolean(quotedInquiryIds && quotedInquiryIds.size > 0);
+  const eligible = docs.filter((doc) => {
+    const docType = String(doc.document_type || '').toUpperCase();
+    if (docType === 'GMP') return false;
+    if (hasQuotedFilter && doc.inquiry_id && !quotedInquiryIds!.has(doc.inquiry_id)) {
+      return false;
+    }
+    return true;
+  });
+  return new Set(deduplicateCustomerQuoteDocs(eligible).map((d) => d.id));
+}
+
 export function isInquiryQuotationReady(
   inquiry: CustomerQuoteInquiryInput,
   optionsByInquiryId: Record<string, CustomerQuoteOptionInput[]> = {}
@@ -346,8 +411,16 @@ export function buildCustomerQuotationTableHtml(
   const cellBase =
     'padding:9px 12px;border:1px solid #d1d5db;color:#1f2937;font-size:13px;vertical-align:top;';
 
-  const tableRows: string[] = [];
-  let rowIndex = 0;
+  const renderedRows: Array<{
+    inquiryNumber: string;
+    productName: string;
+    specification: string;
+    quantity: string;
+    make: string;
+    packing: string;
+    leadTime: string;
+    priceLabel: string;
+  }> = [];
 
   for (const inq of items) {
     const allOpts = optionsByInquiryId[inq.id] || [];
@@ -356,50 +429,69 @@ export function buildCustomerQuotationTableHtml(
     if (inqOptions.length > 0) {
       for (let optIdx = 0; optIdx < inqOptions.length; optIdx++) {
         const opt = inqOptions[optIdx];
-        const background = rowIndex % 2 === 0 ? '#ffffff' : '#f8fafc';
-        rowIndex += 1;
         const makeLabel = resolveCustomerQuoteMake(inq, opt, allOpts);
         const priceLabel = formatCustomerPriceCell(
           opt.selling_price,
           opt.selling_currency || inq.offered_price_currency,
           inq.quantity
         );
-        tableRows.push(`<tr style="background:${background};">
-          <td style="${cellBase}white-space:nowrap;font-weight:600;">${escapeHtml(inq.inquiry_number || '-')}</td>
-          <td style="${cellBase}font-weight:600;">${escapeHtml(inq.product_name || '-')}</td>
-          <td style="${cellBase}">${escapeHtml((opt.specification || inq.specification || '').trim() || '-')}</td>
-          <td style="${cellBase}white-space:nowrap;">${escapeHtml(inq.quantity?.trim() || '-')}</td>
-          <td style="${cellBase}">${escapeHtml(makeLabel)}</td>
-          <td style="${cellBase}font-weight:600;white-space:nowrap;">${escapeHtml(priceLabel)}</td>
-        </tr>`);
+        renderedRows.push({
+          inquiryNumber: inq.inquiry_number || '-',
+          productName: inq.product_name || '-',
+          specification: (opt.specification || inq.specification || '').trim() || '-',
+          quantity: inq.quantity?.trim() || '-',
+          make: makeLabel,
+          packing: (opt.packing || '').trim(),
+          leadTime: (opt.lead_time || '').trim(),
+          priceLabel,
+        });
       }
     } else if (inq.price_ready || (inq.offered_price != null && Number(inq.offered_price) > 0)) {
-      const background = rowIndex % 2 === 0 ? '#ffffff' : '#f8fafc';
-      rowIndex += 1;
       const makeLabel = resolveCustomerQuoteMake(inq, null, allOpts);
       const priceLabel = formatCustomerPriceCell(
         inq.offered_price,
         inq.offered_price_currency,
         inq.quantity
       );
-      tableRows.push(`<tr style="background:${background};">
-        <td style="${cellBase}white-space:nowrap;font-weight:600;">${escapeHtml(inq.inquiry_number || '-')}</td>
-        <td style="${cellBase}font-weight:600;">${escapeHtml(inq.product_name || '-')}</td>
-        <td style="${cellBase}">${escapeHtml(inq.specification?.trim() || '-')}</td>
-        <td style="${cellBase}white-space:nowrap;">${escapeHtml(inq.quantity?.trim() || '-')}</td>
-        <td style="${cellBase}">${escapeHtml(makeLabel)}</td>
-        <td style="${cellBase}font-weight:600;white-space:nowrap;">${escapeHtml(priceLabel)}</td>
-      </tr>`);
+      renderedRows.push({
+        inquiryNumber: inq.inquiry_number || '-',
+        productName: inq.product_name || '-',
+        specification: inq.specification?.trim() || '-',
+        quantity: inq.quantity?.trim() || '-',
+        make: makeLabel,
+        packing: '',
+        leadTime: '',
+        priceLabel,
+      });
     }
   }
 
-  return `<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;width:100%;max-width:780px;font-family:Arial,Helvetica,sans-serif;font-size:13px;mso-table-lspace:0pt;mso-table-rspace:0pt;">
+  const hasAnyPacking = renderedRows.some((r) => r.packing.length > 0);
+  const hasAnyLeadTime = renderedRows.some((r) => r.leadTime.length > 0);
+
+  const tableRows = renderedRows.map((row, rowIndex) => {
+    const background = rowIndex % 2 === 0 ? '#ffffff' : '#f8fafc';
+    return `<tr style="background:${background};">
+      <td style="${cellBase}white-space:nowrap;font-weight:600;">${escapeHtml(row.inquiryNumber)}</td>
+      <td style="${cellBase}font-weight:600;">${escapeHtml(row.productName)}</td>
+      <td style="${cellBase}">${escapeHtml(row.specification)}</td>
+      <td style="${cellBase}white-space:nowrap;">${escapeHtml(row.quantity)}</td>
+      <td style="${cellBase}">${escapeHtml(row.make)}</td>
+      ${hasAnyPacking ? `<td style="${cellBase}">${escapeHtml(row.packing)}</td>` : ''}
+      ${hasAnyLeadTime ? `<td style="${cellBase}white-space:nowrap;">${escapeHtml(row.leadTime)}</td>` : ''}
+      <td style="${cellBase}font-weight:600;white-space:nowrap;">${escapeHtml(row.priceLabel)}</td>
+    </tr>`;
+  });
+
+  return `<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;width:100%;max-width:860px;font-family:Arial,Helvetica,sans-serif;font-size:13px;mso-table-lspace:0pt;mso-table-rspace:0pt;">
     <thead><tr>
       <th style="${headerStyle}">Inquiry No.</th>
       <th style="${headerStyle}">Product Name</th>
       <th style="${headerStyle}">Specification</th>
       <th style="${headerStyle}">Quantity</th>
       <th style="${headerStyle}">Make</th>
+      ${hasAnyPacking ? `<th style="${headerStyle}">Packing</th>` : ''}
+      ${hasAnyLeadTime ? `<th style="${headerStyle}">Lead Time</th>` : ''}
       <th style="${headerStyle}">Quoted Price</th>
     </tr></thead>
     <tbody>${tableRows.join('')}</tbody>
@@ -477,6 +569,7 @@ export function buildIndiaRfqEmail(
   const headerStyle = 'padding:10px 12px;border:1px solid #b7c9df;background:#073763;color:#ffffff;text-align:left;font-weight:700;font-size:13px;';
   const cellBase = 'padding:9px 12px;border:1px solid #d1d5db;color:#1f2937;font-size:13px;vertical-align:top;';
   const priceCell = 'padding:9px 12px;border:1px solid #d1d5db;color:#1f2937;font-size:13px;vertical-align:top;background:#fafff5;min-width:80px;';
+  const hasAnyRequestedDelivery = rows.some((r) => Boolean((r.delivery_date_expected || r.delivery_date || '').trim()));
   const body = rows.map((row, index) => {
     const background = index % 2 === 0 ? '#ffffff' : '#f8fafc';
     const documents: string[] = [];
@@ -484,9 +577,10 @@ export function buildIndiaRfqEmail(
     if (row.sample_required) documents.push('Sample');
     if (row.agency_letter_required) documents.push('Agency Letter');
     if (row.others_required) documents.push('Others');
-    const deliveryDate = row.delivery_date
-      ? new Date(row.delivery_date).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
-      : '-';
+    const rawDelivery = (row.delivery_date_expected || row.delivery_date || '').trim();
+    const deliveryDate = rawDelivery
+      ? new Date(rawDelivery).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
+      : '';
     const ageing = calcAgeing(row.created_at);
     return `<tr style="background:${background};">
       <td style="${cellBase}font-weight:600;white-space:nowrap;">${escapeHtml(row.aceerp_no?.trim() || '-')}</td>
@@ -495,7 +589,7 @@ export function buildIndiaRfqEmail(
       <td style="${cellBase}">${escapeHtml(row.specification?.trim() || '-')}</td>
       <td style="${cellBase}">${escapeHtml(extractMakeFromRemarks(row.remarks) || row.supplier_name?.trim() || '-')}</td>
       <td style="${cellBase}white-space:nowrap;">${escapeHtml(row.quantity?.trim() || '-')}</td>
-      <td style="${cellBase}white-space:nowrap;">${escapeHtml(deliveryDate)}</td>
+      ${hasAnyRequestedDelivery ? `<td style="${cellBase}white-space:nowrap;">${escapeHtml(deliveryDate)}</td>` : ''}
       <td style="${cellBase}text-align:center;font-weight:600;color:${parseInt(ageing) > 30 ? '#b91c1c' : parseInt(ageing) > 14 ? '#d97706' : '#059669'};">${escapeHtml(ageing)}</td>
       <td style="${cellBase}">${escapeHtml(documents.length > 0 ? documents.join(', ') : '-')}</td>
       <td style="${priceCell}">&nbsp;</td>
@@ -505,7 +599,7 @@ export function buildIndiaRfqEmail(
 
   const table = `<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;width:100%;max-width:1000px;font-family:Arial,Helvetica,sans-serif;font-size:13px;mso-table-lspace:0pt;mso-table-rspace:0pt;">
     <thead><tr>
-      <th style="${headerStyle}">ACE ERP Ref</th><th style="${headerStyle}">Customer Name</th><th style="${headerStyle}">Product Name</th><th style="${headerStyle}">Specification</th><th style="${headerStyle}">Make</th><th style="${headerStyle}">Quantity</th><th style="${headerStyle}">Required Delivery Date</th><th style="${headerStyle}">Ageing (Days)</th><th style="${headerStyle}">Documents Required</th><th style="${headerStyle}">Price</th><th style="${headerStyle}">Remarks</th>
+      <th style="${headerStyle}">ACE ERP Ref</th><th style="${headerStyle}">Customer Name</th><th style="${headerStyle}">Product Name</th><th style="${headerStyle}">Specification</th><th style="${headerStyle}">Make</th><th style="${headerStyle}">Quantity</th>${hasAnyRequestedDelivery ? `<th style="${headerStyle}">Required Delivery Date</th>` : ''}<th style="${headerStyle}">Ageing (Days)</th><th style="${headerStyle}">Documents Required</th><th style="${headerStyle}">Price</th><th style="${headerStyle}">Remarks</th>
     </tr></thead><tbody>${body}</tbody>
   </table>`;
   const c = company ?? FALLBACK_COMPANY;
@@ -598,20 +692,22 @@ export function buildCustomerQuoteTable(items: CustomerQuoteRow[]): string {
   const cellBase =
     'padding:9px 12px;border:1px solid #d1d5db;color:#1f2937;font-size:13px;vertical-align:top;';
 
+  const hasAnyPacking = items.some((r) => Boolean((r.packing || '').trim()));
+  const hasAnyLeadTime = items.some((r) => Boolean((r.leadTime || '').trim()));
+
   const rows = items
     .map((row, idx) => {
       const bg = idx % 2 === 0 ? '#ffffff' : '#f8fafc';
+      const packing = (row.packing || '').trim();
+      const leadTime = (row.leadTime || '').trim();
       return `<tr style="background:${bg};">
       <td style="${cellBase}font-weight:600;">${escapeHtml(row.product)}</td>
       <td style="${cellBase}">${escapeHtml(row.make || '-')}</td>
-      <td style="${cellBase}">${escapeHtml(row.origin || '-')}</td>
       <td style="${cellBase}">${escapeHtml(row.specification || '-')}</td>
-      <td style="${cellBase}">${escapeHtml(row.moq || '-')}</td>
-      <td style="${cellBase}">${escapeHtml(row.packing || '-')}</td>
-      <td style="${cellBase}">${escapeHtml(row.leadTime || '-')}</td>
       <td style="${cellBase}">${escapeHtml(row.qty || '-')}</td>
+      ${hasAnyPacking ? `<td style="${cellBase}">${escapeHtml(packing)}</td>` : ''}
+      ${hasAnyLeadTime ? `<td style="${cellBase}white-space:nowrap;">${escapeHtml(leadTime)}</td>` : ''}
       <td style="${cellBase}font-weight:600;white-space:nowrap;">${escapeHtml(row.quotePrice)}</td>
-      <td style="${cellBase}">${escapeHtml(row.remarks || '-')}</td>
     </tr>`;
     })
     .join('');
@@ -620,14 +716,11 @@ export function buildCustomerQuoteTable(items: CustomerQuoteRow[]): string {
     <thead><tr>
       <th style="${headerStyle}">Product</th>
       <th style="${headerStyle}">Make</th>
-      <th style="${headerStyle}">Origin</th>
       <th style="${headerStyle}">Specification</th>
-      <th style="${headerStyle}">MOQ</th>
-      <th style="${headerStyle}">Packing</th>
-      <th style="${headerStyle}">Lead Time</th>
       <th style="${headerStyle}">Qty</th>
+      ${hasAnyPacking ? `<th style="${headerStyle}">Packing</th>` : ''}
+      ${hasAnyLeadTime ? `<th style="${headerStyle}">Lead Time</th>` : ''}
       <th style="${headerStyle}">Price</th>
-      <th style="${headerStyle}">Remarks</th>
     </tr></thead>
     <tbody>${rows}</tbody>
   </table>`;
@@ -649,6 +742,7 @@ export function buildChinaRfqEmail(
   const priceCell =
     'padding:9px 12px;border:1px solid #d1d5db;background:#fff8e7;color:#78350f;font-weight:700;font-size:13px;vertical-align:top;';
 
+  const hasAnyRequestedDelivery = items.some((r) => Boolean((r.delivery_date_expected || r.delivery_date || '').trim()));
   const body = items.map((row, index) => {
     const background = index % 2 === 0 ? '#ffffff' : '#f8fafc';
     const documents: string[] = [];
@@ -656,9 +750,10 @@ export function buildChinaRfqEmail(
     if (row.sample_required) documents.push('Sample');
     if (row.agency_letter_required) documents.push('Agency Letter');
     if (row.others_required) documents.push('Others');
-    const deliveryDate = row.delivery_date
-      ? new Date(row.delivery_date).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
-      : '-';
+    const rawDelivery = (row.delivery_date_expected || row.delivery_date || '').trim();
+    const deliveryDate = rawDelivery
+      ? new Date(rawDelivery).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' })
+      : '';
     const ageing = calcAgeing(row.created_at);
     return `<tr style="background:${background};">
       <td style="${cellBase}font-weight:600;white-space:nowrap;">${escapeHtml(row.aceerp_no?.trim() || '-')}</td>
@@ -667,7 +762,7 @@ export function buildChinaRfqEmail(
       <td style="${cellBase}">${escapeHtml(row.specification?.trim() || '-')}</td>
       <td style="${cellBase}">${escapeHtml(extractMakeFromRemarks(row.remarks) || row.supplier_name?.trim() || '-')}</td>
       <td style="${cellBase}white-space:nowrap;">${escapeHtml(row.quantity?.trim() || '-')}</td>
-      <td style="${cellBase}white-space:nowrap;">${escapeHtml(deliveryDate)}</td>
+      ${hasAnyRequestedDelivery ? `<td style="${cellBase}white-space:nowrap;">${escapeHtml(deliveryDate)}</td>` : ''}
       <td style="${cellBase}text-align:center;font-weight:600;color:${parseInt(ageing) > 30 ? '#b91c1c' : parseInt(ageing) > 14 ? '#d97706' : '#059669'};">${escapeHtml(ageing)}</td>
       <td style="${cellBase}">${escapeHtml(documents.length > 0 ? documents.join(', ') : '-')}</td>
       <td style="${priceCell}">&nbsp;</td>
@@ -677,7 +772,7 @@ export function buildChinaRfqEmail(
 
   const table = `<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="border-collapse:collapse;width:100%;max-width:1000px;font-family:Arial,Helvetica,sans-serif;font-size:13px;mso-table-lspace:0pt;mso-table-rspace:0pt;">
     <thead><tr>
-      <th style="${headerStyle}">ACE ERP Ref</th><th style="${headerStyle}">Customer Name</th><th style="${headerStyle}">Product Name</th><th style="${headerStyle}">Specification</th><th style="${headerStyle}">Preferred Make</th><th style="${headerStyle}">Quantity</th><th style="${headerStyle}">Required Delivery Date</th><th style="${headerStyle}">Ageing (Days)</th><th style="${headerStyle}">Documents Required</th><th style="${headerStyle}">Price</th><th style="${headerStyle}">Remarks</th>
+      <th style="${headerStyle}">ACE ERP Ref</th><th style="${headerStyle}">Customer Name</th><th style="${headerStyle}">Product Name</th><th style="${headerStyle}">Specification</th><th style="${headerStyle}">Preferred Make</th><th style="${headerStyle}">Quantity</th>${hasAnyRequestedDelivery ? `<th style="${headerStyle}">Required Delivery Date</th>` : ''}<th style="${headerStyle}">Ageing (Days)</th><th style="${headerStyle}">Documents Required</th><th style="${headerStyle}">Price</th><th style="${headerStyle}">Remarks</th>
     </tr></thead><tbody>${body}</tbody>
   </table>`;
   const c = company ?? FALLBACK_COMPANY;

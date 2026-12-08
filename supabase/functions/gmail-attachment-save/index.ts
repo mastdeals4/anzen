@@ -6,7 +6,7 @@
 
 import "jsr:@supabase/functions-js/edge-runtime.d.ts";
 import { createClient } from "npm:@supabase/supabase-js@2.57.4";
-import { getGmailConnectionSecret } from "../_shared/gmailSecrets.ts";
+import { getGmailConnectionSecret, listGmailConnectionSecrets } from "../_shared/gmailSecrets.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -42,6 +42,8 @@ interface RequestBody {
   targets?: AttachmentTarget[];
   scope?: "product" | "manufacturer" | "multi_product_confirm";
   existingStoragePath?: string | null;
+  previewOnly?: boolean;
+  mailboxEmail?: string | null;
   documentType: "COA" | "MSDS" | "MHD" | "TDS" | "SPEC" | "COC" | "GMP" | "HALAL" | "ISO" | "DMF" | "PURCHASE_ORDER" | "PRODUCT_CATALOGUE" | "PRICE_LIST" | "CATALOGUE" | "OTHER";
   sourceEmailSubject?: string | null;
 }
@@ -65,8 +67,18 @@ async function getAuthUser(req: Request, supabaseUrl: string, anonKey: string) {
   return data.user;
 }
 
-async function getConnection(supabase: any, userId: string): Promise<GmailConnection | null> {
-  return await getGmailConnectionSecret(supabase, { userId }) as GmailConnection | null;
+async function getConnection(supabase: any, userId: string, mailboxEmail?: string | null): Promise<GmailConnection | null> {
+  const own = await getGmailConnectionSecret(supabase, { userId }) as GmailConnection | null;
+  if (own && (!mailboxEmail || own.email_address?.toLowerCase() === mailboxEmail.toLowerCase())) {
+    return own;
+  }
+  const allConns = await listGmailConnectionSecrets(supabase) as GmailConnection[];
+  if (mailboxEmail) {
+    const byMailbox = allConns.find((c) => c.email_address?.toLowerCase() === mailboxEmail.toLowerCase());
+    if (byMailbox) return byMailbox;
+  }
+  const kunalConn = allConns.find((c) => /kunal@/i.test(c.email_address || ""));
+  return own || kunalConn || allConns[0] || null;
 }
 
 async function canSaveCrmDocuments(supabase: any, userId: string): Promise<boolean> {
@@ -141,6 +153,27 @@ Deno.serve(async (req: Request) => {
     if (!canSave) return json({ success: false, code: "DOCUMENT_SAVE_FORBIDDEN" }, 403);
 
     const body = await req.json() as RequestBody;
+    if (body.previewOnly) {
+      if (!body.messageId || !body.attachmentId) {
+        return json({ success: false, code: "MISSING_REQUIRED_FIELDS" }, 400);
+      }
+      const connection = await getConnection(supabase, user.id, body.mailboxEmail);
+      if (!connection) return json({ success: false, code: "NO_GMAIL_CONNECTED" }, 200);
+      const accessToken = await getValidAccessToken(supabase, connection);
+      const attachmentUrl = `https://gmail.googleapis.com/gmail/v1/users/me/messages/${encodeURIComponent(body.messageId)}/attachments/${encodeURIComponent(body.attachmentId)}`;
+      const response = await fetch(attachmentUrl, { headers: { Authorization: `Bearer ${accessToken}` } });
+      if (!response.ok) return json({ success: false, code: "GMAIL_ATTACHMENT_FAILED" }, 502);
+      const attachment = await response.json();
+      if (!attachment?.data) return json({ success: false, code: "EMPTY_ATTACHMENT" }, 400);
+      return json({
+        success: true,
+        previewOnly: true,
+        base64Data: attachment.data,
+        mimeType: body.mimeType || "application/octet-stream",
+        originalFileName: body.originalFileName || "attachment",
+      });
+    }
+
     const rawTargets: AttachmentTarget[] = Array.isArray(body.targets) && body.targets.length > 0
       ? body.targets.filter((t) => t && t.inquiryId && t.productName)
       : (body.inquiryId && body.productName
@@ -151,9 +184,25 @@ Deno.serve(async (req: Request) => {
       return json({ success: false, code: "MISSING_REQUIRED_FIELDS" }, 400);
     }
 
-    let storagePath = (body.existingStoragePath || "").trim();
+    // Deduplicate: check if this exact Gmail attachment was already saved for this message
+    const { data: existingDocs } = await supabase
+      .from("crm_product_documents")
+      .select("id,inquiry_id,product_name,make,storage_bucket,storage_path,display_file_name,document_type,ai_extraction")
+      .eq("source_gmail_message_id", body.messageId);
+
+    const matchingExisting = (existingDocs || []).filter((d: any) => {
+      const attId = d?.ai_extraction?.gmailAttachmentId;
+      return attId ? attId === body.attachmentId : d.original_file_name === body.originalFileName;
+    });
+
+    let storagePath = (
+      matchingExisting.find((d: any) => d.storage_path)?.storage_path ||
+      body.existingStoragePath ||
+      ""
+    ).trim();
+
     if (!storagePath) {
-      const connection = await getConnection(supabase, user.id);
+      const connection = await getConnection(supabase, user.id, body.mailboxEmail);
       if (!connection) return json({ success: false, code: "NO_GMAIL_CONNECTED" }, 200);
       const accessToken = await getValidAccessToken(supabase, connection);
 
@@ -182,31 +231,96 @@ Deno.serve(async (req: Request) => {
     const requestedType = body.documentType === "CATALOGUE" ? "PRODUCT_CATALOGUE" : (body.documentType || "OTHER");
     const docType = DB_DOC_TYPES.includes(requestedType) ? requestedType : "OTHER";
 
-    const rowsToInsert = rawTargets.map((t) => ({
-      inquiry_id: t.inquiryId,
-      product_name: t.productName,
-      make: t.make ?? body.make ?? null,
-      document_type: docType,
-      original_file_name: body.originalFileName,
-      display_file_name: body.displayFileName || body.originalFileName,
-      storage_bucket: "crm-documents",
-      storage_path: storagePath,
-      source_gmail_message_id: body.messageId,
-      source_gmail_thread_id: body.threadId || null,
-      source_email_subject: body.sourceEmailSubject || null,
-      ai_extraction: {
-        gmailAttachmentId: body.attachmentId,
-        sourceFilename: body.originalFileName,
-        scope: body.scope || (rawTargets.length > 1 ? "manufacturer" : "product"),
-      },
-      uploaded_by: user.id,
-    }));
+    const existingInquiryIds = new Set(matchingExisting.map((d: any) => d.inquiry_id).filter(Boolean));
+    const missingTargets = rawTargets.filter((t) => !existingInquiryIds.has(t.inquiryId));
 
-    const { data: docs, error: docError } = await supabase
-      .from("crm_product_documents")
-      .insert(rowsToInsert)
-      .select("id,inquiry_id,product_name,make,storage_bucket,storage_path,display_file_name,document_type");
-    if (docError) return json({ success: false, code: "DOCUMENT_INSERT_FAILED", error: docError.message }, 500);
+    let newlyInserted: any[] = [];
+    if (missingTargets.length > 0) {
+      const rowsToInsert = missingTargets.map((t) => ({
+        inquiry_id: t.inquiryId,
+        product_name: t.productName,
+        make: t.make ?? body.make ?? null,
+        document_type: docType,
+        original_file_name: body.originalFileName,
+        display_file_name: body.displayFileName || body.originalFileName,
+        storage_bucket: "crm-documents",
+        storage_path: storagePath,
+        source_gmail_message_id: body.messageId,
+        source_gmail_thread_id: body.threadId || null,
+        source_email_subject: body.sourceEmailSubject || null,
+        ai_extraction: {
+          gmailAttachmentId: body.attachmentId,
+          sourceFilename: body.originalFileName,
+          scope: body.scope || (rawTargets.length > 1 ? "manufacturer" : "product"),
+        },
+        uploaded_by: user.id,
+      }));
+
+      const { data: docs, error: docError } = await supabase
+        .from("crm_product_documents")
+        .insert(rowsToInsert)
+        .select("id,inquiry_id,product_name,make,storage_bucket,storage_path,display_file_name,document_type");
+      if (docError) return json({ success: false, code: "DOCUMENT_INSERT_FAILED", error: docError.message }, 500);
+      newlyInserted = docs || [];
+    }
+
+    const allSavedDocs = [...matchingExisting, ...newlyInserted];
+    const allDocumentIds = allSavedDocs.map((d: any) => d.id).filter(Boolean);
+
+    // Sync kunal_ai_email_reviews.raw_result.sourceEmail.attachments & has_attachments = true (preserving all existing metadata)
+    const { data: reviewRow } = await supabase
+      .from("kunal_ai_email_reviews")
+      .select("id, raw_result")
+      .eq("gmail_message_id", body.messageId)
+      .maybeSingle();
+
+    if (reviewRow?.id) {
+      const existingRaw = (reviewRow.raw_result && typeof reviewRow.raw_result === "object")
+        ? reviewRow.raw_result as Record<string, any>
+        : {};
+      const existingSource = (existingRaw.sourceEmail && typeof existingRaw.sourceEmail === "object")
+        ? existingRaw.sourceEmail as Record<string, any>
+        : {};
+      const existingAtts = Array.isArray(existingSource.attachments) ? existingSource.attachments : [];
+      let matchedInList = false;
+      const updatedAtts = existingAtts.map((a: any) => {
+        if (a && a.attachmentId === body.attachmentId) {
+          matchedInList = true;
+          return {
+            ...a,
+            documentType: docType,
+            storageBucket: "crm-documents",
+            storagePath,
+            documentIds: allDocumentIds,
+          };
+        }
+        return a;
+      });
+      if (!matchedInList) {
+        updatedAtts.push({
+          attachmentId: body.attachmentId,
+          filename: body.originalFileName,
+          mimeType: body.mimeType || "application/octet-stream",
+          documentType: docType,
+          storageBucket: "crm-documents",
+          storagePath,
+          documentIds: allDocumentIds,
+        });
+      }
+      await supabase
+        .from("kunal_ai_email_reviews")
+        .update({
+          has_attachments: true,
+          raw_result: {
+            ...existingRaw,
+            sourceEmail: {
+              ...existingSource,
+              attachments: updatedAtts,
+            },
+          },
+        })
+        .eq("id", reviewRow.id);
+    }
 
     for (const t of rawTargets) {
       await Promise.resolve(supabase.from("email_inquiry_links").insert({
@@ -220,8 +334,9 @@ Deno.serve(async (req: Request) => {
 
     return json({
       success: true,
-      document: docs?.[0] || null,
-      documents: docs || [],
+      document: allSavedDocs[0] || null,
+      documents: allSavedDocs,
+      documentIds: allDocumentIds,
       storageBucket: "crm-documents",
       storagePath,
       requestedDocumentType: requestedType,

@@ -33,6 +33,10 @@ import {
 } from '../../utils/gmailInboxFormatting';
 import { parseSourceReplyEmail } from '../../services/sourceReplyParser';
 import {
+  CUSTOMER_LEAD_TIME_OPTIONS,
+  DEFAULT_CUSTOMER_LEAD_TIME,
+} from '../../utils/emailFormatting';
+import {
   DEFAULT_CONFIG,
   getEffectiveINRRate,
   loadPricingConfig,
@@ -52,6 +56,7 @@ import {
   type UnmappedPriceAmount,
 } from '../../utils/supplierQuotationExtractor';
 import { fetchAttachmentBlob } from '../../services/kunalIndiaPrice';
+import { getSignedUrlCached } from '../../utils/signedUrlCache';
 
 const KUNAL_PRICING_EMAIL = 'kunal@avira.co.id';
 const KUNAL_GMAIL_ACCOUNT = 'pricing';
@@ -166,8 +171,32 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
     selectedProductIds: string[];
     make: string;
     storagePath: string | null;
+    documentIds?: string[];
     saving: boolean;
+    error?: string | null;
   }>>([]);
+  const [previewModal, setPreviewModal] = useState<{
+    open: boolean;
+    loading: boolean;
+    error: string | null;
+    filename: string;
+    mimeType: string;
+    documentType?: string;
+    objectUrl: string | null;
+    isBlobUrl: boolean;
+    attKey: string | null;
+    isSaved: boolean;
+  }>({
+    open: false,
+    loading: false,
+    error: null,
+    filename: '',
+    mimeType: 'application/pdf',
+    objectUrl: null,
+    isBlobUrl: false,
+    attKey: null,
+    isSaved: false,
+  });
   const [pricingConfig, setPricingConfig] = useState<PricingConfig>(DEFAULT_CONFIG);
   const [calcOverrides, setCalcOverrides] = useState<Record<string, OfferCalculatorOverrides>>({});
   const [expandedCalcOfferId, setExpandedCalcOfferId] = useState<string | null>(null);
@@ -415,11 +444,131 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
     }
   }, [selectedMessage, loadThread]);
 
+  const closePreviewModal = useCallback(() => {
+    setPreviewModal((prev) => {
+      if (prev.isBlobUrl && prev.objectUrl) {
+        URL.revokeObjectURL(prev.objectUrl);
+      }
+      return {
+        open: false,
+        loading: false,
+        error: null,
+        filename: '',
+        mimeType: 'application/pdf',
+        objectUrl: null,
+        isBlobUrl: false,
+        attKey: null,
+        isSaved: false,
+      };
+    });
+  }, []);
+
+  const openInlinePreview = useCallback(async (params: {
+    messageId: string;
+    attachmentId: string;
+    filename: string;
+    mimeType?: string;
+    documentType?: string;
+    storagePath?: string | null;
+    attKey?: string | null;
+  }) => {
+    setPreviewModal((prev) => {
+      if (prev.isBlobUrl && prev.objectUrl) URL.revokeObjectURL(prev.objectUrl);
+      return {
+        open: true,
+        loading: true,
+        error: null,
+        filename: params.filename,
+        mimeType: params.mimeType || 'application/pdf',
+        documentType: params.documentType,
+        objectUrl: null,
+        isBlobUrl: false,
+        attKey: params.attKey ?? null,
+        isSaved: Boolean(params.storagePath),
+      };
+    });
+    try {
+      if (params.storagePath) {
+        const signedUrl = await getSignedUrlCached('crm-documents', params.storagePath, 600);
+        if (!signedUrl) throw new Error('Could not load signed preview URL from Document Bank.');
+        setPreviewModal((prev) => ({
+          ...prev,
+          loading: false,
+          objectUrl: signedUrl,
+          isBlobUrl: false,
+        }));
+        return;
+      }
+      const { data: previewRes, error: previewErr } = await supabase.functions.invoke('gmail-attachment-save', {
+        body: {
+          previewOnly: true,
+          messageId: params.messageId,
+          attachmentId: params.attachmentId,
+          originalFileName: params.filename,
+          mimeType: params.mimeType || 'application/pdf',
+          mailboxEmail: KUNAL_PRICING_EMAIL,
+        },
+      });
+      if (previewErr || !previewRes?.success || !previewRes?.base64Data) {
+        const fallback = await fetchAttachmentBlob({
+          messageId: params.messageId,
+          attachmentId: params.attachmentId,
+          filename: params.filename,
+          mimeType: params.mimeType || 'application/pdf',
+          disposition: 'inline',
+        });
+        if (!fallback.ok || !fallback.url) {
+          throw new Error(previewRes?.error || previewRes?.code || fallback.error || 'Failed to load attachment preview.');
+        }
+        setPreviewModal((prev) => ({
+          ...prev,
+          loading: false,
+          objectUrl: fallback.url!,
+          isBlobUrl: true,
+        }));
+        return;
+      }
+      const normalized = String(previewRes.base64Data).replace(/-/g, '+').replace(/_/g, '/');
+      const bin = atob(normalized);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+      const blob = new Blob([bytes], { type: params.mimeType || 'application/pdf' });
+      const blobUrl = URL.createObjectURL(blob);
+      setPreviewModal((prev) => ({
+        ...prev,
+        loading: false,
+        objectUrl: blobUrl,
+        isBlobUrl: true,
+      }));
+    } catch (err: any) {
+      setPreviewModal((prev) => ({
+        ...prev,
+        loading: false,
+        error: err?.message || 'Failed to load attachment preview.',
+      }));
+    }
+  }, []);
+
   const handleAttachmentAction = async (
     messageId: string,
     att: GmailAttachmentMeta,
-    disposition: 'inline' | 'attachment'
+    disposition: 'inline' | 'attachment',
+    storagePath?: string | null,
+    documentType?: string,
+    attKey?: string | null
   ) => {
+    if (disposition === 'inline') {
+      await openInlinePreview({
+        messageId,
+        attachmentId: att.attachmentId,
+        filename: att.filename,
+        mimeType: att.mimeType,
+        documentType,
+        storagePath,
+        attKey,
+      });
+      return;
+    }
     const key = `${messageId}:${att.attachmentId}:${disposition}`;
     setDownloadingAttachmentKey(key);
     try {
@@ -433,16 +582,12 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
       if (!res.ok || !res.url) {
         throw new Error(res.error || 'Failed to fetch attachment.');
       }
-      if (disposition === 'inline') {
-        window.open(res.url, '_blank', 'noopener,noreferrer');
-      } else {
-        const a = document.createElement('a');
-        a.href = res.url;
-        a.download = att.filename || 'attachment';
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-      }
+      const a = document.createElement('a');
+      a.href = res.url;
+      a.download = att.filename || 'attachment';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
       setTimeout(() => URL.revokeObjectURL(res.url!), 60_000);
     } catch (err: any) {
       setActionBanner({ type: 'error', text: err?.message || 'Attachment action failed.' });
@@ -481,7 +626,7 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
           .or(`gmail_message_id.eq.${selectedMessage.gmailMessageId},gmail_thread_id.eq.${selectedMessage.threadId}`),
         supabase
           .from('crm_product_documents')
-          .select('id, original_file_name, storage_path, document_type, make')
+          .select('id, inquiry_id, original_file_name, storage_path, document_type, make, ai_extraction')
           .eq('source_gmail_message_id', selectedMessage.gmailMessageId),
       ]);
 
@@ -641,14 +786,37 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
 
       const rawAtts = (targetMsg.attachments && targetMsg.attachments.length > 0)
         ? targetMsg.attachments
-        : selectedMessage.attachments || [];
-      const docsByName = new Map(
-        ((savedDocs || []) as any[]).map((d) => [String(d.original_file_name || '').toLowerCase(), d])
-      );
+        : (activeDup?.raw_result?.sourceEmail?.attachments?.length > 0
+            ? activeDup!.raw_result.sourceEmail.attachments
+            : selectedMessage.attachments || []);
+      const reviewAtts = Array.isArray(activeDup?.raw_result?.sourceEmail?.attachments)
+        ? (activeDup.raw_result.sourceEmail.attachments as any[])
+        : [];
+      const savedDocsList = (savedDocs || []) as any[];
+      const findMatchingDocs = (att: any) => {
+        const byAttId = att.attachmentId
+          ? savedDocsList.filter((d) => d?.ai_extraction?.gmailAttachmentId === att.attachmentId)
+          : [];
+        if (byAttId.length > 0) return byAttId;
+        const fname = String(att.filename || '').toLowerCase();
+        return fname
+          ? savedDocsList.filter((d) => String(d.original_file_name || '').toLowerCase() === fname)
+          : [];
+      };
       setExtractAttachments(
-        rawAtts.map((att, idx) => {
+        rawAtts.map((att: any, idx: number) => {
           const suggestion = suggestAttachmentMapping(att.filename || `attachment-${idx + 1}.pdf`, linkedProducts);
-          const existingDoc = docsByName.get((att.filename || '').toLowerCase());
+          const matchedDocs = findMatchingDocs(att);
+          const primaryDoc = matchedDocs.find((d) => d.storage_path) || matchedDocs[0];
+          const reviewMeta = reviewAtts.find(
+            (ra) =>
+              (att.attachmentId && ra.attachmentId === att.attachmentId) ||
+              (att.filename && ra.filename === att.filename)
+          );
+          const savedInqIds = new Set(matchedDocs.map((d) => d.inquiry_id).filter(Boolean));
+          const restoredProdIds = savedInqIds.size > 0
+            ? linkedProducts.filter((p) => p.matchedInquiryId && savedInqIds.has(p.matchedInquiryId)).map((p) => p.id)
+            : [];
           return {
             key: `${targetMsg.messageId}:${att.attachmentId || idx}`,
             messageId: targetMsg.messageId || selectedMessage.gmailMessageId,
@@ -656,12 +824,14 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
             filename: att.filename || `attachment-${idx + 1}.pdf`,
             mimeType: att.mimeType,
             size: att.size,
-            documentType: (existingDoc?.document_type as SuggestedDocType) || suggestion.documentType,
+            documentType: (primaryDoc?.document_type || reviewMeta?.documentType || suggestion.documentType) as SuggestedDocType,
             scope: suggestion.scope,
-            selectedProductIds: suggestion.suggestedProductIds,
-            make: existingDoc?.make || suggestion.suggestedMake,
-            storagePath: existingDoc?.storage_path || null,
+            selectedProductIds: restoredProdIds.length > 0 ? restoredProdIds : suggestion.suggestedProductIds,
+            make: primaryDoc?.make || suggestion.suggestedMake,
+            storagePath: primaryDoc?.storage_path || reviewMeta?.storagePath || null,
+            documentIds: matchedDocs.map((d) => d.id).filter(Boolean),
             saving: false,
+            error: null,
           };
         })
       );
@@ -685,6 +855,61 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
     }
   };
 
+  const saveSingleAttachment = async (att: typeof extractAttachments[number]): Promise<{ ok: boolean; storagePath?: string; documentIds?: string[]; error?: string }> => {
+    const targets = extractProducts
+      .filter((p) => att.selectedProductIds.includes(p.id) && p.matchedInquiryId)
+      .map((p) => ({
+        inquiryId: p.matchedInquiryId,
+        productName: p.productName,
+        make: att.make || p.offers[0]?.offeredMake || null,
+      }));
+    if (targets.length === 0) {
+      const msg = `Select at least one linked product for ${att.filename} before saving.`;
+      setExtractAttachments((prev) => prev.map((x) => x.key === att.key ? { ...x, saving: false, error: msg } : x));
+      return { ok: false, error: msg };
+    }
+    setExtractAttachments((prev) => prev.map((x) => x.key === att.key ? { ...x, saving: true, error: null } : x));
+    try {
+      const { data: saveRes, error: saveErr } = await supabase.functions.invoke('gmail-attachment-save', {
+        body: {
+          messageId: att.messageId,
+          threadId: selectedMessage?.threadId || null,
+          attachmentId: att.attachmentId,
+          originalFileName: att.filename,
+          mimeType: att.mimeType,
+          documentType: att.documentType,
+          make: att.make || null,
+          scope: att.scope,
+          existingStoragePath: att.storagePath || null,
+          mailboxEmail: KUNAL_PRICING_EMAIL,
+          targets,
+          sourceEmailSubject: selectedMessage?.subject || null,
+        },
+      });
+      if (saveErr || !saveRes?.success || !saveRes?.storagePath) {
+        throw new Error(saveRes?.error || saveRes?.code || saveErr?.message || 'Storage upload failed');
+      }
+      const docIds: string[] = Array.isArray(saveRes.documentIds)
+        ? saveRes.documentIds
+        : (Array.isArray(saveRes.documents) ? saveRes.documents.map((d: any) => d.id).filter(Boolean) : []);
+      setExtractAttachments((prev) =>
+        prev.map((x) =>
+          x.key === att.key
+            ? { ...x, saving: false, error: null, storagePath: saveRes.storagePath, documentIds: docIds }
+            : x
+        )
+      );
+      setPreviewModal((prev) =>
+        prev.attKey === att.key ? { ...prev, isSaved: true } : prev
+      );
+      return { ok: true, storagePath: saveRes.storagePath, documentIds: docIds };
+    } catch (e: any) {
+      const errMsg = e?.message || `Failed to save ${att.filename}`;
+      setExtractAttachments((prev) => prev.map((x) => x.key === att.key ? { ...x, saving: false, error: errMsg } : x));
+      return { ok: false, error: errMsg };
+    }
+  };
+
   const handleConfirmExtractToPricing = async () => {
     if (!selectedMessage) return;
     const validProducts = extractProducts.filter((p) => p.productName.trim().length > 0);
@@ -695,6 +920,26 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
 
     setExtractSaving(true);
     try {
+      // Persist any unsaved attachments that already have linked products before saving the draft
+      const resolvedAttachments = [...extractAttachments];
+      for (let i = 0; i < resolvedAttachments.length; i += 1) {
+        const att = resolvedAttachments[i];
+        if (!att.storagePath && att.selectedProductIds.some((pid) => extractProducts.find((p) => p.id === pid)?.matchedInquiryId)) {
+          const res = await saveSingleAttachment(att);
+          if (!res.ok) {
+            setActionBanner({ type: 'error', text: res.error || `Failed to save attachment ${att.filename}` });
+            setExtractSaving(false);
+            return;
+          }
+          resolvedAttachments[i] = {
+            ...att,
+            storagePath: res.storagePath || att.storagePath,
+            documentIds: res.documentIds || att.documentIds,
+            error: null,
+          };
+        }
+      }
+
       const { data: userData } = await supabase.auth.getUser();
       const actorId = userData?.user?.id || null;
 
@@ -744,6 +989,7 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
             source_currency: off.sourceCurrency,
             unit: off.priceUnit || prod.unit || 'KG',
             packing: off.packing.trim() || null,
+            lead_time: (off.leadTime || DEFAULT_CUSTOMER_LEAD_TIME).trim(),
             moq: off.moq.trim() || null,
             documents_required: prod.documentsRequired.trim() || null,
             quantity: prod.quantity.trim() || null,
@@ -783,7 +1029,7 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
         confidence: 1.0,
         summary: extractSummary.trim() || null,
         suggested_action: `Review ${extractionRows.length} supplier offer(s) across ${allLinkedInquiryIds.size || 1} inquiry(s) in Kunal Pricing Queue`,
-        has_attachments: selectedMessage.hasAttachments,
+        has_attachments: resolvedAttachments.length > 0 || (selectedMessage.attachments?.length || 0) > 0 || Boolean(selectedMessage.hasAttachments),
         action_status: allQuotedLinked ? 'pending_review' : 'needs_manual_link',
         scanned_by: actorId,
         raw_result: {
@@ -802,13 +1048,15 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
             cc: selectedMessage.cc,
             subject: selectedMessage.subject,
             date: selectedMessage.timestamp,
-            attachments: extractAttachments.map((a) => ({
+            attachments: resolvedAttachments.map((a) => ({
               attachmentId: a.attachmentId,
               filename: a.filename,
               mimeType: a.mimeType,
               size: a.size,
               documentType: a.documentType,
+              storageBucket: a.storagePath ? 'crm-documents' : undefined,
               storagePath: a.storagePath,
+              documentIds: a.documentIds || [],
             })),
           },
           dismissed: false,
@@ -1221,7 +1469,7 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
                     type="button"
                     disabled={extracting || loadingThread}
                     onClick={() => void handleStartExtractToPricing()}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-purple-600 text-white hover:bg-purple-700 disabled:opacity-50 shadow-2xs"
+                    className="inline-flex items-center gap-1.5 h-8 px-2.5 py-1 text-xs font-medium rounded-md bg-purple-600 text-white hover:bg-purple-700 disabled:opacity-50 shadow-2xs whitespace-nowrap"
                   >
                     {extracting ? (
                       <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1234,7 +1482,7 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
                     type="button"
                     disabled={loadingThread}
                     onClick={() => void handleOpenLinkModal()}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-white text-gray-800 border border-gray-300 hover:bg-gray-50 disabled:opacity-50 shadow-2xs"
+                    className="inline-flex items-center gap-1.5 h-8 px-2.5 py-1 text-xs font-medium rounded-md bg-white text-gray-800 border border-gray-300 hover:bg-gray-50 disabled:opacity-50 shadow-2xs whitespace-nowrap"
                   >
                     <Link2 className="w-3.5 h-3.5 text-blue-600" />
                     Link Existing Inquiry
@@ -1803,6 +2051,7 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
                                           sourceCurrency: 'INR',
                                           priceUnit: p.unit || 'KG',
                                           packing: '',
+                                          leadTime: DEFAULT_CUSTOMER_LEAD_TIME,
                                           moq: '',
                                           availability: 'available',
                                           rawExcerpt: '',
@@ -1942,6 +2191,27 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
                                   placeholder="e.g. 25 kg HMDHPE drum"
                                   className="w-full px-2 py-1 text-xs border border-gray-300 rounded"
                                 />
+                              </div>
+                              <div>
+                                <label className="block text-[10px] font-medium text-gray-600 mb-0.5">
+                                  Lead Time (Customer)
+                                </label>
+                                <select
+                                  aria-label="Lead Time (Customer)"
+                                  value={offer.leadTime || DEFAULT_CUSTOMER_LEAD_TIME}
+                                  onChange={(e) => updateOffer({ leadTime: e.target.value })}
+                                  className="w-full px-2 py-1 text-xs border border-gray-300 rounded bg-white"
+                                >
+                                  {offer.leadTime &&
+                                    !(CUSTOMER_LEAD_TIME_OPTIONS as readonly string[]).includes(offer.leadTime) && (
+                                      <option value={offer.leadTime}>{offer.leadTime}</option>
+                                    )}
+                                  {CUSTOMER_LEAD_TIME_OPTIONS.map((optVal) => (
+                                    <option key={optVal} value={optVal}>
+                                      {optVal}
+                                    </option>
+                                  ))}
+                                </select>
                               </div>
                               <div>
                                 <label className="block text-[10px] font-medium text-gray-600 mb-0.5">
@@ -2170,18 +2440,34 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
                             <Paperclip className="w-3.5 h-3.5 text-gray-500 shrink-0" />
                             <span className="text-xs font-medium text-gray-900 truncate">{att.filename}</span>
                             {att.storagePath ? (
-                              <span className="px-1.5 py-0.5 text-[10px] rounded bg-emerald-100 text-emerald-800 font-medium">Stored</span>
+                              <span className="px-1.5 py-0.5 text-[10px] rounded bg-emerald-100 text-emerald-800 font-medium">
+                                Saved to Document Bank
+                              </span>
                             ) : (
                               <span className="px-1.5 py-0.5 text-[10px] rounded bg-amber-100 text-amber-800 font-medium">
-                                {att.scope === 'manufacturer' ? 'Manufacturer-wide' : 'Product-specific'}
+                                Attached in original email
                               </span>
                             )}
                           </div>
                           <div className="flex items-center gap-1.5">
                             <button
                               type="button"
-                              onClick={() => void handleAttachmentAction(att.messageId, { attachmentId: att.attachmentId, filename: att.filename, mimeType: att.mimeType || 'application/octet-stream', size: att.size ?? 0 }, 'inline')}
-                              className="px-2 py-0.5 text-[11px] border border-gray-300 rounded bg-white hover:bg-gray-100 inline-flex items-center gap-1"
+                              onClick={() =>
+                                void handleAttachmentAction(
+                                  att.messageId,
+                                  {
+                                    attachmentId: att.attachmentId,
+                                    filename: att.filename,
+                                    mimeType: att.mimeType || 'application/octet-stream',
+                                    size: att.size ?? 0,
+                                  },
+                                  'inline',
+                                  att.storagePath,
+                                  att.documentType,
+                                  att.key
+                                )
+                              }
+                              className="h-7 px-2 text-[11px] border border-gray-300 rounded bg-white hover:bg-gray-100 inline-flex items-center gap-1"
                             >
                               <Eye className="w-3 h-3" /> Preview
                             </button>
@@ -2189,57 +2475,37 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
                               type="button"
                               disabled={att.saving}
                               onClick={async () => {
-                                const targets = extractProducts
-                                  .filter((p) => att.selectedProductIds.includes(p.id) && p.matchedInquiryId)
-                                  .map((p) => ({
-                                    inquiryId: p.matchedInquiryId,
-                                    productName: p.productName,
-                                    make: att.make || p.offers[0]?.offeredMake || null,
-                                  }));
-                                if (targets.length === 0) {
-                                  setActionBanner({ type: 'error', text: `Select at least one linked product for ${att.filename} before saving.` });
-                                  return;
-                                }
-                                setExtractAttachments((prev) => prev.map((x) => x.key === att.key ? { ...x, saving: true } : x));
-                                try {
-                                  const { data: saveRes, error: saveErr } = await supabase.functions.invoke('gmail-attachment-save', {
-                                    body: {
-                                      messageId: att.messageId,
-                                      threadId: selectedMessage?.threadId || null,
-                                      attachmentId: att.attachmentId,
-                                      originalFileName: att.filename,
-                                      mimeType: att.mimeType,
-                                      documentType: att.documentType,
-                                      make: att.make || null,
-                                      scope: att.scope,
-                                      targets,
-                                      sourceEmailSubject: selectedMessage?.subject || null,
-                                    },
-                                  });
-                                  if (saveErr || !saveRes?.success || !saveRes?.storagePath) {
-                                    throw new Error(saveRes?.error || saveRes?.code || saveErr?.message || 'Storage upload failed');
-                                  }
-                                  setExtractAttachments((prev) => prev.map((x) => x.key === att.key ? { ...x, saving: false, storagePath: saveRes.storagePath } : x));
-                                  setActionBanner({ type: 'success', text: `Saved ${att.filename} (${att.documentType}) to ${targets.length} product(s).` });
-                                } catch (e: any) {
-                                  setExtractAttachments((prev) => prev.map((x) => x.key === att.key ? { ...x, saving: false } : x));
-                                  setActionBanner({ type: 'error', text: e?.message || `Failed to save ${att.filename}` });
+                                const res = await saveSingleAttachment(att);
+                                if (res.ok) {
+                                  const count = att.selectedProductIds.filter((pid) => extractProducts.find((p) => p.id === pid)?.matchedInquiryId).length;
+                                  setActionBanner({ type: 'success', text: `Saved ${att.filename} (${att.documentType}) to ${count} product(s).` });
                                 }
                               }}
-                              className="px-2 py-0.5 text-[11px] bg-blue-600 text-white rounded hover:bg-blue-700 disabled:opacity-50"
+                              className={`h-7 px-2 text-[11px] rounded font-medium inline-flex items-center gap-1 disabled:opacity-50 ${
+                                att.error
+                                  ? 'bg-red-600 text-white hover:bg-red-700'
+                                  : att.storagePath
+                                    ? 'bg-emerald-600 text-white hover:bg-emerald-700'
+                                    : 'bg-blue-600 text-white hover:bg-blue-700'
+                              }`}
                             >
-                              {att.saving ? 'Saving...' : att.storagePath ? 'Re-save' : 'Save / Attach'}
+                              {att.saving ? 'Saving...' : att.error ? 'Retry' : att.storagePath ? 'Saved ✓' : 'Save / Attach'}
                             </button>
                             <button
                               type="button"
                               onClick={() => setExtractAttachments((prev) => prev.filter((x) => x.key !== att.key))}
                               title="Remove from this review (does not delete Gmail attachment or shared files)"
-                              className="px-2 py-0.5 text-[11px] text-red-600 border border-red-200 rounded bg-white hover:bg-red-50"
+                              className="h-7 px-2 text-[11px] text-red-600 border border-red-200 rounded bg-white hover:bg-red-50"
                             >
                               Remove
                             </button>
                           </div>
                         </div>
+                        {att.error && (
+                          <div className="text-[11px] text-red-700 bg-red-50 border border-red-200 rounded px-2 py-1">
+                            {att.error}
+                          </div>
+                        )}
 
                         <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
                           <div>
@@ -2321,6 +2587,76 @@ export const KunalPricingInbox: React.FC<KunalPricingInboxProps> = ({ onQueueUpd
                   Save Draft to Pricing Queue
                 </button>
               </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* In-Page Quick Preview Modal (PDF / Image inline overlay without leaving screen) */}
+      {previewModal.open && (
+        <div className="fixed inset-0 z-[60] bg-black/60 flex items-center justify-center p-4">
+          <div className="bg-white rounded-lg shadow-2xl border border-gray-200 w-full max-w-4xl h-[85vh] flex flex-col overflow-hidden">
+            <div className="px-4 py-2.5 border-b border-gray-200 flex items-center justify-between gap-3 bg-gray-50">
+              <div className="flex items-center gap-2 min-w-0">
+                <Paperclip className="w-4 h-4 text-gray-500 shrink-0" />
+                <span className="text-xs font-semibold text-gray-900 truncate">{previewModal.filename}</span>
+                {previewModal.documentType && (
+                  <span className="px-1.5 py-0.5 text-[10px] rounded bg-blue-100 text-blue-800 font-semibold shrink-0">
+                    {previewModal.documentType}
+                  </span>
+                )}
+                <span className={`px-1.5 py-0.5 text-[10px] rounded font-medium shrink-0 ${
+                  previewModal.isSaved ? 'bg-emerald-100 text-emerald-800' : 'bg-amber-100 text-amber-800'
+                }`}>
+                  {previewModal.isSaved ? 'Saved to Document Bank' : 'Attached in original email'}
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                {!previewModal.isSaved && previewModal.attKey && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const targetAtt = extractAttachments.find((a) => a.key === previewModal.attKey);
+                      if (!targetAtt) return;
+                      await saveSingleAttachment(targetAtt);
+                    }}
+                    className="h-7 px-2.5 text-[11px] font-medium bg-blue-600 text-white rounded hover:bg-blue-700"
+                  >
+                    Save / Attach
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={closePreviewModal}
+                  className="h-7 px-2.5 text-[11px] font-medium border border-gray-300 rounded bg-white hover:bg-gray-100 inline-flex items-center gap-1"
+                >
+                  <X className="w-3.5 h-3.5" /> Close
+                </button>
+              </div>
+            </div>
+            <div className="flex-1 bg-gray-100 flex items-center justify-center overflow-auto p-3">
+              {previewModal.loading ? (
+                <div className="flex flex-col items-center gap-2 text-gray-600 text-xs">
+                  <Loader2 className="w-6 h-6 animate-spin text-purple-600" />
+                  <span>Loading preview...</span>
+                </div>
+              ) : previewModal.error ? (
+                <div className="bg-red-50 border border-red-200 text-red-700 text-xs rounded p-4 max-w-md text-center">
+                  {previewModal.error}
+                </div>
+              ) : previewModal.objectUrl && previewModal.mimeType.startsWith('image/') ? (
+                <img
+                  src={previewModal.objectUrl}
+                  alt={previewModal.filename}
+                  className="max-w-full max-h-full object-contain rounded shadow"
+                />
+              ) : previewModal.objectUrl ? (
+                <iframe
+                  src={previewModal.objectUrl}
+                  title={previewModal.filename}
+                  className="w-full h-full bg-white rounded border border-gray-200"
+                />
+              ) : null}
             </div>
           </div>
         </div>

@@ -1,6 +1,7 @@
 import { supabase } from '../lib/supabase';
 import { isProductMatch } from '../utils/productMatcher';
 import { normalizeCompanyName } from '../utils/customerMatching';
+import { DEFAULT_CUSTOMER_LEAD_TIME } from '../utils/emailFormatting';
 
 /**
  * Client wrapper around the parse-source-reply-email Edge Function.
@@ -134,7 +135,7 @@ export async function saveSourceReplyRow(args: SaveSourceReplyArgs): Promise<{ o
       specification:   row.specification?.trim() || row.grade?.trim() || null,
       packing:         row.pack?.trim() || null,
       moq:             row.moq?.trim() || null,
-      lead_time:       row.lead_time?.trim() || row.delivery?.trim() || null,
+      lead_time:       row.lead_time?.trim() || DEFAULT_CUSTOMER_LEAD_TIME,
       availability:    row.availability,
       document_status: row.document_status,
       remark:          extraBits.join(' · ') || null,

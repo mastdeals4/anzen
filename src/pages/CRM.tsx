@@ -413,6 +413,7 @@ export function CRM() {
       agency_letter_required: Boolean(parsed?.agencyLetterRequested),
       others_required: Boolean(parsed?.otherRequests),
       delivery_date: parsed?.deliveryDateExpected || firstProd.deliveryDate || '',
+      delivery_date_expected: parsed?.deliveryDateExpected || firstProd.deliveryDate || '',
       delivery_terms: parsed?.deliveryTerms || firstProd.deliveryTerms || '',
       priority: parsed?.urgency || 'medium',
       pipeline_status: 'new',
@@ -620,7 +621,8 @@ export function CRM() {
                 supplier_name: item.supplier_name || item.supplierName || restFormData.supplier_name || null,
                 requested_make: item.requested_make || item.supplier_name || item.supplierName || restFormData.supplier_name || null,
                 supplier_country: item.supplier_country || item.supplierCountry || restFormData.supplier_country || null,
-                delivery_date: item.delivery_date || item.deliveryDate || restFormData.delivery_date || null,
+                delivery_date: item.delivery_date_expected || item.delivery_date || item.deliveryDate || restFormData.delivery_date_expected || restFormData.delivery_date || null,
+                delivery_date_expected: item.delivery_date_expected || item.delivery_date || item.deliveryDate || restFormData.delivery_date_expected || restFormData.delivery_date || null,
                 delivery_terms: item.delivery_terms || item.deliveryTerms || restFormData.delivery_terms || null,
                 remarks: mergedRemarks,
                 inquiry_date: new Date().toISOString().split('T')[0],
@@ -654,6 +656,7 @@ export function CRM() {
           } else {
             const insertData: any = sanitizeFormData({
               ...restFormData,
+              delivery_date_expected: restFormData.delivery_date_expected || restFormData.delivery_date || null,
               requested_make: restFormData.requested_make || restFormData.supplier_name || null,
               source_email_id: sourceEmailId,
               specification: formData.specification || null,

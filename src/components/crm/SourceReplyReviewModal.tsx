@@ -8,6 +8,10 @@ import { showToast } from '../ToastNotification';
 import { useAuth } from '../../contexts/AuthContext';
 import { MoneyInput } from '../MoneyInput';
 import { ModalCloseButton } from '../ModalCloseButton';
+import {
+  CUSTOMER_LEAD_TIME_OPTIONS,
+  DEFAULT_CUSTOMER_LEAD_TIME,
+} from '../../utils/emailFormatting';
 
 interface Props {
   open: boolean;
@@ -79,6 +83,7 @@ export function SourceReplyReviewModal({ open, onClose, onSaved, email, sourceTy
       // Initialise review rows and start candidate lookups
       const initial: ReviewRow[] = res.rows.map(r => ({
         ...r,
+        lead_time: DEFAULT_CUSTOMER_LEAD_TIME,
         selectedInquiryId: null,
         candidates: [],
         candidatesLoading: true,
@@ -124,7 +129,7 @@ export function SourceReplyReviewModal({ open, onClose, onSaved, email, sourceTy
       quantity: null,
       availability: 'available',
       document_status: 'pending',
-      lead_time: null,
+      lead_time: DEFAULT_CUSTOMER_LEAD_TIME,
       remark: null,
       confidence: 0.5,
       raw_excerpt: '',
@@ -276,10 +281,17 @@ export function SourceReplyReviewModal({ open, onClose, onSaved, email, sourceTy
                     className="col-span-2 border border-gray-200 rounded px-1 py-1 text-xs" disabled={r.saved}>
                     {['pending','received','not_required','partial'].map(s => <option key={s}>{s}</option>)}
                   </select>
-                  <input name="lead_time" aria-label="Lead time" value={r.lead_time || ''}
+                  <select name="lead_time" aria-label="Lead time" value={r.lead_time || DEFAULT_CUSTOMER_LEAD_TIME}
                     onChange={e => updateRow(idx, { lead_time: e.target.value })}
-                    placeholder="Lead time"
-                    className="col-span-2 border border-gray-200 rounded px-2 py-1 text-xs" disabled={r.saved} />
+                    className="col-span-2 border border-gray-200 rounded px-1 py-1 text-xs bg-white" disabled={r.saved}>
+                    {r.lead_time &&
+                      !(CUSTOMER_LEAD_TIME_OPTIONS as readonly string[]).includes(r.lead_time) && (
+                        <option value={r.lead_time}>{r.lead_time}</option>
+                      )}
+                    {CUSTOMER_LEAD_TIME_OPTIONS.map(optVal => (
+                      <option key={optVal} value={optVal}>{optVal}</option>
+                    ))}
+                  </select>
                 </div>
 
                 <div className="grid grid-cols-12 gap-1.5 items-start text-xs">

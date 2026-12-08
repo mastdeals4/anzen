@@ -275,7 +275,7 @@ Deno.serve(async (req: Request) => {
         adminClient
           .from("crm_inquiries")
           .select(
-            "id, last_sourcing_sent_at, inquiry_number, aceerp_no, product_name, specification, quantity, supplier_name, supplier_country, source_type, delivery_date, reminder_count, last_reminder_sent_at, source_status, document_status, kunal_price_status, purchase_price, price_ready, quote_status, pipeline_status, coa_required, coa_sent_at, sample_required, sample_sent_at, agency_letter_required, agency_letter_sent_at, others_required, others_sent_at"
+            "id, last_sourcing_sent_at, inquiry_number, aceerp_no, product_name, specification, quantity, supplier_name, supplier_country, source_type, delivery_date, delivery_date_expected, reminder_count, last_reminder_sent_at, source_status, document_status, kunal_price_status, purchase_price, price_ready, quote_status, pipeline_status, coa_required, coa_sent_at, sample_required, sample_sent_at, agency_letter_required, agency_letter_sent_at, others_required, others_sent_at"
           )
           .not("last_sourcing_sent_at", "is", null)
           .eq("is_archived", false)
@@ -346,7 +346,7 @@ Deno.serve(async (req: Request) => {
           specification: ci.specification || null,
           quantity: ci.quantity || null,
           preferred_make: ci.supplier_name || null,
-          delivery_date: ci.delivery_date || null,
+          delivery_date: ci.delivery_date_expected || ci.delivery_date || null,
           aging_days: calculateJakartaAgingDays(ci.last_sourcing_sent_at),
           reminder_count: ci.reminder_count ?? 0,
           last_reminder_sent_at: ci.last_reminder_sent_at || null,
@@ -439,7 +439,6 @@ Deno.serve(async (req: Request) => {
         document_status: inq.document_status || "pending",
         supplier: "India Supplier Sheet",
         moq,
-        lead_time: leadTime,
         remark,
         is_selected: false,
         submitted_by_email: "India Supplier Sheet",
@@ -458,7 +457,10 @@ Deno.serve(async (req: Request) => {
       } else {
         const { data: insOpt, error: insErr } = await adminClient
           .from("crm_inquiry_pricing_options")
-          .insert(optPayload)
+          .insert({
+            ...optPayload,
+            lead_time: "2–3 months",
+          })
           .select("id")
           .single();
         if (insErr) throw insErr;

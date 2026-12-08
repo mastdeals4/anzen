@@ -52,6 +52,7 @@ export interface Inquiry {
   offered_price?: number | null;
   offered_price_currency?: string;
   delivery_date?: string | null;
+  delivery_date_expected?: string | null;
   delivery_terms?: string | null;
   lost_reason?: string | null;
   lost_at?: string | null;
@@ -139,7 +140,7 @@ export const CRM_INQUIRY_SELECT_FIELDS = `
   company_name, customer_id, contact_person, contact_email, contact_phone,
   supplier_name, requested_make, supplier_country, status, pipeline_status, priority,
   purchase_price, purchase_price_currency, offered_price, offered_price_currency,
-  delivery_date, delivery_terms, remarks, internal_notes, assigned_to, created_at,
+  delivery_date, delivery_date_expected, delivery_terms, remarks, internal_notes, assigned_to, created_at,
   updated_at, next_follow_up, last_contact_date, price_ready, source_status,
   source_type, document_status, kunal_price_status, quote_status, quote_sent_at,
   last_sourcing_sent_at, last_reminder_sent_at, reminder_count, aceerp_no,

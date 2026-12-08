@@ -2432,7 +2432,8 @@ Deno.serve(async (req: Request) => {
                       supplier: fromName || fromEmail,
                       moq: pRow.quantity || null,
                       packing: pRow.pack || null,
-                      lead_time: pRow.delivery || pRow.lead_time || null,
+                      // Customer-facing lead time defaults to 2–3 months; never copy supplier timeline
+                      lead_time: "2–3 months",
                       remark: remarkText,
                       is_selected: isSelected,
                       confidence: pRow.confidence || matchResult.confidence,

@@ -245,7 +245,7 @@ test('M-S: Source wiring verifies aceerp_no, storage upload gating, no duplicate
 
   const saveFnSrc = readFileSync(new URL('../supabase/functions/gmail-attachment-save/index.ts', import.meta.url), 'utf8');
   assert.ok(saveFnSrc.includes('if (uploadError) return json'), 'Must fail before inserting DB row if storage upload fails');
-  assert.ok(saveFnSrc.includes('rawTargets.map'), 'Supports multi-product association sharing one storage_path');
+  assert.ok(saveFnSrc.includes('missingTargets.map') || saveFnSrc.includes('rawTargets.map'), 'Supports multi-product association sharing one storage_path');
   assert.ok(saveFnSrc.includes('"HALAL"'), 'Supports HALAL document type');
 
   const drawerSrc = readFileSync(new URL('../src/components/pricing/KunalEmailEvidenceDrawer.tsx', import.meta.url), 'utf8');

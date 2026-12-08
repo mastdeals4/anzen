@@ -110,14 +110,14 @@ function buildBody(
     return {
       product: inquiry.product_name,
       make: makeLabel,
-      origin: opt.origin ?? null,
+      origin: null,
       specification: opt.specification ?? null,
-      moq: opt.moq ?? null,
+      moq: null,
       packing: opt.packing ?? null,
       leadTime: opt.lead_time ?? null,
       qty: inquiry.quantity,
       quotePrice: fmtPrice(opt.selling_price ?? null, opt.selling_currency || opt.source_currency || 'USD'),
-      remarks: opt.remark ?? null,
+      remarks: null,
     };
   });
 

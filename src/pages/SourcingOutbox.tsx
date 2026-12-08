@@ -294,7 +294,7 @@ export function SourcingOutbox() {
     setLoading(true);
     const { data, error } = await supabase
       .from('crm_inquiries')
-      .select('id,inquiry_number,aceerp_no,company_name,product_name,specification,quantity,delivery_date,supplier_name,source_type,source_status,document_status,kunal_price_status,quote_status,pipeline_status,purchase_price,offered_price,price_ready,reminder_count,last_sourcing_sent_at,last_reminder_sent_at,kunal_pricing_requested_at,kunal_pricing_note,remarks,coa_required,coa_sent_at,sample_required,sample_sent_at,price_required,price_sent_at,agency_letter_required,agency_letter_sent_at,others_required,others_sent_at,email_subject,mail_subject,created_at')
+      .select('id,inquiry_number,aceerp_no,company_name,product_name,specification,quantity,delivery_date,delivery_date_expected,supplier_name,source_type,source_status,document_status,kunal_price_status,quote_status,pipeline_status,purchase_price,offered_price,price_ready,reminder_count,last_sourcing_sent_at,last_reminder_sent_at,kunal_pricing_requested_at,kunal_pricing_note,remarks,coa_required,coa_sent_at,sample_required,sample_sent_at,price_required,price_sent_at,agency_letter_required,agency_letter_sent_at,others_required,others_sent_at,email_subject,mail_subject,created_at')
       .not('last_sourcing_sent_at', 'is', null)
       .order('last_sourcing_sent_at', { ascending: false })
       .limit(500);

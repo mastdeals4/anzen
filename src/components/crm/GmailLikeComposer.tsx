@@ -21,8 +21,11 @@ import {
   buildCompanySignature,
   buildCustomerQuotationTableHtml,
   buildConsolidatedQuotationTablesHtml,
+  deduplicateCustomerQuoteDocs,
+  isInquiryQuotationReady,
   partitionConsolidatedInquiries,
   resolveCustomerQuoteMake,
+  selectDefaultCustomerQuoteDocIds,
   buildIndiaRfqEmail,
   buildIndiaRfqSubject,
   buildChinaRfqEmail,
@@ -796,16 +799,24 @@ export function GmailLikeComposer({ isOpen, onClose, onSentSuccess, inquiry, inq
     setCrmDocsLoading(true);
     const { data } = await supabase
       .from('crm_product_documents')
-      .select('id,inquiry_id,product_name,make,document_type,display_file_name,original_file_name,storage_path,created_at')
+      .select('id,inquiry_id,product_name,make,document_type,display_file_name,original_file_name,storage_bucket,storage_path,created_at')
       .in('inquiry_id', ids)
       .order('created_at', { ascending: false });
-    const docs = (data || []) as unknown as CrmDoc[];
-    setCrmDocs(docs);
-    if (mode === 'price' || mode === 'followup' || mode === 'coa' || mode === 'india' || mode === 'china') {
-      setSelectedCrmDocs(new Set(docs.map(doc => doc.id)));
+    const rawDocs = (data || []) as unknown as Array<CrmDoc & { inquiry_id?: string | null; storage_bucket?: string | null }>;
+    const uniqueDocs = deduplicateCustomerQuoteDocs(rawDocs);
+    setCrmDocs(uniqueDocs);
+    if (mode === 'price') {
+      const quotedIds = new Set(
+        allInquiries
+          .filter(inq => isInquiryQuotationReady(inq, loadedQuoteOptionsMap))
+          .map(inq => inq.id)
+      );
+      setSelectedCrmDocs(selectDefaultCustomerQuoteDocIds(rawDocs, quotedIds));
+    } else if (mode === 'followup' || mode === 'coa' || mode === 'india' || mode === 'china') {
+      setSelectedCrmDocs(new Set(uniqueDocs.map(doc => doc.id)));
     }
     setCrmDocsLoading(false);
-    return docs;
+    return uniqueDocs;
   };
 
   const loadTemplates = async () => {
@@ -1032,8 +1043,8 @@ export function GmailLikeComposer({ isOpen, onClose, onSentSuccess, inquiry, inq
         existingStoragePaths.push(filePath);
       }
 
-      // 2. Get signed URLs for selected CRM docs and newly uploaded files so they can be sent via email
-      const selectedDocList = crmDocs.filter(d => selectedCrmDocs.has(d.id));
+      // 2. Get signed URLs for selected CRM docs (deduplicated by physical storage identity) and newly uploaded files
+      const selectedDocList = deduplicateCustomerQuoteDocs(crmDocs.filter(d => selectedCrmDocs.has(d.id)));
       const attachmentUrls: AttachmentUrlPayload[] = [];
       for (const doc of selectedDocList) {
         const { data: signed, error: signedErr } = await supabase.storage.from('crm-documents').createSignedUrl(doc.storage_path, 3600);

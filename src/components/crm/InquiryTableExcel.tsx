@@ -57,6 +57,7 @@ interface InquiryItem {
   supplier_name?: string | null;
   supplier_country?: string | null;
   delivery_date?: string | null;
+  delivery_date_expected?: string | null;
   delivery_terms?: string | null;
   aceerp_no?: string | null;
   purchase_price?: number | null;
@@ -123,6 +124,7 @@ interface Inquiry {
   offered_price?: number | null;
   offered_price_currency?: string;
   delivery_date?: string | null;
+  delivery_date_expected?: string | null;
   delivery_terms?: string | null;
   remarks: string | null;
   is_multi_product?: boolean;
@@ -4251,8 +4253,8 @@ return (
                         {renderExcelTextCell(
                           inquiry,
                           'delivery_date',
-                          inquiry.delivery_date
-                            ? new Date(inquiry.delivery_date).toLocaleDateString('en-GB', {
+                          (inquiry.delivery_date_expected || inquiry.delivery_date)
+                            ? new Date((inquiry.delivery_date_expected || inquiry.delivery_date)!).toLocaleDateString('en-GB', {
                                 day: '2-digit',
                                 month: 'short',
                                 year: 'numeric',
@@ -4422,7 +4424,7 @@ return (
                       )}
                       {isColumnVisible('quote_status') && <td className="px-3 py-2 border-r border-gray-200 text-xs text-gray-500">-</td>}
                       {isColumnVisible('status_next') && <td className="px-3 py-2 border-r border-gray-200 text-xs text-gray-600">{item.status || '-'}</td>}
-                      {isColumnVisible('delivery_date') && <td className="px-3 py-2 border-r border-gray-200 text-xs text-gray-500">{item.delivery_date ? new Date(item.delivery_date).toLocaleDateString('en-GB', { day: '2-digit', month: 'short' }) : '-'}</td>}
+                      {isColumnVisible('delivery_date') && <td className="px-3 py-2 border-r border-gray-200 text-xs text-gray-500">{(item.delivery_date_expected || item.delivery_date) ? new Date((item.delivery_date_expected || item.delivery_date)!).toLocaleDateString('en-GB', { day: '2-digit', month: 'short' }) : '-'}</td>}
                       {isColumnVisible('pipeline_status') && <td className="px-3 py-2 border-r border-gray-200"><PipelineStatusBadge status={item.pipeline_stage} /></td>}
                       {isColumnVisible('priority') && <td className="px-3 py-2 border-r border-gray-200 text-xs text-gray-500">-</td>}
                       {isColumnVisible('mail_subject') && <td className="px-3 py-2 border-r border-gray-200 text-xs text-gray-500">-</td>}

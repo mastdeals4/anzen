@@ -158,6 +158,30 @@ export function KunalEmailEvidenceDrawer({
   const [threadError, setThreadError] = useState<string | null>(null);
   const [connectedEmail, setConnectedEmail] = useState<string | null>(null);
   const [expandedMsgIds, setExpandedMsgIds] = useState<Record<string, boolean>>({});
+  const [drawerPreview, setDrawerPreview] = useState<{
+    open: boolean;
+    loading: boolean;
+    error: string | null;
+    filename: string;
+    mimeType: string;
+    url: string | null;
+    isBlobUrl: boolean;
+  }>({
+    open: false,
+    loading: false,
+    error: null,
+    filename: '',
+    mimeType: 'application/pdf',
+    url: null,
+    isBlobUrl: false,
+  });
+
+  const closeDrawerPreview = () => {
+    setDrawerPreview((prev) => {
+      if (prev.isBlobUrl && prev.url) URL.revokeObjectURL(prev.url);
+      return { open: false, loading: false, error: null, filename: '', mimeType: 'application/pdf', url: null, isBlobUrl: false };
+    });
+  };
   const [streamingAttachmentId, setStreamingAttachmentId] = useState<string | null>(null);
 
   // Edit fields
@@ -280,17 +304,43 @@ export function KunalEmailEvidenceDrawer({
       });
       return;
     }
+    if (!isDownload) {
+      setDrawerPreview((prev) => {
+        if (prev.isBlobUrl && prev.url) URL.revokeObjectURL(prev.url);
+        return {
+          open: true,
+          loading: true,
+          error: null,
+          filename: filename || storagePath.split('/').pop() || 'Document',
+          mimeType: /\.png|\.jpe?g|\.webp|\.gif/i.test(filename || storagePath) ? 'image/*' : 'application/pdf',
+          url: null,
+          isBlobUrl: false,
+        };
+      });
+    }
     try {
       const url = await getSignedUrlCached('crm-documents', storagePath, 600, {
         download: isDownload ? filename : undefined,
       });
       if (url) {
-        window.open(url, '_blank', 'noopener,noreferrer');
+        if (isDownload) {
+          window.open(url, '_blank', 'noopener,noreferrer');
+        } else {
+          setDrawerPreview((prev) => ({ ...prev, loading: false, url, isBlobUrl: false }));
+        }
       } else {
-        showToast({ type: 'error', title: 'Open Failed', message: 'Could not generate signed document URL.' });
+        if (!isDownload) {
+          setDrawerPreview((prev) => ({ ...prev, loading: false, error: 'Could not generate signed document URL.' }));
+        } else {
+          showToast({ type: 'error', title: 'Open Failed', message: 'Could not generate signed document URL.' });
+        }
       }
     } catch (err: any) {
-      showToast({ type: 'error', title: 'Document Error', message: err.message || 'Could not open document' });
+      if (!isDownload) {
+        setDrawerPreview((prev) => ({ ...prev, loading: false, error: err.message || 'Could not open document' }));
+      } else {
+        showToast({ type: 'error', title: 'Document Error', message: err.message || 'Could not open document' });
+      }
     }
   };
 
@@ -303,6 +353,20 @@ export function KunalEmailEvidenceDrawer({
     isDownload = false
   ) => {
     setStreamingAttachmentId(`${messageId}-${attachmentId}`);
+    if (!isDownload) {
+      setDrawerPreview((prev) => {
+        if (prev.isBlobUrl && prev.url) URL.revokeObjectURL(prev.url);
+        return {
+          open: true,
+          loading: true,
+          error: null,
+          filename,
+          mimeType: mimeType || 'application/pdf',
+          url: null,
+          isBlobUrl: false,
+        };
+      });
+    }
     try {
       const { data, error } = await supabase.functions.invoke('gmail-attachment-view', {
         body: {
@@ -318,7 +382,7 @@ export function KunalEmailEvidenceDrawer({
         throw new Error(error.message || 'Could not fetch attachment bytes from Gmail');
       }
 
-      const blob = data instanceof Blob ? data : new Blob([data], { type: mimeType || 'application/octet-stream' });
+      const blob = data instanceof Blob ? data : new Blob([data], { type: mimeType || 'application/pdf' });
       const blobUrl = URL.createObjectURL(blob);
 
       if (isDownload) {
@@ -328,17 +392,20 @@ export function KunalEmailEvidenceDrawer({
         document.body.appendChild(link);
         link.click();
         document.body.removeChild(link);
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
       } else {
-        window.open(blobUrl, '_blank', 'noopener,noreferrer');
+        setDrawerPreview((prev) => ({ ...prev, loading: false, url: blobUrl, isBlobUrl: true }));
       }
-
-      setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
     } catch (err: any) {
-      showToast({
-        type: 'error',
-        title: 'Attachment Retrieval Failed',
-        message: err.message || 'Failed to download attachment from Gmail',
-      });
+      if (!isDownload) {
+        setDrawerPreview((prev) => ({ ...prev, loading: false, error: err.message || 'Failed to load attachment preview' }));
+      } else {
+        showToast({
+          type: 'error',
+          title: 'Attachment Retrieval Failed',
+          message: err.message || 'Failed to download attachment from Gmail',
+        });
+      }
     } finally {
       setStreamingAttachmentId(null);
     }
@@ -1428,6 +1495,39 @@ export function KunalEmailEvidenceDrawer({
           </div>
         </div>
       </div>
+
+      {drawerPreview.open && (
+        <div className="fixed inset-0 z-[70] bg-black/60 flex items-center justify-center p-4">
+          <div className="bg-white rounded-lg shadow-2xl border border-gray-200 w-full max-w-4xl h-[85vh] flex flex-col overflow-hidden">
+            <div className="px-4 py-2.5 border-b border-gray-200 flex items-center justify-between gap-3 bg-gray-50">
+              <div className="flex items-center gap-2 min-w-0">
+                <Paperclip className="w-4 h-4 text-gray-500 shrink-0" />
+                <span className="text-xs font-semibold text-gray-900 truncate">{drawerPreview.filename}</span>
+              </div>
+              <button
+                type="button"
+                onClick={closeDrawerPreview}
+                className="h-7 px-2.5 text-[11px] font-medium border border-gray-300 rounded bg-white hover:bg-gray-100 inline-flex items-center gap-1"
+              >
+                <X className="w-3.5 h-3.5" /> Close
+              </button>
+            </div>
+            <div className="flex-1 bg-gray-100 flex items-center justify-center overflow-auto p-3">
+              {drawerPreview.loading ? (
+                <div className="text-xs text-gray-600">Loading preview...</div>
+              ) : drawerPreview.error ? (
+                <div className="bg-red-50 border border-red-200 text-red-700 text-xs rounded p-4 max-w-md text-center">
+                  {drawerPreview.error}
+                </div>
+              ) : drawerPreview.url && drawerPreview.mimeType.startsWith('image/') ? (
+                <img src={drawerPreview.url} alt={drawerPreview.filename} className="max-w-full max-h-full object-contain rounded shadow" />
+              ) : drawerPreview.url ? (
+                <iframe src={drawerPreview.url} title={drawerPreview.filename} className="w-full h-full bg-white rounded border border-gray-200" />
+              ) : null}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

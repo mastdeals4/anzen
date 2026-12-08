@@ -172,7 +172,7 @@ export const ManufacturerOptionsManagerModal: React.FC<ManufacturerOptionsManage
           include_in_customer_quote: d.include_in_customer_quote !== false,
           is_accepted: false,
           specification: d.specification || '',
-          lead_time: d.availability || '',
+          lead_time: d.lead_time || '',
           remark: '',
         }));
 
@@ -348,7 +348,7 @@ export const ManufacturerOptionsManagerModal: React.FC<ManufacturerOptionsManage
         include_in_customer_quote: true,
         is_accepted: false,
         specification: specification || '',
-        lead_time: '',
+        lead_time: '2–3 months',
         remark: '',
         isNew: true,
       },

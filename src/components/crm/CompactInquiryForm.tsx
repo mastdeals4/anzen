@@ -76,7 +76,8 @@ export function CompactInquiryForm({ onSubmit, onCancel, initialData, isEditing 
     purchase_price_currency: initialData?.purchase_price_currency || 'USD',
     offered_price: initialData?.offered_price || '',
     offered_price_currency: initialData?.offered_price_currency || 'USD',
-    delivery_date: initialData?.delivery_date || '',
+    delivery_date: initialData?.delivery_date_expected || initialData?.delivery_date || '',
+    delivery_date_expected: initialData?.delivery_date_expected || initialData?.delivery_date || '',
     delivery_terms: initialData?.delivery_terms || '',
     aceerp_no: initialData?.aceerp_no || '',
     mail_subject: initialData?.mail_subject || '',
@@ -136,7 +137,8 @@ export function CompactInquiryForm({ onSubmit, onCancel, initialData, isEditing 
       purchase_price_currency: initialData.purchase_price_currency || 'USD',
       offered_price: initialData.offered_price || '',
       offered_price_currency: initialData.offered_price_currency || 'USD',
-      delivery_date: initialData.delivery_date || '',
+      delivery_date: initialData.delivery_date_expected || initialData.delivery_date || '',
+      delivery_date_expected: initialData.delivery_date_expected || initialData.delivery_date || '',
       delivery_terms: initialData.delivery_terms || '',
       aceerp_no: initialData.aceerp_no || '',
       mail_subject: initialData.mail_subject || '',
@@ -950,11 +952,11 @@ export function CompactInquiryForm({ onSubmit, onCancel, initialData, isEditing 
 
         {/* Delivery Date and Terms (always shown) */}
         <SapRow>
-          <FloatingField label={t('crm.form.deliveryDate', 'Delivery Date')} span={6} filled={!!formData.delivery_date}>
+          <FloatingField label={t('crm.form.deliveryDate', 'Delivery Date')} span={6} filled={!!(formData.delivery_date_expected || formData.delivery_date)}>
             <input name="delivery_date" aria-label={t('crm.form.deliveryDate', 'Delivery Date')}
               type="date"
-              value={formData.delivery_date}
-              onChange={(e) => setFormData({ ...formData, delivery_date: e.target.value })}
+              value={formData.delivery_date_expected || formData.delivery_date}
+              onChange={(e) => setFormData({ ...formData, delivery_date: e.target.value, delivery_date_expected: e.target.value })}
               className={FLOAT_INPUT}
             />
           </FloatingField>
