@@ -66,6 +66,8 @@ export const UniversalDocumentUploadModal: React.FC<UniversalDocumentUploadModal
   const [validUntil, setValidUntil] = useState('');
   const [productId, setProductId] = useState<string>(defaultProductId || '');
   const [productSourceId, setProductSourceId] = useState<string>(defaultProductSourceId || '');
+  const [manufacturerName, setManufacturerName] = useState<string>('');
+  const [supplierName, setSupplierName] = useState<string>('');
   const [batchId, setBatchId] = useState<string>(defaultBatchId || '');
   const [batchNumber, setBatchNumber] = useState(defaultBatchNumber || '');
   const [lifecycleStatus, setLifecycleStatus] = useState<UniversalLifecycleStatus>('TEMP');
@@ -137,6 +139,7 @@ export const UniversalDocumentUploadModal: React.FC<UniversalDocumentUploadModal
       setUploading(true);
       setError(null);
 
+      const selectedSource = productSources.find(s => s.id === productSourceId);
       await uploadUniversalDocument({
         file,
         title: title.trim() || file.name,
@@ -148,6 +151,8 @@ export const UniversalDocumentUploadModal: React.FC<UniversalDocumentUploadModal
         sourceModule: defaultSourceModule,
         productId: productId || null,
         productSourceId: productSourceId || null,
+        manufacturerName: manufacturerName.trim() || null,
+        supplierName: supplierName.trim() || selectedSource?.supplier_name || null,
         batchId: batchId || null,
         batchNumber: batchNumber.trim() || null,
         notes: notes.trim() || null,
@@ -289,21 +294,54 @@ export const UniversalDocumentUploadModal: React.FC<UniversalDocumentUploadModal
             <div>
               <label className="block text-slate-700 font-semibold mb-1 flex items-center gap-1.5">
                 <Building className="w-3.5 h-3.5 text-indigo-600" />
-                Make / Manufacturer
+                Supplier / Source (Product Source)
               </label>
               <select
                 value={productSourceId}
-                onChange={e => setProductSourceId(e.target.value)}
+                onChange={e => {
+                  const sid = e.target.value;
+                  setProductSourceId(sid);
+                  const matched = productSources.find(s => s.id === sid);
+                  if (matched && !supplierName) setSupplierName(matched.supplier_name);
+                }}
                 disabled={!productId}
                 className="w-full px-3 py-2 border border-slate-200 rounded-lg text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:bg-slate-50"
               >
-                <option value="">-- Choose Make --</option>
+                <option value="">-- Choose Supplier / Source --</option>
                 {productSources.map(s => (
                   <option key={s.id} value={s.id}>
                     {s.supplier_name} {s.grade ? `(${s.grade})` : ''}
                   </option>
                 ))}
               </select>
+            </div>
+          </div>
+
+          {/* Separate Actual Manufacturer vs Forwarding Supplier */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div>
+              <label className="block text-slate-700 font-semibold mb-1">
+                Actual Manufacturer / Make
+              </label>
+              <input
+                type="text"
+                value={manufacturerName}
+                onChange={e => setManufacturerName(e.target.value)}
+                placeholder="e.g. Pharcos Speciality"
+                className="w-full px-3 py-2 border border-slate-200 rounded-lg text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-700 font-semibold mb-1">
+                Supplier / Forwarding Company
+              </label>
+              <input
+                type="text"
+                value={supplierName}
+                onChange={e => setSupplierName(e.target.value)}
+                placeholder="e.g. Shubham Pharmachem Pvt Ltd"
+                className="w-full px-3 py-2 border border-slate-200 rounded-lg text-slate-900 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+              />
             </div>
           </div>
 

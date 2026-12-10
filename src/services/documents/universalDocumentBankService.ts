@@ -92,7 +92,11 @@ export function isSupplierNotManufacturer(name?: string | null): boolean {
 export function isTechnicalDocument(doc: Pick<
   UniversalDocumentRecord,
   'document_type' | 'title' | 'original_file_name' | 'mime_type' | 'file_size' | 'storage_path'
->): boolean {
+> & {
+  lifecycle_status?: UniversalLifecycleStatus | string | null;
+  is_inline?: boolean | null;
+  content_disposition?: string | null;
+}): boolean {
   const docType = String(doc.document_type || '').toUpperCase();
   if (TRANSACTION_DOCUMENT_TYPES.includes(docType as UniversalDocumentType)) {
     return false;
@@ -100,14 +104,10 @@ export function isTechnicalDocument(doc: Pick<
   const fn = (doc.original_file_name || doc.title || '').toLowerCase();
   const mime = (doc.mime_type || '').toLowerCase();
   const size = Number(doc.file_size ?? 0);
+  const isImage = mime.startsWith('image/') || /\.(png|jpe?g|gif|webp|bmp|tiff?)$/i.test(fn);
 
   // Exclude zero-byte test artifacts
   if (size === 0 && (/test[-_]?coa/i.test(fn) || /^test\//i.test(doc.storage_path || ''))) {
-    return false;
-  }
-
-  // Exclude inline email signature/logo images
-  if (/^inline-|image\d*\.(png|jpe?g)|^1\.png$|\.png\.png$/i.test(fn) || (mime.startsWith('image/') && size > 0 && size < 20000)) {
     return false;
   }
 
@@ -116,13 +116,35 @@ export function isTechnicalDocument(doc: Pick<
     return false;
   }
 
+  // Confirmed technical document types (COA, HALAL, GMP, MSDS, TDS, SPEC, etc.)
+  // are always visible even when stored as small PNG/JPG images.
   if (TECHNICAL_DOCUMENT_TYPES.includes(docType as UniversalDocumentType)) {
     return true;
   }
 
-  // OTHER is excluded by default unless it is a recognized technical declaration (e.g., Non-GMO)
+  // Use Gmail provenance and inline-CID signatures to exclude genuine inline/signature/logo images,
+  // never rejecting real attachments solely by extension, image.png/image003.jpg filename, or < 20 KB size.
+  const hasExplicitInlineDisposition =
+    doc.is_inline === true ||
+    String(doc.content_disposition || '').trim().toLowerCase() === 'inline';
+  const isGmailInlineCidName =
+    /^inline-/i.test(fn) ||
+    /^[0-9a-f]{8}\.(png|jpe?g|gif)$/i.test(fn) ||
+    /\.png\.png$/i.test(fn) ||
+    /\b(signature|logo|banner|spacer|email[-_]?icon)\b/i.test(fn);
+
   if (docType === 'OTHER') {
-    return /non[\s_-]?gmo/i.test(fn);
+    if (hasExplicitInlineDisposition || isGmailInlineCidName) {
+      return false;
+    }
+    if (/non[\s_-]?gmo/i.test(fn)) {
+      return true;
+    }
+    // Keep genuine non-inline image attachments visible in Pending Review (TEMP) or when explicitly attached
+    if (isImage && (doc.is_inline === false || String(doc.content_disposition || '').toLowerCase() === 'attachment' || String(doc.lifecycle_status || '').toUpperCase() === 'TEMP')) {
+      return true;
+    }
+    return false;
   }
 
   return false;
@@ -524,6 +546,8 @@ export async function uploadUniversalDocument(params: {
   sourceModule?: string;
   productId?: string | null;
   productSourceId?: string | null;
+  manufacturerName?: string | null;
+  supplierName?: string | null;
   batchId?: string | null;
   batchNumber?: string | null;
   notes?: string | null;
@@ -639,6 +663,8 @@ export async function uploadUniversalDocument(params: {
       is_confidential: Boolean(params.isConfidential),
       primary_product_id: params.productId || null,
       primary_product_source_id: params.productSourceId || null,
+      manufacturer_name: params.manufacturerName?.trim() || null,
+      supplier_name: params.supplierName?.trim() || null,
       primary_batch_id: params.batchId || null,
       batch_number: params.batchNumber || null,
       created_by: userId,
@@ -834,6 +860,8 @@ export async function updateUniversalDocumentMetadata(
     validUntil?: string | null;
     primaryProductId?: string | null;
     primaryProductSourceId?: string | null;
+    manufacturerName?: string | null;
+    supplierName?: string | null;
     primaryBatchId?: string | null;
     batchNumber?: string | null;
     notes?: string | null;
@@ -852,6 +880,10 @@ export async function updateUniversalDocumentMetadata(
     updatePayload.primary_product_id = updates.primaryProductId;
   if (updates.primaryProductSourceId !== undefined)
     updatePayload.primary_product_source_id = updates.primaryProductSourceId;
+  if (updates.manufacturerName !== undefined)
+    updatePayload.manufacturer_name = updates.manufacturerName ? updates.manufacturerName.trim() : null;
+  if (updates.supplierName !== undefined)
+    updatePayload.supplier_name = updates.supplierName ? updates.supplierName.trim() : null;
   if (updates.primaryBatchId !== undefined) updatePayload.primary_batch_id = updates.primaryBatchId;
   if (updates.batchNumber !== undefined) updatePayload.batch_number = updates.batchNumber;
   if (updates.notes !== undefined) updatePayload.notes = updates.notes;
@@ -902,6 +934,8 @@ export async function linkUniversalDocument(params: {
   entityId: string;
   productId?: string | null;
   productSourceId?: string | null;
+  manufacturerName?: string | null;
+  supplierName?: string | null;
   batchId?: string | null;
   batchNumber?: string | null;
   notes?: string | null;
@@ -1095,6 +1129,23 @@ export async function safeDeleteDocumentReference(
     if (data) legacyDoc = data;
 
     if (!uDoc) {
+      const { data: mapData } = await supabase
+        .from('universal_document_source_map')
+        .select('document_id')
+        .eq('source_table', 'crm_product_documents')
+        .eq('source_id', opts.legacyDocId)
+        .maybeSingle();
+      if (mapData?.document_id) {
+        const { data: mappedDoc } = await supabase
+          .from('universal_documents')
+          .select('id, lifecycle_status')
+          .eq('id', mapData.document_id)
+          .maybeSingle();
+        if (mappedDoc) uDoc = mappedDoc as any;
+      }
+    }
+
+    if (!uDoc) {
       const { data: uData } = await supabase
         .from('universal_documents')
         .select('id, lifecycle_status')
@@ -1194,7 +1245,20 @@ export async function safeDeleteDocumentReference(
     otherVersionCount = count || 0;
   }
 
-  const totalOtherReferences = otherLinksCount + otherCrmCount + otherVersionCount;
+  let otherSourceMapCount = 0;
+  if (uDoc?.id) {
+    let mapQuery = supabase
+      .from('universal_document_source_map')
+      .select('id', { count: 'exact', head: true })
+      .eq('document_id', uDoc.id);
+    if (opts.legacyDocId) {
+      mapQuery = mapQuery.neq('source_id', opts.legacyDocId);
+    }
+    const { count } = await mapQuery;
+    otherSourceMapCount = count || 0;
+  }
+
+  const totalOtherReferences = otherLinksCount + otherCrmCount + otherVersionCount + otherSourceMapCount;
 
   // Case 4A: TEMP with other references -> remove only current reference
   if (totalOtherReferences > 0) {

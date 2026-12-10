@@ -1,5 +1,12 @@
 -- Exact Rollback SQL for 20261208100000_universal_document_bank_redesign.sql
 -- Restores all original master records, versions, links, crm_product_documents, trigger function, and view.
+--
+-- NOTE ON POST-MIGRATION ASSOCIATIONS:
+--   - Links created on untouched masters after migration are preserved.
+--   - Links on the 3 consolidated PEG masters (HALAL/GMP/MSDS) are restored to their pre-migration snapshot
+--     (and original 6 duplicate masters are re-created); any post-migration links added directly onto those
+--     3 kept masters should be re-checked after rollback if users edited them post-migration.
+--   - Snapshot tables remain in the non-API-exposed `private` schema (never `public`).
 
 BEGIN;
 
@@ -17,40 +24,45 @@ SELECT
   source_module, notes, is_confidential, primary_product_id, primary_product_source_id,
   primary_batch_id, batch_number, NULL, legacy_source_table, legacy_source_id,
   created_by, created_at, updated_at, reviewed_by, reviewed_at
-FROM public.universal_documents_backup_20261208
+FROM private.universal_documents_backup_20261208
 ON CONFLICT (id) DO UPDATE SET
   title = EXCLUDED.title,
   document_type = EXCLUDED.document_type,
   lifecycle_status = EXCLUDED.lifecycle_status,
+  legacy_source_id = EXCLUDED.legacy_source_id,
   updated_at = EXCLUDED.updated_at;
 
 -- 2. Restore original universal_document_versions
 INSERT INTO public.universal_document_versions
-SELECT * FROM public.universal_document_versions_backup_20261208
+SELECT * FROM private.universal_document_versions_backup_20261208
 ON CONFLICT (id) DO NOTHING;
 
 -- 3. Restore current_version_id pointers
 UPDATE public.universal_documents d
 SET current_version_id = b.current_version_id
-FROM public.universal_documents_backup_20261208 b
+FROM private.universal_documents_backup_20261208 b
 WHERE d.id = b.id;
 
 -- 4. Restore deleted/modified crm_product_documents AFTER universal_documents so trigger sees existing legacy_source_id
 INSERT INTO public.crm_product_documents
-SELECT * FROM public.crm_product_documents_backup_20261208
+SELECT * FROM private.crm_product_documents_backup_20261208
 ON CONFLICT (id) DO NOTHING;
 
--- 5. Remove any links added onto kept consolidated masters during migration and restore original links
+-- 5. Restore original links for consolidated/snapshotted masters without deleting unrelated post-migration links
 DELETE FROM public.universal_document_links
-WHERE document_id IN (SELECT id FROM public.universal_documents_backup_20261208);
+WHERE document_id IN (SELECT id FROM private.universal_documents_backup_20261208);
 
 INSERT INTO public.universal_document_links
-SELECT * FROM public.universal_document_links_backup_20261208
+SELECT * FROM private.universal_document_links_backup_20261208
 ON CONFLICT (id) DO NOTHING;
 
--- 6. Restore original vw_universal_document_bank view
+-- 6. Drop many-source mapping table added by forward migration
+DROP TABLE IF EXISTS public.universal_document_source_map;
+
+-- 7. Restore original vw_universal_document_bank view (preserving security_invoker = true & SELECT-only grants)
 DROP VIEW IF EXISTS public.vw_universal_document_bank;
-CREATE VIEW public.vw_universal_document_bank AS
+CREATE VIEW public.vw_universal_document_bank
+WITH (security_invoker = true) AS
 SELECT d.id,
     d.title,
     d.document_type,
@@ -103,7 +115,10 @@ SELECT d.id,
      LEFT JOIN universal_document_versions v ON d.current_version_id = v.id
      LEFT JOIN products p ON d.primary_product_id = p.id
      LEFT JOIN product_sources ps ON d.primary_product_source_id = ps.id
-     LEFT JOIN batches b ON d.primary_batch_id = b.id;
+     LEFT JOIN public.batches b ON d.primary_batch_id = b.id;
+
+REVOKE ALL ON public.vw_universal_document_bank FROM PUBLIC, anon, authenticated;
+GRANT SELECT ON public.vw_universal_document_bank TO authenticated, service_role;
 
 -- 7. Drop added columns on universal_documents
 ALTER TABLE public.universal_documents
