@@ -292,6 +292,9 @@ export function UtilityMasterManager({ canManage }: Props) {
                   options={[{ value: '', label: '— None —' }, ...suppliers.map(s => ({ value: s.id, label: s.company_name }))]}
                   placeholder="Optional — links utility to AP..."
                 />
+                <p className="text-[10px] text-gray-500 mt-0.5">
+                  Optional: leave blank when the utility provider has no separate Supplier Ledger account (e.g. PT. PAM JAYA).
+                </p>
               </FloatingField>
             </SapRow>
             <SapRow>

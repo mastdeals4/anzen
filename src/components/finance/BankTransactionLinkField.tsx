@@ -1,10 +1,11 @@
 import { useMemo, useState } from 'react';
-import { Landmark, Link2, Search, Plus, Unlink } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Landmark, Link2, Search, Plus, Unlink, XCircle } from 'lucide-react';
 import { FinanceModal as Modal } from './FinanceModal';
 import {
   type BankTransactionLine,
   loadUnmatchedDebitBankTransactions,
 } from './bankTransactionLinking';
+import { isConfirmedExpenseBankLink } from '../../utils/expenseBankLinks';
 import { formatCurrency } from '../../utils/currency';
 
 interface BankTransactionLinkFieldProps {
@@ -12,6 +13,11 @@ interface BankTransactionLinkFieldProps {
   selectedTransactionId?: string;
   linkedTransaction?: BankTransactionLine | null;
   linkedTransactions?: BankTransactionLine[];
+  suggestedTransactions?: BankTransactionLine[];
+  onConfirmSuggestion?: (transaction: BankTransactionLine) => void | Promise<void>;
+  onRejectSuggestion?: (transaction: BankTransactionLine) => void | Promise<void>;
+  confirmDisabled?: boolean;
+  confirmDisabledMessage?: string;
   currentExpenseId?: string | null;
   currentJournalEntryId?: string | null;
   currentPettyCashId?: string | null;
@@ -47,6 +53,11 @@ export function BankTransactionLinkField({
   selectedTransactionId = '',
   linkedTransaction,
   linkedTransactions,
+  suggestedTransactions = [],
+  onConfirmSuggestion,
+  onRejectSuggestion,
+  confirmDisabled = false,
+  confirmDisabledMessage,
   currentExpenseId,
   currentJournalEntryId,
   currentPettyCashId,
@@ -165,7 +176,9 @@ export function BankTransactionLinkField({
   const pendingBankTotal = Number(pendingTransaction?.debit_amount || pendingTransaction?.credit_amount || 0);
   const pendingAlreadyAllocated = Number(pendingTransaction?.allocatedAmount || 0);
   const pendingBankRemaining = Number(pendingTransaction?.remainingAmount ?? pendingBankTotal);
-  const linkedLines = linkedTransactions ?? (linkedTransaction ? [linkedTransaction] : []);
+  const rawLinkedLines = linkedTransactions ?? (linkedTransaction ? [linkedTransaction] : []);
+  const linkedLines = rawLinkedLines.filter((line) => isConfirmedExpenseBankLink(line));
+  const suggestedLines = suggestedTransactions.filter((line) => !isConfirmedExpenseBankLink(line) && !line.manually_unlinked);
   const existingLinkedTotal = linkedLines.reduce((sum, line) => sum + Number(line.allocation_amount ?? line.debit_amount ?? line.credit_amount ?? 0), 0);
   const pendingDocumentOutstanding = Math.max(0, Number(documentOutstanding || 0) - existingLinkedTotal);
   const pendingAllocation = Math.min(pendingBankRemaining, pendingDocumentOutstanding);
@@ -193,9 +206,85 @@ export function BankTransactionLinkField({
     );
   })() : null;
 
-  return (
+  const suggestedView = suggestedLines.length > 0 ? (
     <div>
+      <label className="block text-[10px] font-semibold text-amber-700 uppercase tracking-wide mb-0.5">
+        Suggested Bank Match
+      </label>
+      <div className="p-2 bg-amber-50 border border-amber-300 rounded space-y-1.5">
+        <div className="flex items-center justify-between text-xs font-semibold text-amber-900">
+          <span className="flex items-center gap-1">
+            <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+            Suggested Bank Match — Awaiting Confirmation ({suggestedLines.length})
+          </span>
+          <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-amber-200/70 text-amber-900">
+            Not yet paid / unreconciled
+          </span>
+        </div>
+        {suggestedLines.map((line) => (
+          <div key={line.id} className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 rounded border border-amber-200 bg-white px-2 py-1.5">
+            <div className="min-w-0 text-[10px] text-gray-700">
+              <div className="truncate font-medium">
+                {new Date(line.transaction_date).toLocaleDateString('id-ID')} · {formatAmount(line)} · {line.description || 'No narration'}
+              </div>
+              <div className="truncate text-gray-500">
+                {line.reference ? `${line.reference} · ` : ''}{bankLabel(line)} · Status: {line.matching_status || 'suggested'} / {line.reconciliation_status || 'needs_review'}
+              </div>
+            </div>
+            {(onConfirmSuggestion || onRejectSuggestion) && (
+              <div className="flex items-center gap-1.5 shrink-0">
+                {onConfirmSuggestion && (
+                  <button
+                    type="button"
+                    disabled={confirmDisabled || submittingId === line.id}
+                    onClick={async () => {
+                      setSubmittingId(line.id);
+                      try {
+                        await onConfirmSuggestion(line);
+                      } finally {
+                        setSubmittingId(null);
+                      }
+                    }}
+                    title={confirmDisabled && confirmDisabledMessage ? confirmDisabledMessage : 'Confirm bank match & create canonical allocation'}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded text-[10px] font-semibold bg-emerald-600 text-white hover:bg-emerald-700 disabled:bg-gray-200 disabled:text-gray-500"
+                  >
+                    <CheckCircle2 className="w-3 h-3" />
+                    Confirm Match
+                  </button>
+                )}
+                {onRejectSuggestion && (
+                  <button
+                    type="button"
+                    disabled={submittingId === line.id}
+                    onClick={async () => {
+                      setSubmittingId(line.id);
+                      try {
+                        await onRejectSuggestion(line);
+                      } finally {
+                        setSubmittingId(null);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded text-[10px] font-semibold border border-red-200 text-red-700 hover:bg-red-50 disabled:opacity-50"
+                  >
+                    <XCircle className="w-3 h-3" />
+                    Reject
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        ))}
+        {confirmDisabled && confirmDisabledMessage && (
+          <p className="text-[10px] text-amber-800">{confirmDisabledMessage}</p>
+        )}
+      </div>
+    </div>
+  ) : null;
+
+  return (
+    <div className="space-y-2">
       {linkedView}
+      {suggestedView}
       <label className="block text-[10px] font-semibold text-gray-500 uppercase tracking-wide mb-0.5">
         Link Bank Transaction
       </label>

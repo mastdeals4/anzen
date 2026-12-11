@@ -174,3 +174,20 @@ export function getCategoryFieldRules(category: string | null | undefined): Cate
   return DEFAULT;
 }
 
+const UTILITY_TYPE_TO_CATEGORY: Record<string, string> = {
+  electricity: 'electricity',
+  water: 'water',
+  internet: 'internet_phone',
+  phone: 'internet_phone',
+};
+
+/**
+ * Resolve the canonical active posting category for a Utility Master provider type.
+ * Never returns the inactive `utilities` parent category; unknown future types return null
+ * so the user must pick an active posting category explicitly.
+ */
+export function resolveUtilityExpenseCategory(utilityType: string | null | undefined): string | null {
+  const key = String(utilityType || '').trim().toLowerCase();
+  return UTILITY_TYPE_TO_CATEGORY[key] ?? null;
+}
+
